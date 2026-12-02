@@ -283,6 +283,10 @@ export class RustDeskNapi {
     return (rustdeskNapi as ESObject).sendText(text)
   }
 
+  static sendImeEdit(editId: number, backspaces: number, text: string): number {
+    return rustdeskNapi.sendImeEdit(editId, backspaces, text)
+  }
+
   static send2FA(code: string, trustThisDevice: boolean): number {
     return (rustdeskNapi as ESObject).send2FA(code, trustThisDevice)
   }

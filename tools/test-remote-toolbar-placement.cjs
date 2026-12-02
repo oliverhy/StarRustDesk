@@ -23,7 +23,8 @@ const names = ['isPcDevice', 'isHandheldDevice', 'isHandheldLandscape', 'handleH
   'updateRemoteToolbarDrag', 'finishRemoteToolbarDrag', 'cancelRemoteToolbarDrag',
   'loadRemoteToolbarPosition', 'setFloatingPanelCollapsed', 'cancelPcToolbarAutoCollapse',
   'schedulePcToolbarAutoCollapse', 'togglePcToolbarPinned', 'isControlMenuBesideToolbar'];
-const pageJavaScript = ts.transpile('class Page {' + names.map(method).join('\n') + '} exports.Page = Page;');
+const launcherSize = source.match(/^const FLOATING_LAUNCHER_(?:WIDTH|HEIGHT):.*$/gm).join('\n');
+const pageJavaScript = ts.transpile(launcherSize + '\nclass Page {' + names.map(method).join('\n') + '} exports.Page = Page;');
 function page(type = 'phone', extra = {}, options = new Map()) {
   const writes = [], timers = new Map(), logs = [];
   let nextTimer = 0;
@@ -158,8 +159,8 @@ for (const type of ['phone', 'tablet', 'pc']) {
       const restored = page(type, { pageWidth: height, pageHeight: w, remoteToolbarCollapsed: true }, h.options).p;
       restored.loadRemoteToolbarPosition();
       assert.equal(restored.remoteToolbarDockEdge, '');
-      assert.equal(restored.getRemoteToolbarCurrentWidth(), 56);
-      near(restored.getRemoteToolbarX(), edge === 'left' ? 8 : height - 56 - 8);
+      assert.equal(restored.getRemoteToolbarCurrentWidth(), 52);
+      near(restored.getRemoteToolbarX(), edge === 'left' ? 8 : height - 52 - 8);
       const before = [h.p.remoteToolbarPositionX, h.p.remoteToolbarPositionY, h.p.remoteToolbarDockEdge];
       const writes = h.writes.length;
       const centerBeforeDrag = h.p.getRemoteToolbarY() + h.p.getRemoteToolbarCurrentHeight() / 2;
@@ -171,7 +172,7 @@ for (const type of ['phone', 'tablet', 'pc']) {
       assert.equal(h.writes.length, writes);
       h.p.beginRemoteToolbarDrag(); h.p.updateRemoteToolbarDrag(edge === 'left' ? w / 2 : -w / 2, 0);
       h.p.finishRemoteToolbarDrag();
-      assert.equal(h.p.remoteToolbarDockEdge, ''); assert.equal(h.p.getRemoteToolbarCurrentWidth(), 56);
+      assert.equal(h.p.remoteToolbarDockEdge, ''); assert.equal(h.p.getRemoteToolbarCurrentWidth(), 52);
       bounded(h.p);
     }
   }
@@ -184,7 +185,7 @@ for (const edge of ['left', 'right']) for (const fontScale of [1, 1.75, 2.4]) {
     assert.equal(p.getRemoteToolbarCurrentHeight(), expanded);
     assert.equal(p.getRemoteToolbarCurrentWidth(), 16);
     p.remoteToolbarDockEdge = '';
-    assert.equal(p.getRemoteToolbarCurrentHeight(), 54);
+    assert.equal(p.getRemoteToolbarCurrentHeight(), 46);
     checks++;
   }
 }
@@ -201,15 +202,15 @@ for (const type of ['phone', 'tablet', 'pc']) {
       h.p.onRemoteToolbarHandleClick();
       assert.equal(h.p.remoteToolbarCollapsed, true, 'first tap must not expand the toolbar');
       assert.equal(h.p.remoteToolbarDockEdge, '', 'first tap undocks the handle');
-      assert.equal(h.p.getRemoteToolbarCurrentWidth(), 56);
-      near(h.p.getRemoteToolbarX(), edge === 'left' ? 8 : w - 56 - 8);
+      assert.equal(h.p.getRemoteToolbarCurrentWidth(), 52);
+      near(h.p.getRemoteToolbarX(), edge === 'left' ? 8 : w - 52 - 8);
       near(h.p.getRemoteToolbarY() + h.p.getRemoteToolbarCurrentHeight() / 2, centerBeforeTap);
       assert.equal(h.writes.length, writesBeforeTap + 1, 'undock persists the chosen position once');
       h.p.onRemoteToolbarHandleClick();
       assert.equal(h.p.remoteToolbarCollapsed, false, 'second tap expands the toolbar');
       h.p.setFloatingPanelCollapsed(false, true);
       assert.equal(h.p.remoteToolbarDockEdge, '', 'folding does not redock after an explicit undock');
-      assert.equal(h.p.getRemoteToolbarCurrentWidth(), 56);
+      assert.equal(h.p.getRemoteToolbarCurrentWidth(), 52);
       h.p.beginRemoteToolbarDrag(); h.p.updateRemoteToolbarDrag(edge === 'left' ? -w : w, 0);
       h.p.finishRemoteToolbarDrag(); assert.equal(h.p.remoteToolbarDockEdge, edge);
       checks++;
@@ -239,8 +240,8 @@ const neverDragged = page('phone', { remoteToolbarCollapsed: false, remoteToolba
   remoteToolbarPositionX: 1, remoteToolbarPositionY: 0.5 });
 neverDragged.p.setFloatingPanelCollapsed(false, true);
 assert.equal(neverDragged.p.remoteToolbarDockEdge, '');
-assert.equal(neverDragged.p.getRemoteToolbarCurrentWidth(), 56, 'collapsing without a drag never docks');
-near(neverDragged.p.getRemoteToolbarX(), neverDragged.p.pageWidth - 56 - 8);
+assert.equal(neverDragged.p.getRemoteToolbarCurrentWidth(), 52, 'collapsing without a drag never docks');
+near(neverDragged.p.getRemoteToolbarX(), neverDragged.p.pageWidth - 52 - 8);
 const keyboardOnly = page('phone', { remoteToolbarCollapsed: true, remoteToolbarDockEdge: 'left',
   remoteToolbarPositionX: 0, remoteToolbarPositionY: 0.5 });
 keyboardOnly.p.setFloatingPanelCollapsed(true, false);

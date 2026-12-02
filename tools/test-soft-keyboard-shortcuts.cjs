@@ -11,6 +11,7 @@ const native = {
   sendPrintableShortcutKey: (code, mask) => { packets.push(['printable', code, mask]); return 0; },
   sendKeyEvent: (code, action, mask) => { packets.push(['control', code, action, mask]); return 0; },
   sendText: text => { packets.push(['text', text]); return 0; },
+  sendImeEdit: (editId, backspaces, text) => { packets.push(['ime', editId, backspaces, text]); return 0; },
   appendDiagnosticLog: (...args) => logs.push(args),
 };
 const context = vm.createContext({ exports: {}, RustDeskNapi: native });
@@ -67,6 +68,16 @@ context.ConnectionService.heldModifierMask = 2;
 context.ConnectionService.hardwareModifierMask = 2;
 assert.deepEqual(send('q', 1), [['printable',81,1]]);
 console.log('PASS preset controls and stale hardware state do not contaminate soft-keyboard modifiers');
+packets.length = 0;
+for (const mods of [1, 4, 8]) {
+  context.ConnectionService.heldModifierMask = mods;
+  assert.equal(context.ConnectionService.sendImeEdit(1, 2, '测试'), -4);
+}
+assert.deepEqual(packets, [], 'IME correction must not send Backspace while a shortcut modifier is held');
+context.ConnectionService.heldModifierMask = 0;
+assert.equal(context.ConnectionService.sendImeEdit(2, 1, '测试'), 0);
+assert.deepEqual(packets, [['ime', 2, 1, '测试']]);
+console.log('PASS IME replacement is kept separate from active modifier shortcuts');
 
 const napi = read('entry/src/main/ets/service/RustDeskNapi.ets');
 const cpp = read('entry/src/main/cpp/napi_init.cpp');
@@ -77,5 +88,8 @@ assert.match(cpp, /rust_send_printable_shortcut_key\(keyCode, modifierMask\)/);
 assert.match(cpp, /"sendPrintableShortcutKey", nullptr, SendPrintableShortcutKey/);
 assert.match(header, /int rust_send_printable_shortcut_key\(int key_code, int modifier_mask\)/);
 assert.match(rust, /input_compat::printable_shortcut_key\(key_code, modifier_mask\)/);
+assert.match(cpp, /"input-ime: edit="/, 'content-free network result must be exported, not hidden in private debug logs');
+assert.match(rust, /input-ime: edit=\{edit_id\} phase=write_failed written=\{written\} events=\{total\}/);
+assert.match(rust, /input-ime: edit=\{edit_id\} phase=written events=\{total\}/);
 assert(logs.some(v => v[1].includes('printable_key=redacted modifiers=1 result=0')));
 console.log('PASS separate ArkTS/NAPI/Rust route and shortcut-only diagnostic metadata');

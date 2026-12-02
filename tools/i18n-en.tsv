@@ -16,6 +16,12 @@
 收起触控板	Hide trackpad
 ‹ 触控板	‹ Trackpad
 上画面下键盘	Picture above keyboard
+2.0.14（2000014）· 键盘与远控操作优化	2.0.14 (2000014) · Keyboard and remote control improvements
+修复手机键盘选词或纠错时可能丢字的问题，完善不记录输入内容的诊断。	Fixed a case where selecting a candidate or correcting text on the phone keyboard could lose characters. Diagnostics do not record input contents.
+虚拟鼠标将滚动条与中键分开，支持点按、长按连续滚动和滑动；光标与鼠标面板在画面边缘保持同步。	The virtual mouse separates the scroll strip from middle click, supports tap, hold to scroll and swipe, and keeps the cursor and mouse panel aligned at the edge of the remote view.
+折叠屏和分屏触控板支持单击、双击、双指右击和双指滚动，减少滚动时误触右键。	The foldable and split-layout trackpad supports tap, double tap, two-finger right click and two-finger scrolling, reducing accidental right clicks during scrolling.
+折叠后的控制按钮换成滑杆图标，大小与悬浮键盘按钮一致，保留拖动和贴边吸附。	The collapsed Controls button now uses a slider icon and matches the floating keyboard button in size. Dragging and edge docking remain available.
+未能发送删除操作，请重试	Could not send the deletion. Please try again.
 2.0.13（2000013）· 折叠屏与键盘分屏	2.0.13 (2000013) · Foldable and split keyboard
 支持折叠屏横向半折时自动进入悬停布局：上半屏显示远控画面，下半屏显示键盘，右侧可拉出触控板。	Supported foldables automatically enter hover layout when half-folded in landscape: remote view above, keyboard below, with a slide-out trackpad.
 手机和平板可在「控 → 画面 → 上画面下键盘」手动分屏，支持系统中文输入法；收起输入法后，下方仍可用作触控板。	On phones and tablets, use Controls > View > Picture above keyboard for a manual split. The system Chinese keyboard is supported, and the lower area remains a trackpad after it is dismissed.

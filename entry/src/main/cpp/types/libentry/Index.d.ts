@@ -128,6 +128,7 @@ export const sendCtrlAltDel: () => number;
 export const canSendCtrlAltDel: () => boolean;
 export const sendPhysicalKeyEvent: (hidCode: number, action: number, modifierMask?: number) => number;
 export const sendText: (text: string) => number;
+export const sendImeEdit: (editId: number, backspaces: number, text: string) => number;
 export const send2FA: (code: string, trustThisDevice: boolean) => number;
 export const getEnableTrustedDevices: () => boolean;
 export const takeTrustedDeviceNotice: () => number;

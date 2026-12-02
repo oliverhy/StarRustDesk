@@ -1050,6 +1050,16 @@ export class ConnectionService {
     return RustDeskNapi.sendText(text)
   }
 
+  static sendImeEdit(editId: number, backspaces: number, text: string): number {
+    // Do not synthesize an IME replacement while a keyboard shortcut
+    // modifier could turn its Backspace events into word/line deletions.
+    if (backspaces > 0 && (ConnectionService.getKeyModifierMask() &
+      (ConnectionService.MODIFIER_CONTROL | ConnectionService.MODIFIER_ALT | ConnectionService.MODIFIER_META)) !== 0) {
+      return -4
+    }
+    return RustDeskNapi.sendImeEdit(editId, backspaces, text)
+  }
+
   static sendCtrlAltDel(): number {
     return RustDeskNapi.sendCtrlAltDel()
   }

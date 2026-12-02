@@ -10,6 +10,7 @@ for (const file of ['GamepadMapping', 'GameScreenControls', 'VirtualGamepadGeome
   Object.assign(ctx, ctx.exports);
 }
 const source = read('entry/src/main/ets/pages/RemotePage.ets');
+vm.runInNewContext(ts.transpile(source.match(/^const FLOATING_LAUNCHER_(?:WIDTH|HEIGHT):.*$/gm).join('\n')), ctx);
 const method = name => {
   const start = source.indexOf('\n  ' + name + '(');
   assert(start >= 0, name);
@@ -32,7 +33,7 @@ for (const [w, h] of [[360, 720], [720, 720], [800, 360], [1024, 600], [1024, 76
     if (screenOn && !layout.fits) continue;
     const obstacles = boxes(w, h);
     if (screenOn) obstacles.push(...layout.placements.map(k => ({ x:k.x, y:k.y, width:k.size, height:k.size })));
-    const tw = collapsed ? 56 : Math.min(350, w - 16), th = collapsed ? 54 : 62;
+    const tw = collapsed ? 52 : Math.min(350, w - 16), th = collapsed ? 46 : 62;
     const toolbar = { x:collapsed ? w - tw - 8 : (w - tw) / 2, y:h - th - 18, width:tw, height:th };
     const keyboard = { x:w - 64, y:h - 118, width:52, height:46 };
     const before = JSON.stringify({ toolbar, keyboard, obstacles });

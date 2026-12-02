@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.13'
-export const RELEASE_NOTES_BUILD: string = '2000013'
+export const RELEASE_NOTES_VERSION: string = '2.0.14'
+export const RELEASE_NOTES_BUILD: string = '2000014'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,12 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.0.14（2000014）· 键盘与远控操作优化', [
+            '修复手机键盘选词或纠错时可能丢字的问题，完善不记录输入内容的诊断。',
+            '虚拟鼠标将滚动条与中键分开，支持点按、长按连续滚动和滑动；光标与鼠标面板在画面边缘保持同步。',
+            '折叠屏和分屏触控板支持单击、双击、双指右击和双指滚动，减少滚动时误触右键。',
+            '折叠后的控制按钮换成滑杆图标，大小与悬浮键盘按钮一致，保留拖动和贴边吸附。'
+          ])
           this.buildSection('2.0.13（2000013）· 折叠屏与键盘分屏', [
             '支持折叠屏横向半折时自动进入悬停布局：上半屏显示远控画面，下半屏显示键盘，右侧可拉出触控板。',
             '手机和平板可在「控 → 画面 → 上画面下键盘」手动分屏，支持系统中文输入法；收起输入法后，下方仍可用作触控板。',

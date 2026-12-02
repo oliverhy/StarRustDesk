@@ -290,12 +290,19 @@ const PEER_ROUTE_HISTORY_OPTION: &str = "peer-route-history-v1";
 const PEER_ROUTE_HISTORY_TTL_MS: u64 = 30 * 60 * 1_000;
 const PEER_ROUTE_HISTORY_MAX_ENTRIES: usize = 128;
 const PEER_ROUTE_HISTORY_MAX_FAILURES: u8 = 3;
+const MAX_IME_BACKSPACES: u32 = 512;
+const MAX_IME_TEXT_BYTES: usize = 128 * 1024;
 
 enum QueuedPeerCommand {
     Message {
         session_id: u64,
         message: PeerMessage,
         voice_timestamp: i64,
+    },
+    ImeEdit {
+        session_id: u64,
+        edit_id: u32,
+        messages: Vec<PeerMessage>,
     },
     StartUpload {
         session_id: u64,
@@ -1987,11 +1994,60 @@ pub extern "C" fn rust_send_text(text: *const c_char) -> i32 {
     if text.is_empty() {
         return 0;
     }
+    queue_peer_message(ime_text_message(text))
+}
+
+fn ime_text_message(text: &str) -> PeerMessage {
     let mut event = KeyEvent::new();
-    event.set_seq(text.to_string());
-    let mut msg = PeerMessage::new();
-    msg.set_key_event(event);
-    queue_peer_message(msg)
+    event.set_seq(text.to_owned());
+    let mut message = PeerMessage::new();
+    message.set_key_event(event);
+    message
+}
+
+fn build_ime_edit_messages(
+    backspaces: u32, text: &str, mode: i32, platform: &str, kvm: bool,
+) -> Option<Vec<PeerMessage>> {
+    if backspaces > MAX_IME_BACKSPACES || text.len() > MAX_IME_TEXT_BYTES ||
+        (backspaces == 0 && text.is_empty()) || text.contains(['\n', '\r', '\0']) {
+        return None;
+    }
+    let mut messages = Vec::with_capacity(backspaces as usize + usize::from(!text.is_empty()));
+    if backspaces > 0 {
+        let mut deletion = PeerMessage::new();
+        deletion.set_key_event(input_compat::control_key_event(8, 2, 0, mode, platform, kvm));
+        messages.resize(backspaces as usize, deletion);
+    }
+    if !text.is_empty() {
+        messages.push(ime_text_message(text));
+    }
+    Some(messages)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_send_ime_edit(
+    edit_id: u32, backspaces: u32, text: *const c_char, text_len: usize,
+) -> i32 {
+    if edit_id == 0 || text.is_null() || text_len > MAX_IME_TEXT_BYTES || backspaces > MAX_IME_BACKSPACES {
+        return -3;
+    }
+    let session_id = SESSION_ID.load(Ordering::SeqCst);
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        return -1;
+    }
+    let Ok(text) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(text.cast::<u8>(), text_len) }) else {
+        return -3;
+    };
+    let platform = CURRENT_PEER_PLATFORM.lock().map(|p| p.clone()).unwrap_or_default();
+    let Some(messages) = build_ime_edit_messages(backspaces, text, INPUT_KEYBOARD_MODE.load(Ordering::SeqCst),
+        &platform, PEER_IS_ONE_KVM.load(Ordering::SeqCst)) else {
+        return -3;
+    };
+    let Ok(sender) = peer_sender_for_session(session_id) else { return -2; };
+    // One channel command: a rejected enqueue cannot leave deletion events
+    // behind. This is not a transaction on the remote application.
+    sender.send(QueuedPeerCommand::ImeEdit { session_id, edit_id, messages })
+        .map(|_| 0).unwrap_or(-2)
 }
 
 #[no_mangle]
@@ -2869,6 +2925,7 @@ async fn send_file_command(
             message,
             ..
         } => command_session == session_id && stream.send(&message).await.is_ok(),
+        QueuedPeerCommand::ImeEdit { .. } => false,
         QueuedPeerCommand::StartUpload {
             session_id: command_session,
             job,
@@ -6223,12 +6280,16 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                         };
                         let command_session_id = match &command {
                             QueuedPeerCommand::Message { session_id, .. }
+                            | QueuedPeerCommand::ImeEdit { session_id, .. }
                             | QueuedPeerCommand::StartUpload { session_id, .. }
                             | QueuedPeerCommand::StartDownload { session_id, .. }
                             | QueuedPeerCommand::CancelTransfer { session_id }
                             | QueuedPeerCommand::Close { session_id, .. } => *session_id,
                         };
                         if SESSION_ID.load(Ordering::SeqCst) != command_session_id {
+                            if let QueuedPeerCommand::ImeEdit { edit_id, .. } = &command {
+                                emit_event(&format!("input-ime: edit={edit_id} phase=stale written=0"));
+                            }
                             emit_event("skip stale peer command");
                             true
                         } else {
@@ -6250,6 +6311,22 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                                         emit_event(&format!("peer-login: request_written session_id={session_id} elapsed_ms={}", receive_started_at.elapsed().as_millis()));
                                     }
                                     trace_input_message("network_sent", &message);
+                                    true
+                                }
+                                QueuedPeerCommand::ImeEdit { edit_id, messages, .. } => {
+                                    let total = messages.len();
+                                    for (written, message) in messages.iter().enumerate() {
+                                        if SESSION_ID.load(Ordering::SeqCst) != command_session_id {
+                                            emit_event(&format!("input-ime: edit={edit_id} phase=stale written={written}"));
+                                            return;
+                                        }
+                                        if let Err(error) = stream.send(message).await {
+                                            emit_event(&format!("input-ime: edit={edit_id} phase=write_failed written={written} events={total}"));
+                                            mark_connection_lost(command_session_id, &error.to_string());
+                                            return;
+                                        }
+                                    }
+                                    emit_event(&format!("input-ime: edit={edit_id} phase=written events={total}"));
                                     true
                                 }
                                 QueuedPeerCommand::StartUpload { job, receive, .. } => {
@@ -7813,13 +7890,7 @@ fn enqueue_peer_message_for_session(session_id: u64, msg: PeerMessage) -> Result
         return sender.send(QueuedPeerCommand::Message { session_id, message: msg, voice_timestamp: 0 })
             .map_err(|_| hbb_common::anyhow::anyhow!("file session closed"));
     }
-    let sender = PEER_MESSAGE_SENDER
-        .lock()
-        .map_err(|_| hbb_common::anyhow::anyhow!("sender lock poisoned"))?
-        .as_ref()
-        .filter(|(stored_session_id, _)| *stored_session_id == session_id)
-        .map(|(_, sender)| sender.clone())
-        .ok_or_else(|| hbb_common::anyhow::anyhow!("not connected"))?;
+    let sender = peer_sender_for_session(session_id)?;
     sender
         .send(QueuedPeerCommand::Message {
             session_id,
@@ -7827,6 +7898,16 @@ fn enqueue_peer_message_for_session(session_id: u64, msg: PeerMessage) -> Result
             voice_timestamp: 0,
         })
         .map_err(|_| hbb_common::anyhow::anyhow!("sender closed"))
+}
+
+fn peer_sender_for_session(session_id: u64) -> Result<tokio_mpsc::UnboundedSender<QueuedPeerCommand>, hbb_common::anyhow::Error> {
+    PEER_MESSAGE_SENDER
+        .lock()
+        .map_err(|_| hbb_common::anyhow::anyhow!("sender lock poisoned"))?
+        .as_ref()
+        .filter(|(stored_session_id, _)| *stored_session_id == session_id)
+        .map(|(_, sender)| sender.clone())
+        .ok_or_else(|| hbb_common::anyhow::anyhow!("not connected"))
 }
 
 fn key_code_to_control(key_code: i32) -> Option<ControlKey> {

@@ -17,11 +17,19 @@ const methods = ['sendKeyboardText', 'sendKeyboardTextSegment', 'getPrintableSho
   'resetKeyboardCaptureBuffer', 'handleRemoteKeyboardPaste', 'stagePendingKeyboardText',
   'showPendingKeyboardTextDialog', 'copyPendingKeyboardText', 'confirmDiscardPendingKeyboardText',
   'handleRemoteKeyboardSubmit', 'finishRemoteKeyboardSubmit', 'handleDirectKeyboardChange'];
-let packets, logs, dialogs, copied, sendResult, clipboardResult;
+let packets, edits, logs, dialogs, copied, toasts, sendResult, clipboardResult;
 const context = vm.createContext({
   ConnectionStatus: { CONNECTED: 2 }, KEYBOARD_CAPTURE_SENTINEL: '1'.repeat(64),
   ConnectionService: {
     sendText(value) { packets.push(['text', value]); return sendResult; },
+    sendImeEdit(id, removed, value) {
+      edits.push([id, removed, value]);
+      if (sendResult === 0) {
+        for (let i = 0; i < removed; i++) packets.push(['control', 8]);
+        if (value.length > 0) packets.push(['text', value]);
+      }
+      return sendResult;
+    },
     sendPrintableShortcutKey(code, mask) { packets.push(['shortcut', code, mask]); return sendResult; },
   },
   RustDeskNapi: {
@@ -33,16 +41,16 @@ const context = vm.createContext({
 vm.runInContext(ts.transpileModule(`class Page { ${methods.map(method).join('\n')} } globalThis.Page=Page;`,
   { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText, context);
 function setup() {
-  packets = []; logs = []; dialogs = []; copied = []; sendResult = 0; clipboardResult = 0;
+  packets = []; edits = []; logs = []; dialogs = []; copied = []; toasts = []; sendResult = 0; clipboardResult = 0;
   const p = Object.assign(new context.Page(), {
     remotePageVisible: true, showKeyboardPanel: true, connectionStatus: 2, keyboardHideOnSubmit: false,
     pendingKeyboardText: '', pendingKeyboardContextText: '', pendingKeyboardNeedsReview: false, pendingKeyboardReason: '',
     pendingKeyboardRevision: 0, pendingKeyboardDialogVisible: false, pendingKeyboardCopying: false,
-    keyboardComposing: false, keyboardSubmitPending: false, uiLanguage: 'zh-Hans',
+    keyboardComposing: false, keyboardSubmitPending: false, keyboardEditId: 0, uiLanguage: 'zh-Hans',
     allowWaylandText: () => true, getVirtualModifierMask: () => 0,
     getUIContext: () => ({ showAlertDialog(dialog) { dialogs.push(dialog); } }),
     sendControlKey(code) { packets.push(['control', code]); },
-    showFileToast() {}, traceRemoteKeyboardState() {},
+    showFileToast(value) { toasts.push(value); }, traceRemoteKeyboardState() {},
     closeRemoteKeyboard() { this.showKeyboardPanel = false; this.resetKeyboardCaptureBuffer(); },
   });
   p.resetKeyboardCaptureBuffer();
@@ -135,10 +143,42 @@ async function main() {
   });
   test('replacement after a queue failure preserves the entire requested value for review', () => {
     const p = setup(), base = p.keyboardInput;
-    p.handleDirectKeyboardChange(base + '旧内容', { value: '' }); packets.length = 0;
+    p.handleDirectKeyboardChange(base + '旧内容', { value: '' }); packets.length = 0; edits.length = 0;
     sendResult = -1; p.handleDirectKeyboardChange(base + '新内容', { value: '' });
     assert.equal(p.pendingKeyboardText, '新内容'); assert(p.pendingKeyboardNeedsReview);
-    assert.deepEqual(packets, [['control', 8], ['control', 8], ['control', 8], ['text', '新内容']]);
+    assert.deepEqual(packets, [], 'no Backspace may be sent if the replacement batch is rejected');
+    assert.deepEqual(edits, [[2, 3, '新内容']]);
+    assert(logs.some(([tag, line]) => tag === 'input-ime' && line === 'edit=2 phase=rejected result=-1'));
+    assert(!JSON.stringify(logs).includes('新内容') && !JSON.stringify(logs).includes('旧内容'));
+  });
+  test('successful IME correction is one ordered batch, before deferred Enter, without duplication', () => {
+    const p = setup(), base = p.keyboardInput;
+    p.handleDirectKeyboardChange(base + '已🙂', { value: '' }); packets.length = 0; edits.length = 0;
+    p.handleDirectKeyboardChange(base + '已😉', { value: '😉' });
+    p.handleRemoteKeyboardSubmit({ keepEditableState() {} });
+    p.handleDirectKeyboardChange(base + '已😉', { value: '' });
+    assert.deepEqual(edits, [[2, 1, '😉']], 'a supplementary character needs one Backspace, not two UTF-16 units');
+    assert.deepEqual(packets, [['control', 8], ['text', '😉'], ['control', 13]]);
+    assert(logs.some(([tag, line]) => tag === 'input-ime' && line === 'edit=2 phase=queued result=0'));
+    assert(!JSON.stringify(logs).includes('😉'));
+  });
+  test('a failed delete-all keeps the previous shadow, warns, and cancels deferred Enter', () => {
+    const p = setup(), base = p.keyboardInput;
+    p.handleDirectKeyboardChange(base + '留', { value: '' }); packets.length = 0; edits.length = 0;
+    p.handleDirectKeyboardChange(base + '留', { value: '留' });
+    p.handleRemoteKeyboardSubmit({ keepEditableState() {} });
+    sendResult = -2; p.handleDirectKeyboardChange(base, { value: '' });
+    assert.deepEqual(edits, [[2, 1, '']]); assert.deepEqual(packets, []);
+    assert.equal(p.keyboardInput, base + '留'); assert.equal(p.directKeyboardCommittedText, base + '留');
+    assert.equal(p.keyboardSubmitPending, false); assert.equal(toasts.length, 1);
+  });
+  test('Wayland text denied before an IME replacement does not send deletions', () => {
+    const p = setup(), base = p.keyboardInput;
+    p.handleDirectKeyboardChange(base + '原文', { value: '' }); packets.length = 0; edits.length = 0;
+    p.allowWaylandText = () => false;
+    p.handleDirectKeyboardChange(base + '替换文', { value: '' });
+    assert.deepEqual(edits, []); assert.deepEqual(packets, []);
+    assert.equal(p.pendingKeyboardText, '替换文');
   });
   test('later and rejected discard keep the original pending text', () => {
     const p = setup(), value = '原文\n待处理'; p.handleRemoteKeyboardPaste(value, pasteEvent());

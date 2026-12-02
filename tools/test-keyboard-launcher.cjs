@@ -12,7 +12,8 @@ function method(name) {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
 const context = vm.createContext({});
-vm.runInContext(ts.transpile('class Page {' + ['getKeyboardLauncherBase', 'getKeyboardUsablePageHeight', 'clampKeyboardLauncherOffset'].map(method).join('\n') +
+const launcherSize = source.match(/^const FLOATING_LAUNCHER_(?:WIDTH|HEIGHT):.*$/gm).join('\n');
+vm.runInContext(ts.transpile(launcherSize + '\nclass Page {' + ['getKeyboardLauncherBase', 'getKeyboardUsablePageHeight', 'clampKeyboardLauncherOffset'].map(method).join('\n') +
   '} globalThis.Page = Page;'), context);
 let count = 0;
 for (const [width, height, landscape] of [[360, 800, false], [800, 840, false], [840, 400, true],
@@ -55,7 +56,7 @@ const visible = new Function('ConnectionStatus', `return function () { return ($
 const gates = ['showGestureHelp', 'showKeyboardSettings', 'showMouseSettings', 'showKeyboardCalibration',
   'showRemoteFileBrowser', 'showMobileActions', 'showToolbarOrderEditor', 'showCommunicationPanel'];
 function state() {
-  return { connectionStatus: 2, fileOnly: false, isHandheldDevice: () => true,
+  return { connectionStatus: 2, fileOnly: false, foldHoverTop: 0, isHandheldDevice: () => true,
     ...Object.fromEntries(gates.map(name => [name, false])) };
 }
 assert(!/remoteToolbarCollapsed|keyboardToolsCollapsed/.test(expression), 'visibility must not depend on either toolbar collapse state');
@@ -65,6 +66,7 @@ for (const remoteToolbarCollapsed of [false, true]) for (const keyboardToolsColl
     assert(visible.call(p), 'launcher stays mounted with controls expanded/collapsed and keyboard open/closed');
     for (const name of gates) assert(!visible.call({ ...p, [name]: true }), `modal gate ${name} remains in force`);
     assert(!visible.call({ ...p, fileOnly: true }), 'no keyboard launcher in file-only session');
+    assert(!visible.call({ ...p, foldHoverTop: 180 }), 'fold hover has its own keyboard controls');
     assert(!visible.call({ ...p, isHandheldDevice: () => false }), 'desktop policy remains unchanged');
     for (const connectionStatus of [0, 1, 3, 4]) assert(!visible.call({ ...p, connectionStatus }), 'only connected sessions show launcher');
   }

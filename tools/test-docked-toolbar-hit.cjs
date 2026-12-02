@@ -67,7 +67,8 @@ const methods = ['getRemoteToolbarButtonHeight', 'getRemoteToolbarHeight', 'getR
   assert(start >= 0, name);
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }).join('\n');
-vm.runInContext(ts.transpile(`class Page {${methods}\n buildDockedButton() {${dockButton}\n} } globalThis.Page = Page;`), context);
+const launcherSize = source.match(/^const FLOATING_LAUNCHER_(?:WIDTH|HEIGHT):.*$/gm).join('\n');
+vm.runInContext(ts.transpile(`${launcherSize}\nclass Page {${methods}\n buildDockedButton() {${dockButton}\n} } globalThis.Page = Page;`), context);
 let count = 0;
 function test(name, fn) { fn(); count++; console.log('PASS ' + name); }
 for (const edge of ['left', 'right']) for (const rectangular of [false, true]) {

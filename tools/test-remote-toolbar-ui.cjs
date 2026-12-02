@@ -24,8 +24,17 @@ expect(theme, /CONTROL_SELECTED_TEXT:\s*ResourceColor\s*=\s*'#246BCE'/,
   'light toolbar selection text must remain readable blue')
 expect(remotePage, /@State remoteToolbarCollapsed:\s*boolean\s*=\s*false/,
   'remote toolbar must support a collapsed state')
-expect(remotePage, /buildFloatingToolbar\(\)[\s\S]*Text\(translate\('控', this\.uiLanguage\)\)[\s\S]*setFloatingPanelCollapsed\(false, false\)/,
-  'collapsed remote toolbar must expose a compact restore button')
+const floatingToolbar = remotePage.slice(remotePage.indexOf('\n  buildFloatingToolbar()'),
+  remotePage.indexOf('\n  buildFullscreenButton('))
+expect(floatingToolbar, /Image\(\$r\('app\.media\.remote_control_launcher'\)\)\s*\.width\(FLOATING_LAUNCHER_ICON_SIZE\)\.height\(FLOATING_LAUNCHER_ICON_SIZE\)/,
+  'collapsed remote toolbar uses the same icon box as the keyboard launcher')
+expect(floatingToolbar, /\.accessibilityText\(translate\('控', this\.uiLanguage\)\)[\s\S]*this\.onRemoteToolbarHandleClick\(\)/,
+  'the new icon keeps the accessible name and existing tap behavior')
+if (/\bText\(translate\('控',/.test(floatingToolbar)) throw new Error('collapsed toolbar must not render the old text label')
+expect(remotePage, /buildKeyboardLauncher\(\)\s*\{[\s\S]*?Image\(\$r\('app\.media\.keyboard_launcher'\)\)\s*\.width\(FLOATING_LAUNCHER_ICON_SIZE\)\.height\(FLOATING_LAUNCHER_ICON_SIZE\)[\s\S]*?\.width\(FLOATING_LAUNCHER_WIDTH\)\.height\(FLOATING_LAUNCHER_HEIGHT\)/,
+  'the keyboard and control launchers share size definitions')
+const controlIcon = fs.readFileSync(path.join(root, 'entry/src/main/resources/base/media/remote_control_launcher.svg'), 'utf8')
+expect(controlIcon, /viewBox="0 0 24 24"/, 'control launcher must fit the keyboard SVG view box')
 expect(remotePage, /beginRemoteToolbarDrag\(\)[\s\S]*updateRemoteToolbarDrag\(offsetX:\s*number,\s*offsetY:\s*number\)/,
   'remote toolbar must support bounded dragging')
 expect(remotePage, /controlSelectedBackgroundColor\(\)[\s\S]*CONTROL_SELECTED_BG_DARK[\s\S]*CONTROL_SELECTED_BG/,
@@ -80,12 +89,12 @@ expect(remotePage, /Button\(translate\('左键'[\s\S]*?handleVirtualMouseButtonT
   'both virtual mouse buttons must use the conflict-free touch handler')
 expect(remotePage, /clickVirtualMouseButtonFallback[\s\S]*virtualMouseLastTouchResolvedAt[\s\S]*clickVirtualMouseButton[\s\S]*handleVirtualMouseButtonTouch\('left'[\s\S]*clickVirtualMouseButtonFallback\('left'/,
   'virtual mouse buttons must provide a deduplicated click fallback')
-expect(remotePage, /handleVirtualMouseWheelTouch[\s\S]*virtualMouseWheelTouchMoved[\s\S]*sendVirtualMouseWheel[\s\S]*clickVirtualMouseButton\('middle'\)/,
-  'the center wheel must distinguish scrolling from a middle click')
-expect(remotePage, /VIRTUAL_MOUSE_WHEEL_BUTTON_STEP:\s*number\s*=\s*1[\s\S]*sendVirtualMouseWheel/,
-  'virtual wheel buttons must send a precise single detent, not a multi-step jump')
-expect(remotePage, /buildVirtualMouseWheelIcon\(1\)[\s\S]*?\.position\(\{ x: 29, y: 0 \}\)[\s\S]*?\.zIndex\(2\)/,
-  'virtual wheel controls must stay above the overlapping mouse drag body')
+expect(remotePage, /virtualMouseSideActive === 3[\s\S]*?if \(middle\) this\.clickVirtualMouseButton\('middle'\)/,
+  'only the independent middle button can send a middle click')
+expect(remotePage, /remoteWheel\.convert\(0, Math\.sign\(delta\), 'virtual'/,
+  'each virtual wheel send must be one signed detent')
+expect(remotePage, /handleVirtualMouseWheelTouch\(3, event\)[\s\S]*?buildVirtualMouseWheelIcon\(1\)[\s\S]*?\.position\(\{ x: 164, y: 0 \}\)/,
+  'wheel rail must be separated from both the drag body and middle button')
 expect(remotePage, /setKeyboardAvoidMode\(this\.foldHoverTop > 0 \? KeyboardAvoidMode\.NONE : KeyboardAvoidMode\.RESIZE\)/,
   'the keyboard resizes the normal viewport but must not move the fold hover upper pane')
 expect(remotePage, /\.height\(this\.getRemoteCanvasHeight\(\)\)[\s\S]*?minHeight: this\.foldHoverTop > 0 \? 0 : this\.keyboardViewportHeight[\s\S]*?\.align\(Alignment.TopStart\)/,

@@ -35,15 +35,18 @@ function method(name) {
 }
 const events = [];
 const timers = new Map();
+const dueAt = new Map();
 let nextTimer = 0;
+let now = 1000;
 let imeOpenRequests = 0;
 let avoidMode = '';
 let localPreference = '';
 const TouchType = { Down: 0, Up: 1, Move: 2, Cancel: 3 };
 const sandbox = { TouchType, ConnectionStatus: { CONNECTED: 1 }, VIRTUAL_MODIFIER_CTRL: 17,
   manualSplitKeyboardLayout, MANUAL_SPLIT_KEYBOARD_OPTION, KeyboardAvoidMode: { NONE: 'none' },
-  setTimeout: callback => { timers.set(++nextTimer, callback); return nextTimer; },
-  clearTimeout: id => timers.delete(id),
+  Date: { now: () => now },
+  setTimeout: (callback, delay) => { timers.set(++nextTimer, callback); dueAt.set(nextTimer, now + delay); return nextTimer; },
+  clearTimeout: id => { timers.delete(id); dueAt.delete(id); },
   ConnectionService: { sendMouseEvent: (x, y, action) => events.push(action),
     sendKeyEvent: code => events.push(['key', code]), sendShortcutKey: (key, mods) => events.push(['shortcut', key, mods]) },
   RustDeskNapi: { appendDiagnosticLog() {}, setOption(key, value) {
@@ -51,11 +54,15 @@ const sandbox = { TouchType, ConnectionStatus: { CONNECTED: 1 }, VIRTUAL_MODIFIE
   } } };
 const functions = ['applyFoldHoverLayout', 'releaseFoldHoverInputs', 'releaseFoldPadPointer', 'setFoldHoverPadOpen',
   'foldHoverCanInput', 'splitTrackpadCanInput', 'handleFoldHoverKey', 'syncFoldPadPointer', 'handleFoldPadButton', 'handleFoldPadTouch',
+  'finishFoldPadGesture', 'clearFoldPadTap', 'canClickFoldPad', 'flushFoldPadTap', 'tapFoldPad', 'beginFoldPadContact',
   'canUseManualSplitKeyboard', 'getSplitInputPageHeight', 'readManualSplitKeyboardLayout', 'toggleManualSplitKeyboard',
   'refreshFoldHoverLayout'];
-vm.runInNewContext(ts.transpile('class FoldPage {' + functions.map(method).join('\n') + '} globalThis.FoldPage = FoldPage;'), sandbox);
+const constants = page.match(/^const FOLD_PAD_[A-Z_]+: number = \d+;/gm).join('\n');
+vm.runInNewContext(ts.transpile(constants + '\nclass FoldPage {' + functions.map(method).join('\n') +
+  '} globalThis.FoldPage = FoldPage;'), sandbox);
 const p = Object.assign(new sandbox.FoldPage(), {
   foldHoverTop: 0, foldPadButton: 0, foldPadTouchId: -1, foldPadSecondId: -1, remoteWidth: 1920, remoteHeight: 1080,
+  foldPadButtonTouchId: -1, foldPadTapTimer: -1,
   remoteSplitInputMode: 'none', remotePageVisible: true, foldHoverTimer: -1, pageWidth: 690, pageHeight: 658,
   keyboardLayoutHeight: 0, controlMenuKeyboardInset: 0, isHandheldDevice: () => true,
   readFoldHoverLayout: () => undefined, readHorizontalFoldLayout: () => undefined, setControlMenu() {},
@@ -81,15 +88,89 @@ const e = (type, touches, changedTouches = touches) => ({ type: TouchType[type],
 const a = { id: 1, windowX: 30, windowY: 25 };
 const b = { id: 2, windowX: 40, windowY: 25 };
 const c = { id: 3, windowX: 40, windowY: 55 };
+function advance(ms) {
+  const until = now + ms;
+  while (true) {
+    const [next, time] = [...dueAt].filter(([id, time]) => timers.has(id) && time <= until)
+      .sort((left, right) => left[1] - right[1])[0] ?? [];
+    if (next === undefined) break;
+    now = time;
+    const callback = timers.get(next);
+    timers.delete(next); dueAt.delete(next);
+    callback();
+  }
+  now = until;
+}
+const tap = (point = a) => {
+  p.handleFoldPadTouch(e('Down', [point]));
+  advance(20);
+  p.handleFoldPadTouch(e('Up', [], [point]));
+};
+const pair = () => {
+  p.handleFoldPadTouch(e('Down', [a]));
+  advance(35);
+  p.handleFoldPadTouch(e('Down', [a, b], [b]));
+};
 p.applyFoldHoverLayout(layout);
 p.handleFoldHoverKey('A');
 p.handleFoldHoverKey('Ctrl');
 p.handleFoldHoverKey('C');
 assert.deepEqual(events.splice(0), [['text', 'a'], ['shortcut', 67, 1]]);
 p.setFoldHoverPadOpen(true);
-p.handleFoldPadTouch(e('Down', [a]));
-p.handleFoldPadTouch(e('Up', [], [a]));
+tap();
+advance(259);
+assert.deepEqual(events.splice(0), [], 'wait for a possible second tap');
+advance(1);
 assert.deepEqual(events.splice(0), [0, 1, 2]);
+tap();
+advance(65);
+tap({ ...a, windowX: 34 });
+assert.deepEqual(events.splice(0), [0, 1, 2, 1, 2], 'double tap sends two balanced clicks immediately at one hotspot');
+advance(300);
+assert.deepEqual(events.splice(0), [], 'no delayed third click after a double tap');
+tap();
+advance(55);
+tap({ ...a, windowX: 66 });
+assert.deepEqual(events.splice(0), [0, 1, 2], 'far-apart taps resolve as independent singles');
+advance(260);
+assert.deepEqual(events.splice(0), [0, 1, 2]);
+pair();
+advance(35);
+p.handleFoldPadTouch(e('Move', [{ ...a, windowY: 27 }, { ...b, windowY: 27 }]));
+p.handleFoldPadTouch(e('Up', [a], [b]));
+assert.deepEqual(events.splice(0), [], 'right click must wait for both fingers to lift');
+p.handleFoldPadTouch(e('Up', [], [a]));
+assert.deepEqual(events.splice(0), [0, 3, 4], 'minor jitter does not prevent two-finger right click');
+p.handleFoldPadTouch(e('Down', [a, b], [a, b]));
+p.handleFoldPadTouch(e('Up', [], [a, b]));
+assert.deepEqual(events.splice(0), [0, 3, 4], 'batched touch edges also recognize a two-finger tap');
+for (const interrupt of ['slide after first lifts', 'slide only at release', 'third finger', 'long hold', 'cancel', 'late second']) {
+  p.handleFoldPadTouch(e('Down', [a]));
+  advance(interrupt === 'late second' ? 155 : 25);
+  p.handleFoldPadTouch(e('Down', [a, b], [b]));
+  if (interrupt === 'third finger') {
+    p.handleFoldPadTouch(e('Down', [a, b, c], [c]));
+    p.handleFoldPadTouch(e('Up', [a, b], [c]));
+  }
+  if (interrupt === 'long hold') advance(310);
+  if (interrupt === 'cancel') p.handleFoldPadTouch(e('Cancel', [], []));
+  p.handleFoldPadTouch(e('Up', [b], [interrupt === 'slide only at release' ? { ...a, windowY: 42 } : a]));
+  if (interrupt === 'slide after first lifts') p.handleFoldPadTouch(e('Move', [{ ...b, windowY: 42 }]));
+  p.handleFoldPadTouch(e('Up', [], [b]));
+  advance(275);
+  assert.deepEqual(events.splice(0), [], interrupt + ' must not click or move the pointer');
+}
+for (const interrupt of ['blur', 'cancel', 'close']) {
+  tap();
+  const stale = timers.get(p.foldPadTapTimer);
+  if (interrupt === 'blur') { p.virtualMouseWindowInactive = true; p.releaseFoldHoverInputs(); }
+  if (interrupt === 'cancel') p.handleFoldPadTouch(e('Cancel', [], []));
+  if (interrupt === 'close') p.setFoldHoverPadOpen(false);
+  stale();
+  advance(300);
+  assert.deepEqual(events.splice(0), [], interrupt + ' must discard the pending tap');
+  p.virtualMouseWindowInactive = false; p.setFoldHoverPadOpen(true);
+}
 p.handleFoldPadButton(1, e('Down', [c]));
 p.handleFoldPadTouch(e('Down', [c, a], [a]));
 p.handleFoldPadTouch(e('Move', [c, { ...a, windowX: 48 }]));
@@ -126,6 +207,7 @@ assert.equal(p.foldHoverTop, 329);
 assert.equal(imeOpenRequests, 1, 'resizing or restoring the saved setting must not open the IME');
 p.handleFoldPadTouch(e('Down', [a]));
 p.handleFoldPadTouch(e('Up', [], [a]));
+advance(260);
 assert.deepEqual(events.splice(0), [0, 1, 2], 'manual lower pane is an exposed touchpad');
 p.readFoldHoverLayout = () => layout;
 p.refreshFoldHoverLayout();
@@ -156,4 +238,4 @@ assert.equal(p.connectionStatus, 1);
 assert(!method('applyFoldHoverLayout').match(/disconnect|reconnect|onSurfaceDestroy/i));
 assert.equal((method('buildRemoteScreen').match(/buildRemoteViewportWithQualityMonitor/g) || []).length, 1);
 assert.match(page, /this\.foldHoverTop > 0 \? KeyboardAvoidMode\.NONE : KeyboardAvoidMode\.RESIZE/);
-console.log('PASS hover posture, actual crease, stable session layout, IME isolation, typing, touchpad and releases');
+console.log('PASS fold layout and IME; single/double tap, two-finger right click vs scroll, button drag and safe release');

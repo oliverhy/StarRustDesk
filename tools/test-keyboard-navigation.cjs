@@ -41,7 +41,7 @@ function setup(panel = false) {
   modifierMask = 0;
   const p = new context.Probe();
   p.connectionStatus = 2; p.remotePageVisible = true; p.showKeyboardPanel = panel; p.showCommunicationPanel = false;
-  p.pendingKeyboardText = '';
+  p.pendingKeyboardText = ''; p.keyboardEditId = 0;
   p.navigationKeys = new context.RemoteNavigationKeys(); p.keyboardComposing = false;
   p.drainNativeInputEvents = () => {};
   p.syncModifiersFromKeyEvent = e => { modifierMask = e.mask || 0; };

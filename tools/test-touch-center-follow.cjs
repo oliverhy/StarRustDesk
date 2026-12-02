@@ -31,20 +31,23 @@ const names = ['touchGesturePoint', 'isHandheldDevice', 'shouldFollowTouchMouse'
   'handleTouchpadTouch', 'finishTouchpadTouch', 'remotePointToVisual', 'visualPointToRemote',
   'getDisplayWidth', 'getDisplayHeight', 'getDisplayLeft', 'getDisplayTop',
   'getHorizontalPanLimit', 'getVerticalPanLimit', 'getPanLimit', 'canPanViewport',
+  'finishViewportPan', 'clampViewportOffset', 'clampHorizontalOffset', 'clampVerticalOffset', 'clampOffsetToLimit',
   'clampVirtualMouseX', 'clampVirtualMouseY', 'alignVirtualMouseToRemotePosition',
   'moveVirtualMouseAxis', 'updateVirtualMouseMove', 'beginVirtualMouseMove', 'finishVirtualMouseMove',
   'updatePointerFromVirtualMouse', 'syncVirtualMouseToCurrentPointer',
   'clickVirtualMouseButton', 'beginVirtualMouseButtonDrag', 'finishVirtualMouseButtonDrag',
+  'resetVirtualMouseWheelTouch', 'clearVirtualMouseWheelTimer',
   'handleVirtualMouseButtonTouch', 'resetVirtualMouseButtonTouch', 'releaseVirtualMouseButtons',
   'virtualMouseOverlayX', 'virtualMouseOverlayY', 'virtualMousePointerX', 'virtualMousePointerY'];
 const constants = ['VIRTUAL_MOUSE_BUTTON_DRAG_THRESHOLD','TOUCHPAD_POINTER_SPEED', 'TOUCH_MOVE_THRESHOLD', 'TOUCH_TAP_SLOP',
   'TOUCHPAD_DRAG_START_THRESHOLD', 'TOUCHPAD_DOUBLE_TAP_TIMEOUT_MS',
   'VIRTUAL_MOUSE_POINTER_HOT_X', 'VIRTUAL_MOUSE_POINTER_HOT_Y',
-  'VIRTUAL_MOUSE_WIDTH', 'VIRTUAL_MOUSE_HEIGHT', 'VIRTUAL_MOUSE_RIGHT_OUTSIDE_MARGIN',
-  'VIRTUAL_MOUSE_BOTTOM_OUTSIDE_MARGIN'].map(name => {
+  'VIRTUAL_MOUSE_WIDTH', 'VIRTUAL_MOUSE_HEIGHT'].map(name => {
   const match = source.match(new RegExp('const ' + name + ': number = [^;]+;'));
   assert(match, name); return match[0];
 }).join('\n');
+const panelWidth = Number(source.match(/VIRTUAL_MOUSE_WIDTH: number = (\d+)/)[1]);
+const panelHeight = Number(source.match(/VIRTUAL_MOUSE_HEIGHT: number = (\d+)/)[1]);
 vm.runInContext(ts.transpile(constants + '\nclass Page {' + names.map(method).join('\n') +
   '} globalThis.Page = Page;'), context);
 function make(overrides = {}) {
@@ -57,6 +60,7 @@ function make(overrides = {}) {
     remoteKeyboardEditing: false, remoteKeyboardVisibilityKnown: true, connectionStatus: 2, showVirtualMouse: false,
     leftButtonHeld: false, touchpadDragCandidate: false, tapTimer: -1, lastMoveSentAt: 0, touchpadLastTapAt: 0,
     virtualMouseDragActive: false, virtualMouseLeftDown: false, virtualMouseRightDown: false,
+    virtualMouseSideActive: 0, virtualMouseWheelTimer: -1, virtualMouseWheelEpoch: 0,
     pointerVirtualMoves: 0, pointerVirtualButtonMoves: 0, hasAuthoritativeRemoteCursor: false,
     stopEdgeAutoPan() { this.stops = (this.stops || 0) + 1; },
     updateEdgeAutoPan() { this.edgeCalls = (this.edgeCalls || 0) + 1; },
@@ -177,12 +181,10 @@ test('virtual mouse and arrow move together to the edge, then pan without an arr
   for (const [x, y] of [[20, 10], [40, 30], [2000, 2000], [1990, 1990]]) {
     p.updateVirtualMouseMove(x, y);
     const visual = p.remotePointToVisual(p.lastAbsX, p.lastAbsY);
-    near(p.virtualMouseX, p.virtualMouseOverlayX());
-    if (p.lastAbsX < 999) {
-      assert(Math.abs(p.virtualMouseX + 1 - visual.x) < 1);
-    }
-    near(p.virtualMouseY, p.virtualMouseOverlayY());
-    near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
+    near(p.virtualMouseOverlayX(), p.virtualMousePointerX());
+    near(p.virtualMouseOverlayY(), p.virtualMousePointerY());
+    near(p.virtualMousePointerX() + 1, visual.x, 'the shared anchor must match the sent hotspot');
+    near(p.virtualMousePointerY() + 1, visual.y);
     assert.deepEqual(calls.at(-1), [p.lastAbsX, p.lastAbsY, 0]);
   }
   assert.equal(p.edgeCalls || 0, 0); p.finishVirtualMouseMove();
@@ -201,8 +203,9 @@ test('enabling near the bottom keeps the existing remote hotspot while the panel
   const visual = p.remotePointToVisual(516, 718);
   near(p.virtualMousePointerX() + 1, visual.x);
   near(p.virtualMousePointerY() + 1, visual.y);
-  assert(p.virtualMousePointerY() > p.virtualMouseOverlayY(), 'the panel, not the hotspot, must be clamped');
-  assert(p.virtualMouseOverlayY() + 138 <= p.componentHeight);
+  near(p.virtualMousePointerY(), p.virtualMouseOverlayY(), 'the canvas must reveal the entire group');
+  assert(p.offsetY < 0);
+  assert(p.virtualMouseOverlayY() + panelHeight <= p.componentHeight);
   assert.deepEqual(calls, [], 'enabling or aligning must not move or click the remote');
 });
 test('virtual button moves the official-style host to the target before clicking', () => {
@@ -287,12 +290,12 @@ test('virtual pointer remains aligned after landscape portrait and zoom changes'
     p.offsetX=0; p.offsetY=0; p.syncVirtualMouseToCurrentPointer();
     const visual = p.remotePointToVisual(p.lastAbsX,p.lastAbsY);
     near(p.virtualMousePointerX()+1,visual.x); near(p.virtualMousePointerY()+1,visual.y);
-    assert(p.virtualMouseOverlayX()+112<=w && p.virtualMouseOverlayY()+138<=h);
+    assert(p.virtualMouseOverlayX()+panelWidth<=w && p.virtualMouseOverlayY()+panelHeight<=h);
   }
   assert.deepEqual(calls,[]);
 });
 test('virtual mouse release/restart and disabling follow do not jump', () => {
-  const p = make({ showVirtualMouse: true }); p.beginVirtualMouseMove();
+  const p = make({ showVirtualMouse: true, componentWidth: 600 }); p.beginVirtualMouseMove();
   p.updateVirtualMouseMove(20, 0); near(p.offsetX, 0);
   p.finishVirtualMouseMove(); p.beginVirtualMouseMove();
   p.updateVirtualMouseMove(20, 0); near(p.offsetX, 0);
@@ -300,26 +303,28 @@ test('virtual mouse release/restart and disabling follow do not jump', () => {
   p.updateVirtualMouseMove(28, 0); near(p.lastAbsX - before, 10);
 });
 test('control reaching the viewport edge immediately pans image with the arrow pinned to it', () => {
-  const p = make({ showVirtualMouse: true }); p.beginVirtualMouseMove();
-  p.updateVirtualMouseMove(89, 0);
-  near(p.virtualMouseX, 288); near(p.virtualMouseOverlayX(), 288);
+  const p = make({ showVirtualMouse: true, componentWidth: 600 }); p.beginVirtualMouseMove();
+  const limit = p.componentWidth - panelWidth;
+  const toEdge = limit - p.virtualMouseX;
+  p.updateVirtualMouseMove(toEdge, 0);
+  near(p.virtualMouseX, limit); near(p.virtualMouseOverlayX(), limit);
   near(p.offsetX, 0);
   const before = p.lastAbsX;
-  p.updateVirtualMouseMove(90, 0);
-  near(p.virtualMouseX, 288); near(p.virtualMouseOverlayX(), 288);
+  p.updateVirtualMouseMove(toEdge + 1, 0);
+  near(p.virtualMouseX, limit); near(p.virtualMouseOverlayX(), limit);
   near(p.offsetX, -1);
   assert(p.lastAbsX > before);
-  p.updateVirtualMouseMove(91, 0);
+  p.updateVirtualMouseMove(toEdge + 2, 0);
   near(p.offsetX, -2);
-  near(p.virtualMouseX, 288);
+  near(p.virtualMouseX, limit);
 });
 test('grouped virtual mouse also works when the computed horizontal pan limit is zero', () => {
   const p = make({ showVirtualMouse: true, zoomScale: 1 }); p.beginVirtualMouseMove();
   near(p.getHorizontalPanLimit(p.zoomScale), 0);
   p.updateVirtualMouseMove(1000, 0);
-  near(p.virtualMouseX, 288);
-  near(p.virtualMousePointerX(), p.virtualMouseOverlayX());
-  near(p.offsetX, -110.6);
+  near(p.virtualMouseX, p.componentWidth - panelWidth);
+  near(p.virtualMousePointerX(), p.virtualMouseX);
+  near(p.remotePointToVisual(999, p.lastAbsY).x, p.virtualMousePointerX() + 1);
   near(p.lastAbsX, 999);
 });
 test('right-edge drag pans the canvas but never moves the hotspot into black space', () => {
@@ -328,8 +333,7 @@ test('right-edge drag pans the canvas but never moves the hotspot into black spa
   near(p.lastAbsX, 999);
   const edge = p.remotePointToVisual(999, p.lastAbsY);
   near(p.virtualMousePointerX() + 1, edge.x);
-  near(p.virtualMouseX, p.virtualMouseOverlayX());
-  assert(p.virtualMouseOverlayX() + 112 <= p.componentWidth);
+  near(p.virtualMouseOverlayX(), p.componentWidth - panelWidth);
   near(calls.at(-1)[0], 999);
   p.finishVirtualMouseMove();
   const edgeX = p.virtualMouseX;
@@ -345,9 +349,8 @@ test('bottom-edge drag keeps the hotspot at the last remote pixel', () => {
   p.updateVirtualMouseMove(0, 1000);
   near(p.lastAbsY, 999);
   near(p.virtualMousePointerY() + 1, p.remotePointToVisual(p.lastAbsX, 999).y);
-  near(p.virtualMouseY, p.virtualMouseOverlayY());
-  near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
-  assert(p.virtualMouseOverlayY() + 138 <= p.componentHeight);
+  near(p.virtualMousePointerY(), p.virtualMouseY);
+  near(p.virtualMouseOverlayY(), p.componentHeight - panelHeight);
   near(calls.at(-1)[1], 999);
   p.finishVirtualMouseMove();
   const outsideY = p.virtualMouseY;
@@ -362,9 +365,9 @@ test('bottom grouped movement also works without vertical image overflow', () =>
   const p = make({ showVirtualMouse: true, zoomScale: 1 }); p.beginVirtualMouseMove();
   near(p.getVerticalPanLimit(p.zoomScale), 0);
   p.updateVirtualMouseMove(0, 1000);
-  near(p.virtualMouseY, 262);
-  near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
-  near(p.offsetY, -136.6);
+  near(p.virtualMouseY, p.componentHeight - panelHeight);
+  near(p.virtualMousePointerY(), p.virtualMouseY);
+  near(p.offsetY, p.componentHeight - panelHeight + 1 - 399.6);
   near(p.lastAbsY, 999);
 });
 test('all four virtual pointer edges stay on real remote pixels and reverse immediately', () => {
@@ -400,14 +403,14 @@ test('virtual hotspot follows sent coordinates across aspect ratios, zooms and r
         near(p.virtualMousePointerX()+1,visual.x,`x ${width}x${height} zoom=${zoomScale}`);
         near(p.virtualMousePointerY()+1,visual.y,`y ${width}x${height} zoom=${zoomScale}`);
         assert(p.lastAbsX>=0 && p.lastAbsX<=1919 && p.lastAbsY>=0 && p.lastAbsY<=1079);
-        assert(p.virtualMouseOverlayX()>=0 && p.virtualMouseOverlayX()+112<=width);
-        assert(p.virtualMouseOverlayY()>=0 && p.virtualMouseOverlayY()+138<=height);
+        assert(p.virtualMouseOverlayX()>=0 && p.virtualMouseOverlayX()+panelWidth<=width);
+        assert(p.virtualMouseOverlayY()>=0 && p.virtualMouseOverlayY()+panelHeight<=height);
       }
     }
   }
 });
 test('edge-follow disabled still keeps the virtual hotspot on the image', () => {
-  const p = make({ showVirtualMouse: true, edgeAutoPanEnabled: false });
+  const p = make({ showVirtualMouse: true, edgeAutoPanEnabled: false, componentWidth: 600 });
   p.beginVirtualMouseMove();
   p.updateVirtualMouseMove(20, 0);
   near(p.offsetX, 0);
@@ -415,8 +418,7 @@ test('edge-follow disabled still keeps the virtual hotspot on the image', () => 
   p.updateVirtualMouseMove(1000, 0);
   near(p.lastAbsX, 999);
   near(p.virtualMousePointerX() + 1, p.remotePointToVisual(999, p.lastAbsY).x);
-  near(p.virtualMouseX, p.virtualMouseOverlayX());
-  assert(p.virtualMouseOverlayX() + 112 <= p.componentWidth);
+  near(p.virtualMouseOverlayX(), p.componentWidth - panelWidth);
   p.finishVirtualMouseMove();
   p.beginVirtualMouseMove();
   p.updateVirtualMouseMove(-20, 0);
@@ -430,7 +432,7 @@ test('right-edge black margin is removed when virtual mouse is turned off', () =
   assert(body.includes('this.clampViewportOffset();'));
   assert(source.includes(".backgroundColor('#090D14')"));
 });
-test('panning elsewhere retains the hotspot even when the body is clamped', () => {
+test('panning elsewhere retains the hotspot and reveals room for the whole control', () => {
   const p = make({ showVirtualMouse: true });
   p.beginVirtualMouseMove();
   p.updateVirtualMouseMove(1000, 0);
@@ -439,7 +441,7 @@ test('panning elsewhere retains the hotspot even when the body is clamped', () =
   p.offsetX = -p.getHorizontalPanLimit(p.zoomScale);
   p.syncVirtualMouseToCurrentPointer();
   near(p.virtualMousePointerX() + 1, p.remotePointToVisual(p.lastAbsX, p.lastAbsY).x);
-  assert(p.virtualMouseOverlayX() + 112 <= p.componentWidth);
+  assert(p.virtualMouseOverlayX() + panelWidth <= p.componentWidth);
 });
 test('panning elsewhere after reaching the bottom keeps the hotspot accurate', () => {
   const p = make({ showVirtualMouse: true });
@@ -452,7 +454,7 @@ test('panning elsewhere after reaching the bottom keeps the hotspot accurate', (
   p.offsetY = -p.getVerticalPanLimit(p.zoomScale);
   p.syncVirtualMouseToCurrentPointer();
   near(p.virtualMousePointerY() + 1, p.remotePointToVisual(p.lastAbsX, p.lastAbsY).y);
-  assert(p.virtualMouseOverlayY() + 138 <= p.componentHeight);
+  assert(p.virtualMouseOverlayY() + panelHeight <= p.componentHeight);
 });
 test('virtual mouse owns other-area touch even when the image has no ordinary pan overflow', () => {
   const body = source.slice(source.indexOf('  handleRemoteTouch(event: TouchEvent): void {'),
@@ -460,18 +462,78 @@ test('virtual mouse owns other-area touch even when the image has no ordinary pa
   assert(body.includes('if ((this.showVirtualMouse && this.isHandheldDevice()) || this.isPanMode)'));
   assert(!body.includes('this.showVirtualMouse && this.isHandheldDevice() && this.canPanViewport()'));
 });
-test('virtual mouse move handle remains on screen without shifting the hotspot', () => {
+test('the arrow uses exactly the same render-time clamp as the panel', () => {
   const p = make({ virtualMouseX: 398, virtualMouseY: 398 });
-  near(p.virtualMouseOverlayX(), 288);
-  near(p.virtualMouseOverlayY(), 262);
-  near(p.virtualMousePointerX(), 398);
-  near(p.virtualMousePointerY(), 398);
-  assert(p.virtualMouseOverlayX() + 112 <= p.componentWidth);
-  assert(p.virtualMouseOverlayY() + 138 <= p.componentHeight);
+  near(p.virtualMouseOverlayX(), p.componentWidth - panelWidth);
+  near(p.virtualMouseOverlayY(), p.componentHeight - panelHeight);
+  near(p.virtualMousePointerX(), p.virtualMouseOverlayX());
+  near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
   assert(source.includes('.position({ x: this.virtualMouseOverlayX(), y: this.virtualMouseOverlayY() })'));
   const viewport = source.slice(source.indexOf('  buildRemoteViewportWithQualityMonitor()'),
     source.indexOf('  buildRemoteViewport()'));
   assert(viewport.indexOf('this.buildVirtualMousePointer();') < viewport.indexOf('this.buildVirtualMouseOverlay();'));
+});
+
+test('near a letterboxed bottom, panel and arrow descend together as the desktop pans up', () => {
+  const p = make({ showVirtualMouse: true, componentWidth: 844, componentHeight: 420,
+    remoteWidth: 1920, remoteHeight: 780, zoomScale: 1, lastAbsX: 960, lastAbsY: 390 });
+  p.beginVirtualMouseMove();
+  const originalY = p.virtualMouseOverlayY();
+  const offset = p.offsetY;
+  const bottom = p.remotePointToVisual(0, p.remoteHeight - 1).y;
+  p.updateVirtualMouseMove(0, 50);
+  assert(p.virtualMouseOverlayY() > originalY && p.offsetY < offset, 'both sides of the motion must be visible');
+  assert(p.virtualMouseOverlayY() + panelHeight > bottom, 'body enters the original black area');
+  near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
+  near(p.virtualMousePointerY() + 1, p.remotePointToVisual(p.lastAbsX, p.lastAbsY).y);
+  near(p.zoomScale, 1);
+  const y = p.virtualMouseOverlayY(), pan = p.offsetY;
+  p.updateVirtualMouseMove(0, 30);
+  assert(p.virtualMouseOverlayY() < y && p.offsetY > pan, 'upward reversal retracts the extra margin');
+});
+
+test('stale geometry cannot map a black-margin virtual click onto the edge pixel', () => {
+  const p = make({ showVirtualMouse: true, zoomScale: 1, virtualMouseX: 100, virtualMouseY: 200, offsetY: -220 });
+  p.clickVirtualMouseButton('left');
+  p.clickVirtualMouseButton('right');
+  p.clickVirtualMouseButton('middle');
+  assert.deepEqual(calls, []);
+});
+
+test('a geometry change to a black margin releases a held button without sending a new move', () => {
+  const p = make({ showVirtualMouse: true, zoomScale: 1 });
+  p.beginVirtualMouseButtonDrag('left');
+  assert(p.virtualMouseLeftDown);
+  const previous = [p.lastAbsX, p.lastAbsY];
+  p.offsetY = -400;
+  calls = [];
+  p.finishVirtualMouseButtonDrag('left');
+  assert.deepEqual(calls, [[...previous, 'up']]);
+  assert(!p.virtualMouseLeftDown);
+});
+
+test('manual viewport pan finishes without losing the virtual cursor hotspot', () => {
+  const p = make({ showVirtualMouse: true });
+  p.beginVirtualMouseMove();
+  p.updateVirtualMouseMove(0, 1000);
+  p.finishVirtualMouseMove();
+  p.viewportPanActive = true;
+  p.flushViewportPanFrame = () => {};
+  const before = p.lastAbsY;
+  calls = [];
+  p.finishViewportPan();
+  near(p.lastAbsY, before);
+  near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
+  near(p.virtualMousePointerY() + 1, p.remotePointToVisual(p.lastAbsX, p.lastAbsY).y);
+  assert.deepEqual(calls, []);
+});
+
+test('moving a physical pointer while the overlay is visible does not pan the desktop', () => {
+  const p = make({ showVirtualMouse: true });
+  p.alignVirtualMouseToRemotePosition(999, 999, false);
+  near(p.offsetX, 0); near(p.offsetY, 0);
+  near(p.virtualMousePointerX(), p.virtualMouseOverlayX());
+  near(p.virtualMousePointerY(), p.virtualMouseOverlayY());
 });
 test('physical mouse retains edge dwell; follow does not request video refresh', () => {
   for (const name of ['handleRemoteMouse', 'handleNativeMouseInput']) {

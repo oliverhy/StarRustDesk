@@ -4,6 +4,36 @@ use super::{
 use hbb_common::message_proto::{key_event, ControlKey, KeyboardMode};
 
 #[test]
+fn ime_edit_keeps_the_peer_protocol_order_and_single_line_contract() {
+    use super::{build_ime_edit_messages, MAX_IME_BACKSPACES, MAX_IME_TEXT_BYTES};
+    use hbb_common::message_proto::message;
+    for platform in ["Linux", "Windows", "macOS"] {
+        let messages = build_ime_edit_messages(2, "你好🙂", 2, platform, false).unwrap();
+        assert_eq!(messages.len(), 3);
+        for entry in &messages[..2] {
+            let Some(message::Union::KeyEvent(event)) = &entry.union else {
+                panic!("expected key event");
+            };
+            assert!(event.press && !event.down);
+            assert_eq!(event.control_key(), ControlKey::Backspace);
+            assert!(event.modifiers.is_empty());
+        }
+        let Some(message::Union::KeyEvent(event)) = &messages[2].union else {
+            panic!("expected text event");
+        };
+        assert_eq!(event.seq(), "你好🙂");
+    }
+    assert_eq!(build_ime_edit_messages(1, "", 0, "Linux", false).unwrap().len(), 1);
+    assert_eq!(build_ime_edit_messages(0, "abc", 0, "Linux", false).unwrap().len(), 1);
+    for invalid in ["", "a\nb", "a\rb", "a\0b"] {
+        assert!(build_ime_edit_messages(0, invalid, 0, "Linux", false).is_none());
+    }
+    assert!(build_ime_edit_messages(2, "a\nb", 0, "Linux", false).is_none());
+    assert!(build_ime_edit_messages(MAX_IME_BACKSPACES + 1, "a", 0, "Linux", false).is_none());
+    assert!(build_ime_edit_messages(1, &"x".repeat(MAX_IME_TEXT_BYTES + 1), 0, "Linux", false).is_none());
+}
+
+#[test]
 fn linux_uses_xorg_codes_instead_of_windows_scan_codes() {
     assert_eq!(map_usb_hid_to_peer_code(0x14, "Linux"), Some(24)); // Q
     assert_eq!(map_usb_hid_to_peer_code(0x1A, "Linux"), Some(25)); // W

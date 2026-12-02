@@ -169,9 +169,17 @@ interface DownloadedFileCandidate {
 }
 
 const TOUCHPAD_POINTER_SPEED: number = 1.25;
+const FLOATING_LAUNCHER_WIDTH: number = 52;
+const FLOATING_LAUNCHER_HEIGHT: number = 46;
+const FLOATING_LAUNCHER_ICON_SIZE: number = 26;
 const TOUCH_MOVE_THRESHOLD: number = 12;
 const TOUCHPAD_DOUBLE_TAP_TIMEOUT_MS: number = 450;
 const TOUCHPAD_DOUBLE_TAP_DISTANCE: number = 48;
+const FOLD_PAD_TAP_SLOP: number = 5;
+const FOLD_PAD_TAP_MAX_MS: number = 300;
+const FOLD_PAD_PAIR_JOIN_MS: number = 150;
+const FOLD_PAD_DOUBLE_TAP_MS: number = 260;
+const FOLD_PAD_DOUBLE_TAP_SLOP: number = 22;
 const TOUCHPAD_DRAG_START_THRESHOLD: number = 18;
 // A deliberate swipe suppresses tap and long-press before it can start a drag.
 const TOUCH_TAP_SLOP: number = 8;
@@ -187,10 +195,8 @@ const EDGE_AUTO_PAN_FRAME_MS: number = 16;
 const EDGE_AUTO_PAN_MIN_SPEED: number = 88;
 const EDGE_AUTO_PAN_MAX_SPEED: number = 640;
 const VIEWPORT_PAN_SPEED: number = 1.5;
-const VIRTUAL_MOUSE_WIDTH: number = 112;
-const VIRTUAL_MOUSE_HEIGHT: number = 138;
-const VIRTUAL_MOUSE_RIGHT_OUTSIDE_MARGIN: number = VIRTUAL_MOUSE_WIDTH * 2 + 32;
-const VIRTUAL_MOUSE_BOTTOM_OUTSIDE_MARGIN: number = VIRTUAL_MOUSE_HEIGHT * 2 + 32;
+const VIRTUAL_MOUSE_WIDTH: number = 216;
+const VIRTUAL_MOUSE_HEIGHT: number = 158;
 const VIRTUAL_MOUSE_POINTER_HOT_X: number = 1;
 const VIRTUAL_MOUSE_POINTER_HOT_Y: number = 1;
 const FALLBACK_CURSOR_WIDTH: number = 24;
@@ -198,7 +204,9 @@ const FALLBACK_CURSOR_HEIGHT: number = 25;
 const FALLBACK_CURSOR_HOT_X: number = 1;
 const FALLBACK_CURSOR_HOT_Y: number = 1;
 const VIRTUAL_MOUSE_BUTTON_DRAG_THRESHOLD: number = 8;
-const VIRTUAL_MOUSE_WHEEL_BUTTON_STEP: number = 1;
+const VIRTUAL_MOUSE_WHEEL_HOLD_DELAY: number = 280;
+const VIRTUAL_MOUSE_WHEEL_REPEAT_INTERVAL: number = 115;
+const VIRTUAL_MOUSE_WHEEL_DRAG_STEP: number = 14;
 const NATIVE_MOUSE_ACTION_PRESS: number = 1;
 const NATIVE_MOUSE_ACTION_RELEASE: number = 2;
 const NATIVE_MOUSE_ACTION_MOVE: number = 3;
@@ -544,6 +552,20 @@ struct RemotePage {
   private foldPadSecondId: number = -1;
   private foldPadScroll: boolean = false;
   private foldPadMoved: boolean = false;
+  private foldPadGestureAt: number = 0;
+  private foldPadPairCanTap: boolean = false;
+  private foldPadScrolling: boolean = false;
+  private foldPadRejected: boolean = false;
+  private foldPadPairFirstX: number = 0;
+  private foldPadPairFirstY: number = 0;
+  private foldPadPairSecondX: number = 0;
+  private foldPadPairSecondY: number = 0;
+  private foldPadTapTimer: number = -1;
+  private foldPadTapAt: number = 0;
+  private foldPadTapX: number = 0;
+  private foldPadTapY: number = 0;
+  private foldPadTapRemoteX: number = 0;
+  private foldPadTapRemoteY: number = 0;
   private foldPadLastX: number = 0;
   private foldPadLastY: number = 0;
   private foldPadStartX: number = 0;
@@ -594,7 +616,6 @@ struct RemotePage {
   private virtualMouseDragStartY: number = 0;
   private virtualMouseLastPanX: number = 0;
   private virtualMouseLastPanY: number = 0;
-  private virtualMouseWheelLastY: number = 0;
   private virtualMouseDragActive: boolean = false;
   private virtualMouseInitialized: boolean = false;
   private virtualMouseButtonTouchActive: boolean = false;
@@ -603,9 +624,15 @@ struct RemotePage {
   private virtualMouseButtonTouchMoved: boolean = false;
   private virtualMouseButtonTouchStartX: number = 0;
   private virtualMouseButtonTouchStartY: number = 0;
-  private virtualMouseWheelTouchActive: boolean = false;
-  private virtualMouseWheelTouchMoved: boolean = false;
-  private virtualMouseWheelTouchStartY: number = 0;
+  // -1/up, 1/down, 2/drag zone, 3/middle. A contact owns exactly one zone.
+  @State virtualMouseSideActive: number = 0;
+  private virtualMouseSideTouchId: number = -1;
+  private virtualMouseSideStartX: number = 0;
+  private virtualMouseSideStartY: number = 0;
+  private virtualMouseSideLastY: number = 0;
+  private virtualMouseSideMoved: boolean = false;
+  private virtualMouseWheelTimer: number = -1;
+  private virtualMouseWheelEpoch: number = 0;
   private virtualMouseLastTouchResolvedAt: number = 0;
   private lastHandheldLandscape: boolean = false;
   private handheldLayoutInitialized: boolean = false;
@@ -759,6 +786,7 @@ struct RemotePage {
   private viewportPanLastX: number = 0;
   private viewportPanLastY: number = 0;
   private directKeyboardCommittedText: string = KEYBOARD_CAPTURE_SENTINEL;
+  private keyboardEditId: number = 0;
   // Unsent input stays in memory only. It is never included in diagnostics.
   private pendingKeyboardText: string = '';
   private pendingKeyboardContextText: string = '';
@@ -4509,14 +4537,10 @@ struct RemotePage {
           .height('100%')
           .hitTestBehavior(HitTestMode.None)
         } else {
-          Text(translate('控', this.uiLanguage))
-            .fontSize(16)
-            .maxLines(1)
-            .minFontSize(11)
-            .maxFontSize(16)
-            .heightAdaptivePolicy(TextHeightAdaptivePolicy.MIN_FONT_SIZE_FIRST)
-            .fontWeight(RustDeskTheme.FONT_WEIGHT_SEMI_BOLD)
-            .fontColor(this.controlSelectedTextColor())
+          Image($r('app.media.remote_control_launcher'))
+            .width(FLOATING_LAUNCHER_ICON_SIZE).height(FLOATING_LAUNCHER_ICON_SIZE)
+            .fillColor(this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON)
+            .hitTestBehavior(HitTestMode.None)
         }
       }
       .width('100%')
@@ -4590,7 +4614,8 @@ struct RemotePage {
     .width(this.getRemoteToolbarCurrentWidth())
     .height(this.getRemoteToolbarCurrentHeight())
     .backgroundColor(this.remoteToolbarCollapsed && this.remoteToolbarDockEdge.length > 0 ? Color.Transparent :
-      (this.isDarkMode ? '#A61B2638' : '#A6FFFFFF'))
+      (this.remoteToolbarCollapsed ? this.floatingLauncherBackgroundColor() :
+        (this.isDarkMode ? '#A61B2638' : '#A6FFFFFF')))
     .border({ width: this.remoteToolbarCollapsed && this.remoteToolbarDockEdge.length > 0 ? 0 : 1,
       color: this.isDarkMode ? '#805C93E6' : '#80518BDD' })
     .borderRadius({
@@ -4600,8 +4625,8 @@ struct RemotePage {
       bottomRight: this.remoteToolbarCollapsed && this.remoteToolbarDockEdge === 'right' ? 0 : 16
     })
     .clip(true)
-    .shadow({ radius: this.remoteToolbarCollapsed && this.remoteToolbarDockEdge.length > 0 ? 0 : 12,
-      color: '#26000000', offsetX: 0, offsetY: 4 })
+    .shadow({ radius: this.remoteToolbarCollapsed ? (this.remoteToolbarDockEdge.length > 0 ? 0 : 10) : 12,
+      color: '#26000000', offsetX: 0, offsetY: this.remoteToolbarCollapsed ? 3 : 4 })
     .hoverEffect(this.remoteToolbarCollapsed && this.remoteToolbarDockEdge.length > 0 ? HoverEffect.None : HoverEffect.Auto)
     .hitTestBehavior(this.remoteToolbarCollapsed && this.remoteToolbarDockEdge.length > 0 ?
       HitTestMode.None : HitTestMode.Default)
@@ -4840,34 +4865,35 @@ struct RemotePage {
 
   clampVirtualMouseX(value: number): number {
     const width: number = this.componentWidth > 0 ? this.componentWidth : 360;
-    const centerX: number = width / 2;
-    const displayLeft: number = centerX + (this.getDisplayLeft() - centerX) * this.zoomScale + this.offsetX;
-    const displayRight: number = this.remotePointToVisual(Math.max(0, this.remoteWidth - 1), 0).x;
-    const minPointerX: number = Math.max(0, Math.min(width - 0.001, displayLeft));
-    const maxPointerX: number = Math.max(minPointerX, Math.min(width - 0.001, displayRight));
-    return Math.max(minPointerX - VIRTUAL_MOUSE_POINTER_HOT_X,
-      Math.min(maxPointerX - VIRTUAL_MOUSE_POINTER_HOT_X, value));
+    return Math.max(0, Math.min(Math.max(0, width - VIRTUAL_MOUSE_WIDTH), value));
   }
 
   clampVirtualMouseY(value: number): number {
     const height: number = this.componentHeight > 0 ? this.componentHeight : 640;
-    const centerY: number = height / 2;
-    const displayTop: number = centerY + (this.getDisplayTop() - centerY) * this.zoomScale + this.offsetY;
-    const displayBottom: number = this.remotePointToVisual(0, Math.max(0, this.remoteHeight - 1)).y;
-    const minPointerY: number = Math.max(0, Math.min(height - 0.001, displayTop));
-    const maxPointerY: number = Math.max(minPointerY, Math.min(height - 0.001, displayBottom));
-    return Math.max(minPointerY - VIRTUAL_MOUSE_POINTER_HOT_Y,
-      Math.min(maxPointerY - VIRTUAL_MOUSE_POINTER_HOT_Y, value));
+    return Math.max(0, Math.min(Math.max(0, height - VIRTUAL_MOUSE_HEIGHT), value));
   }
 
-  alignVirtualMouseToRemotePosition(remoteX: number, remoteY: number): void {
+  alignVirtualMouseToRemotePosition(remoteX: number, remoteY: number, reveal: boolean = true): void {
     if (!this.showVirtualMouse || !this.isHandheldDevice() || this.componentWidth <= 0 ||
       this.componentHeight <= 0 || this.remoteWidth <= 0 || this.remoteHeight <= 0) {
       return;
     }
     const visualPoint: RemotePoint = this.remotePointToVisual(remoteX, remoteY);
-    this.virtualMouseX = this.clampVirtualMouseX(visualPoint.x - VIRTUAL_MOUSE_POINTER_HOT_X);
-    this.virtualMouseY = this.clampVirtualMouseY(visualPoint.y - VIRTUAL_MOUSE_POINTER_HOT_Y);
+    const anchorX: number = visualPoint.x - VIRTUAL_MOUSE_POINTER_HOT_X;
+    const anchorY: number = visualPoint.y - VIRTUAL_MOUSE_POINTER_HOT_Y;
+    this.virtualMouseX = this.clampVirtualMouseX(anchorX);
+    this.virtualMouseY = this.clampVirtualMouseY(anchorY);
+    // Reveal an existing remote hotspot without sending a move. The panel and
+    // arrow share a viewport anchor, so only the canvas can make room for it.
+    // Physical mouse events may update the overlay but must never pan here.
+    if (reveal && !this.relativeMouseEnabled) {
+      const limitX: number = this.getHorizontalPanLimit(this.zoomScale);
+      const limitY: number = this.getVerticalPanLimit(this.zoomScale);
+      this.offsetX = Math.max(-limitX - VIRTUAL_MOUSE_WIDTH,
+        Math.min(limitX + VIRTUAL_MOUSE_POINTER_HOT_X, this.offsetX + this.virtualMouseX - anchorX));
+      this.offsetY = Math.max(-limitY - VIRTUAL_MOUSE_HEIGHT,
+        Math.min(limitY + VIRTUAL_MOUSE_POINTER_HOT_Y, this.offsetY + this.virtualMouseY - anchorY));
+    }
     this.virtualMouseInitialized = true;
   }
 
@@ -4880,11 +4906,20 @@ struct RemotePage {
     }
   }
 
-  updatePointerFromVirtualMouse(): RemotePoint {
+  updatePointerFromVirtualMouse(): RemotePoint | undefined {
+    const hotX: number = this.virtualMouseOverlayX() + VIRTUAL_MOUSE_POINTER_HOT_X;
+    const hotY: number = this.virtualMouseOverlayY() + VIRTUAL_MOUSE_POINTER_HOT_Y;
+    if (!this.relativeMouseEnabled) {
+      const start: RemotePoint = this.remotePointToVisual(0, 0);
+      const end: RemotePoint = this.remotePointToVisual(this.remoteWidth - 1, this.remoteHeight - 1);
+      // Do not turn a click on a transient black margin into a click on the
+      // last remote pixel. Allow only sub-pixel floating-point rounding.
+      if (hotX < start.x - 0.001 || hotX > end.x + 0.001 || hotY < start.y - 0.001 || hotY > end.y + 0.001) {
+        return undefined;
+      }
+    }
     this.markLocalPointerInput();
-    const remotePoint: RemotePoint = this.visualPointToRemote(
-      this.virtualMouseX + VIRTUAL_MOUSE_POINTER_HOT_X,
-      this.virtualMouseY + VIRTUAL_MOUSE_POINTER_HOT_Y);
+    const remotePoint: RemotePoint = this.visualPointToRemote(hotX, hotY);
     this.lastAbsX = remotePoint.x;
     this.lastAbsY = remotePoint.y;
     this.pointerInitialized = true;
@@ -4905,47 +4940,52 @@ struct RemotePage {
     this.virtualMouseLastPanX = 0;
     this.virtualMouseLastPanY = 0;
     this.virtualMouseDragActive = true;
+    this.stopEdgeAutoPan();
     this.beginLocalPointerGesture();
   }
 
-  // Return the pointer coordinate in x and the canvas offset in y. The control
-  // body may stop at the viewport edge, but the hotspot must stay on the image.
+  // Return the shared overlay anchor in x and the canvas offset in y. A step
+  // spends its distance on anchor travel and/or canvas pan, never both in full.
   moveVirtualMouseAxis(pointer: number, delta: number, viewport: number, controlSize: number,
     hot: number, imageStart: number, imageEnd: number, offset: number, panLimit: number,
-    extraMargin: number): RemotePoint {
-    let first: number = Math.max(0, Math.min(viewport - 0.001, imageStart));
-    let last: number = Math.max(first, Math.min(viewport - 0.001, imageEnd));
-    let nextPointer: number = Math.max(first - hot, Math.min(last - hot, pointer));
-    let remaining: number = delta;
-    // When returning from the exposed margin, move the image back first so
-    // the existing grouped-control behaviour remains stable.
-    if (remaining < 0 && offset < -panLimit) {
-      const retract: number = Math.min(-remaining, -panLimit - offset,
-        Math.max(0, nextPointer + hot - imageStart));
-      offset += retract;
-      imageStart += retract;
-      imageEnd += retract;
-      first = Math.max(0, Math.min(viewport - 0.001, imageStart));
-      last = Math.max(first, Math.min(viewport - 0.001, imageEnd));
-      remaining += retract;
+    panBeforeViewportEdge: boolean): RemotePoint {
+    const bodyLimit: number = Math.max(0, viewport - controlSize);
+    const first: number = Math.max(0, imageStart - hot);
+    const last: number = Math.min(bodyLimit, imageEnd - hot);
+    let anchor: number = Math.max(0, Math.min(bodyLimit, pointer));
+    if (delta === 0 || first > last) return { x: anchor, y: offset };
+    anchor = Math.max(first, Math.min(last, anchor));
+    if (delta > 0) {
+      // Begin revealing the bottom margin as the body crosses the image edge,
+      // rather than waiting for it to hit the handset edge and detach the arrow.
+      const approach: number = panBeforeViewportEdge ? Math.max(0, imageEnd - controlSize) : bodyLimit;
+      const freeTravel: number = Math.min(delta, Math.max(0, Math.min(last, approach) - anchor));
+      anchor += freeTravel;
+      const travelLimit: number = Math.max(0, bodyLimit - anchor);
+      const panRoom: number = Math.max(0, offset + panLimit + controlSize);
+      const step: number = Math.min(delta - freeTravel, travelLimit + panRoom,
+        Math.max(0, imageEnd - anchor - hot));
+      const travel: number = Math.max(step - panRoom, Math.min(travelLimit, panBeforeViewportEdge ? step / 2 : step));
+      return { x: anchor + travel, y: offset - (step - travel) };
     }
-    if (remaining > 0) {
-      const bodyLimit: number = Math.max(0, viewport - controlSize);
-      const travel: number = Math.min(remaining, Math.max(0, Math.min(bodyLimit, last - hot) - nextPointer));
-      nextPointer += travel;
-      remaining -= travel;
-      const pan: number = Math.min(remaining, Math.max(0, imageEnd - (nextPointer + hot)),
-        Math.max(0, offset + panLimit + extraMargin));
-      offset -= pan;
-    } else if (remaining < 0) {
-      const travel: number = Math.min(-remaining, Math.max(0, nextPointer - (first - hot)));
-      nextPointer -= travel;
-      remaining += travel;
-      const pan: number = Math.min(-remaining, Math.max(0, nextPointer + hot - imageStart),
-        Math.max(0, panLimit - offset));
-      offset += pan;
+    let remaining: number = -delta;
+    // When reversing, recover the extra margin together with the upward drag.
+    const backRoom: number = Math.max(0, -panLimit - offset);
+    if (backRoom > 0) {
+      const travelLimit: number = Math.max(0, anchor - first);
+      const step: number = Math.min(remaining, travelLimit + backRoom,
+        Math.max(0, anchor + hot - imageStart));
+      const back: number = Math.min(backRoom, panBeforeViewportEdge ? Math.max(step / 2, step - travelLimit) : step);
+      anchor -= step - back;
+      offset += back;
+      imageStart += back;
+      remaining -= step;
     }
-    return { x: nextPointer, y: offset };
+    const travel: number = Math.min(remaining, Math.max(0, anchor - Math.max(0, imageStart - hot)));
+    anchor -= travel;
+    const pan: number = Math.min(remaining - travel, Math.max(0, anchor + hot - imageStart),
+      Math.max(0, panLimit + hot - offset));
+    return { x: anchor, y: offset + pan };
   }
 
   updateVirtualMouseMove(offsetX: number, offsetY: number): void {
@@ -4956,75 +4996,28 @@ struct RemotePage {
     this.virtualMouseLastPanX = offsetX;
     this.virtualMouseLastPanY = offsetY;
     if (Math.abs(deltaX) < 0.01 && Math.abs(deltaY) < 0.01) return;
-    const follow: boolean = this.shouldFollowTouchMouse();
-    const absoluteVirtual: boolean = !follow && !this.relativeMouseEnabled;
-    const panLimitX: number = this.getHorizontalPanLimit(this.zoomScale);
-    const panLimitY: number = this.getVerticalPanLimit(this.zoomScale);
     if (!this.relativeMouseEnabled) {
       const first: RemotePoint = this.remotePointToVisual(0, 0);
       const last: RemotePoint = this.remotePointToVisual(this.remoteWidth - 1, this.remoteHeight - 1);
       const x: RemotePoint = this.moveVirtualMouseAxis(this.virtualMouseX, deltaX, this.componentWidth,
-        VIRTUAL_MOUSE_WIDTH, VIRTUAL_MOUSE_POINTER_HOT_X, first.x, last.x, this.offsetX, panLimitX,
-        VIRTUAL_MOUSE_RIGHT_OUTSIDE_MARGIN);
+        VIRTUAL_MOUSE_WIDTH, VIRTUAL_MOUSE_POINTER_HOT_X, first.x, last.x, this.offsetX,
+        this.getHorizontalPanLimit(this.zoomScale), false);
       const y: RemotePoint = this.moveVirtualMouseAxis(this.virtualMouseY, deltaY, this.componentHeight,
-        VIRTUAL_MOUSE_HEIGHT, VIRTUAL_MOUSE_POINTER_HOT_Y, first.y, last.y, this.offsetY, panLimitY,
-        VIRTUAL_MOUSE_BOTTOM_OUTSIDE_MARGIN);
+        VIRTUAL_MOUSE_HEIGHT, VIRTUAL_MOUSE_POINTER_HOT_Y, first.y, last.y, this.offsetY,
+        this.getVerticalPanLimit(this.zoomScale), true);
       this.virtualMouseX = x.x; this.offsetX = x.y;
       this.virtualMouseY = y.x; this.offsetY = y.y;
-      const groupedPoint: RemotePoint = this.updatePointerFromVirtualMouse();
+      const groupedPoint = this.updatePointerFromVirtualMouse();
+      if (!groupedPoint) return;
       ConnectionService.sendMouseEvent(groupedPoint.x, groupedPoint.y, 0);
       this.pointerVirtualMoves++;
-      if (!follow) this.updateEdgeAutoPan(groupedPoint.x, groupedPoint.y, true);
       return;
     }
-    let cursorDeltaX: number = deltaX;
-    if ((follow || absoluteVirtual) && cursorDeltaX < 0 && panLimitX > 0 && this.offsetX < -panLimitX) {
-      // Retract the black area before moving the actual remote cursor left.
-      const retracted: number = Math.min(-cursorDeltaX, -panLimitX - this.offsetX);
-      this.offsetX += retracted;
-      cursorDeltaX += retracted;
-      this.alignVirtualMouseToRemotePosition(this.lastAbsX, this.lastAbsY);
-    }
-    const previousRemoteX: number = this.lastAbsX;
-    let remotePoint: RemotePoint;
-    if (absoluteVirtual) {
-      const wantedX: number = this.virtualMouseX + cursorDeltaX;
-      this.virtualMouseX = this.clampVirtualMouseX(wantedX);
-      this.virtualMouseY = this.clampVirtualMouseY(this.virtualMouseY + deltaY);
-      if (cursorDeltaX > 0 && panLimitX > 0) {
-        let excess: number = Math.max(0, wantedX - this.virtualMouseX);
-        const normalPan: number = Math.min(excess, Math.max(0, this.offsetX + panLimitX));
-        this.offsetX -= normalPan;
-        excess -= normalPan;
-        this.offsetX = Math.max(-panLimitX - VIRTUAL_MOUSE_RIGHT_OUTSIDE_MARGIN, this.offsetX - excess);
-        this.virtualMouseX = this.clampVirtualMouseX(wantedX);
-      }
-      remotePoint = this.updatePointerFromVirtualMouse();
-      if (this.offsetX < -panLimitX) {
-        this.alignVirtualMouseToRemotePosition(remotePoint.x, remotePoint.y);
-      }
-    } else {
-      this.virtualMouseX = this.clampVirtualMouseX(this.virtualMouseDragStartX + offsetX);
-      this.virtualMouseY = this.clampVirtualMouseY(this.virtualMouseDragStartY + offsetY);
-      remotePoint = follow ? this.updateCenterFollowPointer(cursorDeltaX, deltaY, 1) :
-        this.updatePointerFromDelta(deltaX, deltaY);
-    }
-    if (follow) {
-      if (panLimitX > 0 && cursorDeltaX > 0 && remotePoint.x >= this.remoteWidth - 1) {
-        const remotePixelScale: number = this.getDisplayWidth() * this.zoomScale / this.remoteWidth;
-        const cursorTravel: number = Math.max(0, remotePoint.x - previousRemoteX) * remotePixelScale;
-        const outsideTravel: number = Math.max(0, cursorDeltaX - cursorTravel);
-        this.offsetX = Math.max(-panLimitX - VIRTUAL_MOUSE_RIGHT_OUTSIDE_MARGIN,
-          this.offsetX - outsideTravel);
-      }
-      // The virtual mouse arrow remains at the remote edge, but the control
-      // body extends into the newly exposed black area on its right.
-      this.alignVirtualMouseToRemotePosition(remotePoint.x, remotePoint.y);
-      this.virtualMouseDragStartX = this.virtualMouseX - offsetX;
-      this.virtualMouseDragStartY = this.virtualMouseY - offsetY;
-    }
+    this.virtualMouseX = this.clampVirtualMouseX(this.virtualMouseDragStartX + offsetX);
+    this.virtualMouseY = this.clampVirtualMouseY(this.virtualMouseDragStartY + offsetY);
+    const remotePoint: RemotePoint = this.updatePointerFromDelta(deltaX, deltaY);
     ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
-    if (!follow) this.updateEdgeAutoPan(remotePoint.x, remotePoint.y, true);
+    this.updateEdgeAutoPan(remotePoint.x, remotePoint.y, true);
   }
 
   finishVirtualMouseMove(): void {
@@ -5043,7 +5036,8 @@ struct RemotePage {
     this.requestRemoteInputFocus();
     this.ensurePointerInitialized();
     this.initializeVirtualMousePosition();
-    const remotePoint: RemotePoint = this.updatePointerFromVirtualMouse();
+    const remotePoint = this.updatePointerFromVirtualMouse();
+    if (!remotePoint) return;
     if (!this.relativeMouseEnabled) {
       // RustDesk hosts apply position on MOVE; DOWN/UP do not reposition it.
       ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
@@ -5069,7 +5063,11 @@ struct RemotePage {
     this.clearTapTimer();
     this.requestRemoteInputFocus();
     this.beginVirtualMouseMove();
-    const remotePoint: RemotePoint = this.updatePointerFromVirtualMouse();
+    const remotePoint = this.updatePointerFromVirtualMouse();
+    if (!remotePoint) {
+      this.finishVirtualMouseMove();
+      return;
+    }
     if (!this.relativeMouseEnabled) {
       ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
       this.pointerVirtualButtonMoves++;
@@ -5087,9 +5085,11 @@ struct RemotePage {
   finishVirtualMouseButtonDrag(button: string, cancelled: boolean = false): void {
     if (!cancelled && !this.relativeMouseEnabled &&
       ((button === 'left' && this.virtualMouseLeftDown) || (button === 'right' && this.virtualMouseRightDown))) {
-      const remotePoint: RemotePoint = this.updatePointerFromVirtualMouse();
-      ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
-      this.pointerVirtualButtonMoves++;
+      const remotePoint = this.updatePointerFromVirtualMouse();
+      if (remotePoint) {
+        ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
+        this.pointerVirtualButtonMoves++;
+      }
     }
     if (button === 'left' && this.virtualMouseLeftDown) {
       this.virtualMouseLeftDown = false;
@@ -5123,6 +5123,7 @@ struct RemotePage {
     if (event.type === TouchType.Down) {
       const point = event.changedTouches[0] ?? event.touches[0];
       if (!point || !this.showVirtualMouse || !this.desktopWindowActive || this.virtualMouseWindowInactive || this.virtualMouseButtonTouchActive ||
+        this.virtualMouseSideActive !== 0 ||
         this.leftButtonHeld || this.rightButtonHeld) return;
       // Send the actual down edge now. Movement threshold controls motion only.
       this.beginVirtualMouseButtonDrag(button);
@@ -5151,45 +5152,103 @@ struct RemotePage {
     }
   }
 
-  resetVirtualMouseWheelTouch(): void {
-    this.virtualMouseWheelTouchActive = false;
-    this.virtualMouseWheelTouchMoved = false;
-    this.virtualMouseWheelTouchStartY = 0;
-    this.virtualMouseWheelLastY = 0;
+  canUseVirtualMouseSideControls(): boolean {
+    return this.remotePageVisible && this.showVirtualMouse && this.desktopWindowActive && !this.virtualMouseWindowInactive &&
+      !this.pipSurfaceOwned && !this.displaySwitchActive && this.controlMenu.length === 0 &&
+      this.connectionStatus === ConnectionStatus.CONNECTED && !this.virtualMouseButtonTouchActive;
   }
 
-  handleVirtualMouseWheelTouch(event: TouchEvent): void {
+  clearVirtualMouseWheelTimer(): void {
+    this.virtualMouseWheelEpoch++;
+    if (this.virtualMouseWheelTimer !== -1) clearTimeout(this.virtualMouseWheelTimer);
+    this.virtualMouseWheelTimer = -1;
+  }
+
+  resetVirtualMouseWheelTouch(): void {
+    if (this.virtualMouseSideActive !== 0) this.virtualMouseLastTouchResolvedAt = Date.now();
+    this.clearVirtualMouseWheelTimer();
+    this.virtualMouseSideActive = 0;
+    this.virtualMouseSideTouchId = -1;
+    this.virtualMouseSideMoved = false;
+  }
+
+  scheduleVirtualMouseWheelRepeat(direction: number, delay: number): void {
+    const epoch = this.virtualMouseWheelEpoch;
+    this.virtualMouseWheelTimer = setTimeout(() => {
+      if (epoch !== this.virtualMouseWheelEpoch || this.virtualMouseSideActive !== direction) return;
+      this.virtualMouseWheelTimer = -1;
+      if (!this.canUseVirtualMouseSideControls()) { this.resetVirtualMouseWheelTouch(); return; }
+      this.sendVirtualMouseWheel(direction);
+      this.scheduleVirtualMouseWheelRepeat(direction, VIRTUAL_MOUSE_WHEEL_REPEAT_INTERVAL);
+    }, delay);
+  }
+
+  clickVirtualMouseWheelFallback(zone: number, event: ClickEvent): void {
+    if (event.source === SourceType.TouchScreen || this.virtualMouseSideActive !== 0 ||
+      !this.canUseVirtualMouseSideControls() || Date.now() - this.virtualMouseLastTouchResolvedAt < 240) return;
+    if (zone === 3) this.clickVirtualMouseButton('middle');
+    else if (zone === -1 || zone === 1) this.sendVirtualMouseWheel(zone);
+  }
+
+  handleVirtualMouseWheelTouch(zone: number, event: TouchEvent): void {
     event.stopPropagation();
-    if (event.type === TouchType.Down && event.touches.length > 0) {
-      this.resetVirtualMouseWheelTouch();
-      this.virtualMouseWheelTouchActive = true;
-      this.virtualMouseWheelTouchStartY = event.touches[0].y;
-      this.virtualMouseWheelLastY = event.touches[0].y;
-      return;
-    }
-    if (!this.virtualMouseWheelTouchActive) return;
-    if (event.type === TouchType.Move && event.touches.length > 0) {
-      const currentY: number = event.touches[0].y;
-      const totalOffset: number = currentY - this.virtualMouseWheelTouchStartY;
-      if (Math.abs(totalOffset) >= 6) this.virtualMouseWheelTouchMoved = true;
-      const delta: number = currentY - this.virtualMouseWheelLastY;
-      if (Math.abs(delta) >= 8) {
-        this.sendVirtualMouseWheel(delta > 0 ? 1 : -1);
-        this.virtualMouseWheelLastY = currentY;
+    if (event.type === TouchType.Down) {
+      const point = event.changedTouches[0] ?? (event.touches.length === 1 ? event.touches[0] : undefined);
+      if (!point || !this.canUseVirtualMouseSideControls() || this.virtualMouseSideActive !== 0) return;
+      this.virtualMouseLastTouchResolvedAt = Date.now();
+      this.virtualMouseSideTouchId = point.id;
+      this.virtualMouseSideActive = zone;
+      this.virtualMouseSideStartX = point.windowX;
+      this.virtualMouseSideStartY = point.windowY;
+      this.virtualMouseSideLastY = point.windowY;
+      this.virtualMouseSideMoved = false;
+      if (zone === -1 || zone === 1) {
+        this.sendVirtualMouseWheel(zone);
+        this.scheduleVirtualMouseWheelRepeat(zone, VIRTUAL_MOUSE_WHEEL_HOLD_DELAY);
       }
       return;
     }
-    if (event.type === TouchType.Up) {
-      this.virtualMouseLastTouchResolvedAt = Date.now();
-      if (!this.virtualMouseWheelTouchMoved) this.clickVirtualMouseButton('middle');
+    if (this.virtualMouseSideActive === 0) return;
+    const changed = event.changedTouches.find((p: TouchObject) => p.id === this.virtualMouseSideTouchId);
+    const live = event.touches.find((p: TouchObject) => p.id === this.virtualMouseSideTouchId);
+    if (event.type === TouchType.Cancel && (changed || (zone === this.virtualMouseSideActive && event.changedTouches.length === 0))) {
       this.resetVirtualMouseWheelTouch();
-    } else if (event.type === TouchType.Cancel) {
-      this.virtualMouseLastTouchResolvedAt = Date.now();
-      this.resetVirtualMouseWheelTouch();
+      return;
     }
+    if (!this.canUseVirtualMouseSideControls()) { this.resetVirtualMouseWheelTouch(); return; }
+    if (event.type === TouchType.Up && (changed || (!live && event.changedTouches.length === 0 && zone === this.virtualMouseSideActive))) {
+      const middle = zone === 3 && this.virtualMouseSideActive === 3 && !!changed && !this.virtualMouseSideMoved &&
+        Math.hypot(changed.windowX - this.virtualMouseSideStartX, changed.windowY - this.virtualMouseSideStartY) < 8;
+      this.resetVirtualMouseWheelTouch();
+      if (middle) this.clickVirtualMouseButton('middle');
+      return;
+    }
+    const point = changed ?? live;
+    if (event.type !== TouchType.Move || !point) return;
+    const dx = point.windowX - this.virtualMouseSideStartX;
+    const dy = point.windowY - this.virtualMouseSideStartY;
+    if (this.virtualMouseSideActive === 3) {
+      if (Math.hypot(dx, dy) >= 8) this.virtualMouseSideMoved = true;
+      return;
+    }
+    if (!this.virtualMouseSideMoved) {
+      if (Math.abs(dx) > 24 && Math.abs(dy) < 7) { this.resetVirtualMouseWheelTouch(); return; }
+      if (Math.abs(dy) < 7) return;
+      this.virtualMouseSideMoved = true;
+      this.clearVirtualMouseWheelTimer();
+    }
+    const delta = point.windowY - this.virtualMouseSideLastY;
+    const steps = Math.min(3, Math.floor(Math.abs(delta) / VIRTUAL_MOUSE_WHEEL_DRAG_STEP));
+    if (steps < 1) return;
+    const direction = Math.sign(delta);
+    for (let i = 0; i < steps; i++) this.sendVirtualMouseWheel(direction);
+    // Drop large jumps rather than queueing a burst after a slow frame.
+    this.virtualMouseSideLastY = Math.abs(delta) >= 4 * VIRTUAL_MOUSE_WHEEL_DRAG_STEP ?
+      point.windowY : this.virtualMouseSideLastY + direction * steps * VIRTUAL_MOUSE_WHEEL_DRAG_STEP;
   }
 
   releaseVirtualMouseButtons(): void {
+    this.resetVirtualMouseWheelTouch();
     if (this.virtualMouseButtonTouchActive) {
       this.virtualMouseLastTouchResolvedAt = Date.now();
       this.finishVirtualMouseButtonDrag(this.virtualMouseButtonTouchName, true);
@@ -5221,21 +5280,19 @@ struct RemotePage {
   }
 
   virtualMouseOverlayX(): number {
-    return Math.max(0, Math.min(this.virtualMouseX,
-      Math.max(0, this.componentWidth - VIRTUAL_MOUSE_WIDTH)));
+    return this.clampVirtualMouseX(this.virtualMouseX);
   }
 
   virtualMouseOverlayY(): number {
-    return Math.max(0, Math.min(this.virtualMouseY,
-      Math.max(0, this.componentHeight - VIRTUAL_MOUSE_HEIGHT)));
+    return this.clampVirtualMouseY(this.virtualMouseY);
   }
 
   virtualMousePointerX(): number {
-    return this.virtualMouseX;
+    return this.virtualMouseOverlayX();
   }
 
   virtualMousePointerY(): number {
-    return this.virtualMouseY;
+    return this.virtualMouseOverlayY();
   }
 
   @Builder
@@ -5259,8 +5316,8 @@ struct RemotePage {
   buildVirtualMouseWheelIcon(direction: number) {
     Image(direction < 0 ? $r('app.media.virtual_mouse_wheel_up') :
       (direction > 0 ? $r('app.media.virtual_mouse_wheel_down') : $r('app.media.virtual_mouse_wheel_grip')))
-    .width(12)
-    .height(12)
+    .width(19)
+    .height(19)
     .objectFit(ImageFit.Contain)
     .hitTestBehavior(HitTestMode.None)
   }
@@ -5282,7 +5339,7 @@ struct RemotePage {
 
       Stack({ alignContent: Alignment.TopStart }) {
         Button(translate('左键', this.uiLanguage), { type: ButtonType.Normal })
-          .width(29)
+          .width(40)
           .height(67)
           .padding(0)
           .fontSize(9)
@@ -5299,7 +5356,7 @@ struct RemotePage {
           })
 
         Button(translate('右键', this.uiLanguage), { type: ButtonType.Normal })
-          .width(29)
+          .width(40)
           .height(67)
           .padding(0)
           .fontSize(9)
@@ -5308,50 +5365,12 @@ struct RemotePage {
           .backgroundColor(this.virtualMouseRightDown ? '#E6DCEBFF' : '#405B7697')
           .border({ width: 0.6, color: '#80DCEBFF' })
           .borderRadius({ topLeft: 8, topRight: 27, bottomLeft: 8, bottomRight: 8 })
-          .position({ x: 51, y: 0 })
+          .position({ x: 40, y: 0 })
           .onTouch((event: TouchEvent) => { this.handleVirtualMouseButtonTouch('right', event); })
           .onClick((event: ClickEvent) => {
             if (event.source !== SourceType.TouchScreen && this.desktopWindowActive && this.showVirtualMouse &&
               !this.virtualMouseButtonTouchActive) this.clickVirtualMouseButtonFallback('right');
           })
-
-        // Input surfaces keep their own geometry; text-button adaptation must not
-        // enlarge the wheel or push either arrow into the movement handle.
-        Stack({ alignContent: Alignment.TopStart }) {
-          Button({ type: ButtonType.Normal }) {
-            this.buildVirtualMouseWheelIcon(-1)
-          }
-            .width(22).height(18).padding(0).borderRadius(0)
-            .position({ x: 0, y: 1 })
-            .backgroundColor(Color.Transparent)
-            .accessibilityText(translate('向上滚动', this.uiLanguage))
-            .onClick(() => { this.sendVirtualMouseWheel(-VIRTUAL_MOUSE_WHEEL_BUTTON_STEP); })
-          Button({ type: ButtonType.Normal }) {
-            this.buildVirtualMouseWheelIcon(0)
-          }
-            .width(22).height(29).padding(0).borderRadius(0)
-            .position({ x: 0, y: 19 })
-            .backgroundColor(Color.Transparent)
-            .accessibilityText(translate('中键', this.uiLanguage))
-            .onTouch((event: TouchEvent) => { this.handleVirtualMouseWheelTouch(event); })
-            .onClick(() => { this.clickVirtualMouseButtonFallback('middle'); })
-          Button({ type: ButtonType.Normal }) {
-            this.buildVirtualMouseWheelIcon(1)
-          }
-            .width(22).height(18).padding(0).borderRadius(0)
-            .position({ x: 0, y: 48 })
-            .backgroundColor(Color.Transparent)
-            .accessibilityText(translate('向下滚动', this.uiLanguage))
-            .onClick(() => { this.sendVirtualMouseWheel(VIRTUAL_MOUSE_WHEEL_BUTTON_STEP); })
-        }
-        .width(22)
-        .height(67)
-        .backgroundColor('#59202E42')
-        .border({ width: 0.6, color: '#66DCEBFF' })
-        .borderRadius(12)
-        .position({ x: 29, y: 0 })
-        .clip(true)
-        .zIndex(2)
 
         Button({ type: ButtonType.Normal }) {
           Column({ space: 2 }) {
@@ -5375,7 +5394,7 @@ struct RemotePage {
           .borderRadius({ topLeft: 8, topRight: 8, bottomLeft: 28, bottomRight: 28 })
           .position({ x: 0, y: 69 })
           .gesture(PanGesture({ fingers: 1, direction: PanDirection.All, distance: 2 })
-            .onActionStart(() => { this.beginVirtualMouseMove(); })
+            .onActionStart(() => { this.resetVirtualMouseWheelTouch(); this.beginVirtualMouseMove(); })
             .onActionUpdate((event: GestureEvent) => {
               this.updateVirtualMouseMove(event.offsetX, event.offsetY);
             })
@@ -5390,6 +5409,53 @@ struct RemotePage {
       .clip(true)
       .shadow({ radius: 5, color: '#33000000', offsetX: 0, offsetY: 2 })
       .position({ x: 14, y: 18 })
+
+      // The middle click is a separate target with a 12-vp gutter to the rail.
+      Button(translate('中键', this.uiLanguage), { type: ButtonType.Normal })
+        .width(48).height(48).padding(0)
+        .fontSize(11).fontWeight(FontWeight.Medium).fontColor('#F2F7FF')
+        .backgroundColor(this.virtualMouseSideActive === 3 ? '#CC3569AB' : '#AA263951')
+        .border({ width: 0.8, color: '#A3BBD7F3' }).borderRadius(16)
+        .backdropBlur(8)
+        .position({ x: 104, y: 55 })
+        .onTouch((event: TouchEvent) => { this.handleVirtualMouseWheelTouch(3, event); })
+        .onClick((event: ClickEvent) => { this.clickVirtualMouseWheelFallback(3, event); })
+
+      // The whole rail takes the scroll gesture, including its neutral grip.
+      Stack({ alignContent: Alignment.TopStart }) {
+        Button({ type: ButtonType.Normal }) {
+          this.buildVirtualMouseWheelIcon(-1)
+        }
+          .width(52).height(48).padding(0).borderRadius(0)
+          .position({ x: 0, y: 1 })
+          .backgroundColor(this.virtualMouseSideActive === -1 ? '#AA3569AB' : Color.Transparent)
+          .accessibilityText(translate('向上滚动', this.uiLanguage))
+          .onTouch((event: TouchEvent) => { this.handleVirtualMouseWheelTouch(-1, event); })
+          .onClick((event: ClickEvent) => { this.clickVirtualMouseWheelFallback(-1, event); })
+        Column() {
+          this.buildVirtualMouseWheelIcon(0)
+        }
+          .width(52).height(60).justifyContent(FlexAlign.Center)
+          .position({ x: 0, y: 49 })
+          .backgroundColor(this.virtualMouseSideActive === 2 ? '#553569AB' : Color.Transparent)
+          .border({ width: { top: 0.7, bottom: 0.7 }, color: '#66DCEBFF' })
+          .onTouch((event: TouchEvent) => { this.handleVirtualMouseWheelTouch(2, event); })
+        Button({ type: ButtonType.Normal }) {
+          this.buildVirtualMouseWheelIcon(1)
+        }
+          .width(52).height(48).padding(0).borderRadius(0)
+          .position({ x: 0, y: 109 })
+          .backgroundColor(this.virtualMouseSideActive === 1 ? '#AA3569AB' : Color.Transparent)
+          .accessibilityText(translate('向下滚动', this.uiLanguage))
+          .onTouch((event: TouchEvent) => { this.handleVirtualMouseWheelTouch(1, event); })
+          .onClick((event: ClickEvent) => { this.clickVirtualMouseWheelFallback(1, event); })
+      }
+      .width(52).height(158)
+      .backgroundColor('#99213146')
+      .border({ width: 0.8, color: '#A3BBD7F3' })
+      .borderRadius(22).backdropBlur(8)
+      .position({ x: 164, y: 0 })
+      .clip(true)
     }
     .width(VIRTUAL_MOUSE_WIDTH)
     .height(VIRTUAL_MOUSE_HEIGHT)
@@ -6166,16 +6232,16 @@ struct RemotePage {
   buildKeyboardLauncher() {
     Button({ type: ButtonType.Normal }) {
       Image($r('app.media.keyboard_launcher'))
-        .width(26).height(26)
+        .width(FLOATING_LAUNCHER_ICON_SIZE).height(FLOATING_LAUNCHER_ICON_SIZE)
         .fillColor(this.showKeyboardPanel ? this.controlSelectedTextColor() :
           (this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON))
         .hitTestBehavior(HitTestMode.None)
     }
     .id('remoteKeyboardLauncher')
-    .width(52).height(46).padding(0)
+    .width(FLOATING_LAUNCHER_WIDTH).height(FLOATING_LAUNCHER_HEIGHT).padding(0)
     .borderRadius(16)
     .backgroundColor(this.showKeyboardPanel ? this.controlSelectedBackgroundColor() :
-      (this.isDarkMode ? '#D91B2638' : '#D9FFFFFF'))
+      this.floatingLauncherBackgroundColor())
     .border({ width: 1, color: this.showKeyboardPanel ? this.controlSelectedBorderColor() :
       (this.isDarkMode ? '#805C93E6' : '#80518BDD') })
     .shadow({ radius: 10, color: '#26000000', offsetX: 0, offsetY: 3 })
@@ -6199,10 +6265,14 @@ struct RemotePage {
     .attributeModifier(new ButtonShapeModifier(this.roundedRectButtons, 16, ButtonType.Capsule))
   }
 
+  floatingLauncherBackgroundColor(): ResourceColor {
+    return this.isDarkMode ? '#D91B2638' : '#D9FFFFFF';
+  }
+
   getKeyboardLauncherBase(horizontal: boolean): number {
     const width: number = this.pageWidth > 0 ? this.pageWidth : 360;
     const height: number = this.getKeyboardUsablePageHeight();
-    if (horizontal) return Math.max(8, width - 64);
+    if (horizontal) return Math.max(8, width - FLOATING_LAUNCHER_WIDTH - 12);
     return Math.max(8, height - (this.isHandheldLandscape() ? 118 : this.getRemoteToolbarHeight() + 78));
   }
 
@@ -6215,7 +6285,7 @@ struct RemotePage {
   clampKeyboardLauncherOffset(offset: number, horizontal: boolean): number {
     const dimension: number = horizontal ? (this.pageWidth > 0 ? this.pageWidth : 360) :
       this.getKeyboardUsablePageHeight();
-    const size: number = horizontal ? 52 : 46;
+    const size: number = horizontal ? FLOATING_LAUNCHER_WIDTH : FLOATING_LAUNCHER_HEIGHT;
     const base: number = this.getKeyboardLauncherBase(horizontal);
     return Math.max(8 - base, Math.min(Math.max(8, dimension - size - 8) - base, offset));
   }
@@ -7185,15 +7255,23 @@ struct RemotePage {
   }
 
   releaseFoldPadPointer(): void {
+    this.clearFoldPadTap();
     if (this.foldPadButton === 1) this.sendLeftUp(this.lastAbsX, this.lastAbsY);
     else if (this.foldPadButton === 2) this.sendRightUp(this.lastAbsX, this.lastAbsY);
     this.foldPadButton = 0;
     this.foldPadButtonTouchId = -1;
-    if (this.foldPadTouchId >= 0 || this.foldPadScroll) this.endLocalPointerGesture();
+    this.finishFoldPadGesture();
+  }
+
+  finishFoldPadGesture(): void {
+    if (this.foldPadTouchId >= 0 || this.foldPadScroll || this.foldPadRejected) this.endLocalPointerGesture();
     this.foldPadTouchId = -1;
     this.foldPadSecondId = -1;
     this.foldPadScroll = false;
     this.foldPadMoved = false;
+    this.foldPadPairCanTap = false;
+    this.foldPadScrolling = false;
+    this.foldPadRejected = false;
   }
 
   setFoldHoverPadOpen(open: boolean): void {
@@ -7208,7 +7286,7 @@ struct RemotePage {
   }
 
   splitTrackpadCanInput(): boolean {
-    return this.foldHoverCanInput() && (this.foldHoverPadOpen || this.remoteSplitInputMode === 'manual') &&
+    return this.remotePageVisible && this.foldHoverCanInput() && (this.foldHoverPadOpen || this.remoteSplitInputMode === 'manual') &&
       this.remoteWidth > 0 && this.remoteHeight > 0 && !this.displaySwitchActive && !this.pipSurfaceOwned &&
       !this.controlMenu && !this.showRemoteFileBrowser && !this.showCommunicationPanel;
   }
@@ -7242,16 +7320,60 @@ struct RemotePage {
     if (!this.relativeMouseEnabled) ConnectionService.sendMouseEvent(this.lastAbsX, this.lastAbsY, 0);
   }
 
+  clearFoldPadTap(): void {
+    if (this.foldPadTapTimer !== -1) clearTimeout(this.foldPadTapTimer);
+    this.foldPadTapTimer = -1;
+  }
+
+  canClickFoldPad(): boolean {
+    return this.splitTrackpadCanInput() && this.foldPadButton === 0 && !this.leftButtonHeld && !this.rightButtonHeld;
+  }
+
+  flushFoldPadTap(): void {
+    if (this.foldPadTapTimer === -1) return;
+    this.clearFoldPadTap();
+    if (!this.canClickFoldPad() ||
+      this.lastAbsX !== this.foldPadTapRemoteX || this.lastAbsY !== this.foldPadTapRemoteY) return;
+    this.syncFoldPadPointer();
+    this.sendLeftClick(this.lastAbsX, this.lastAbsY);
+  }
+
+  tapFoldPad(x: number, y: number, now: number): void {
+    if (this.foldPadTapTimer !== -1 && now >= this.foldPadTapAt &&
+      now - this.foldPadTapAt <= FOLD_PAD_DOUBLE_TAP_MS &&
+      Math.hypot(x - this.foldPadTapX, y - this.foldPadTapY) <= FOLD_PAD_DOUBLE_TAP_SLOP &&
+      this.lastAbsX === this.foldPadTapRemoteX && this.lastAbsY === this.foldPadTapRemoteY) {
+      this.clearFoldPadTap();
+      this.syncFoldPadPointer();
+      // RustDesk transmits button edges; send the two presses together at one hotspot.
+      this.sendLeftClick(this.lastAbsX, this.lastAbsY);
+      this.sendLeftClick(this.lastAbsX, this.lastAbsY);
+      return;
+    }
+    this.flushFoldPadTap();
+    this.foldPadTapAt = now;
+    this.foldPadTapX = x;
+    this.foldPadTapY = y;
+    this.foldPadTapRemoteX = this.lastAbsX;
+    this.foldPadTapRemoteY = this.lastAbsY;
+    const timer: number = setTimeout(() => {
+      if (this.foldPadTapTimer === timer) this.flushFoldPadTap();
+    }, FOLD_PAD_DOUBLE_TAP_MS);
+    this.foldPadTapTimer = timer;
+  }
+
   handleFoldPadButton(button: number, event: TouchEvent): void {
     event.stopPropagation();
     if (!this.splitTrackpadCanInput()) return;
     if (event.type === TouchType.Down && this.foldPadButton === 0 && !this.leftButtonHeld && !this.rightButtonHeld) {
       const point = event.changedTouches[0] ?? event.touches[0];
       if (!point) return;
+      this.flushFoldPadTap();
       this.ensurePointerInitialized();
       this.foldPadButton = button;
       this.foldPadButtonTouchId = point.id;
       this.foldPadMoved = true;
+      this.foldPadPairCanTap = false;
       this.syncFoldPadPointer();
       if (button === 1) this.sendLeftDown(this.lastAbsX, this.lastAbsY, false);
       else this.sendRightDown(this.lastAbsX, this.lastAbsY);
@@ -7266,69 +7388,115 @@ struct RemotePage {
     }
   }
 
+  beginFoldPadContact(incoming: TouchObject, touches: TouchObject[], now: number): void {
+    if (this.foldPadRejected || incoming.id === this.foldPadButtonTouchId ||
+      incoming.id === this.foldPadTouchId || incoming.id === this.foldPadSecondId) return;
+    if (this.foldPadScroll) {
+      this.foldPadRejected = true;
+      return;
+    }
+    if (this.foldPadTouchId < 0) {
+      this.beginLocalPointerGesture();
+      this.ensurePointerInitialized();
+      this.foldPadGestureAt = now;
+      this.foldPadTouchId = incoming.id;
+      this.foldPadStartX = this.foldPadLastX = incoming.windowX;
+      this.foldPadStartY = this.foldPadLastY = incoming.windowY;
+      this.foldPadMoved = this.foldPadButton !== 0;
+      return;
+    }
+    if (this.foldPadButton !== 0) return;
+    const first = touches.find((p: TouchObject) => p.id === this.foldPadTouchId);
+    if (!first) return;
+    this.flushFoldPadTap();
+    this.foldPadSecondId = incoming.id;
+    this.foldPadScroll = true;
+    this.foldPadPairCanTap = !this.foldPadMoved && now - this.foldPadGestureAt <= FOLD_PAD_PAIR_JOIN_MS &&
+      Math.hypot(first.windowX - this.foldPadStartX, first.windowY - this.foldPadStartY) < FOLD_PAD_TAP_SLOP;
+    this.foldPadPairFirstX = first.windowX;
+    this.foldPadPairFirstY = first.windowY;
+    this.foldPadPairSecondX = incoming.windowX;
+    this.foldPadPairSecondY = incoming.windowY;
+    this.foldPadLastX = (first.windowX + incoming.windowX) / 2;
+    this.foldPadLastY = (first.windowY + incoming.windowY) / 2;
+  }
+
   handleFoldPadTouch(event: TouchEvent): void {
     event.stopPropagation();
-    if (event.type === TouchType.Cancel) { this.releaseFoldPadPointer(); return; }
-    if (!this.splitTrackpadCanInput()) return;
+    if (event.type === TouchType.Cancel || !this.splitTrackpadCanInput()) { this.releaseFoldPadPointer(); return; }
+    const now: number = Date.now();
     const touches = event.touches;
+    const changed = event.changedTouches;
     if (event.type === TouchType.Down) {
-      const incoming = event.changedTouches[0] ?? (touches.length === 1 ? touches[0] : undefined);
-      if (!incoming) return;
-      if (this.foldPadTouchId < 0 && !this.foldPadScroll) {
-        this.beginLocalPointerGesture();
-        this.ensurePointerInitialized();
-        this.foldPadTouchId = incoming.id;
-        this.foldPadStartX = this.foldPadLastX = incoming.windowX;
-        this.foldPadStartY = this.foldPadLastY = incoming.windowY;
-        this.foldPadMoved = this.foldPadButton !== 0;
-      } else if (!this.foldPadScroll && this.foldPadButton === 0 && incoming.id !== this.foldPadTouchId) {
-        const first = touches.find((p: TouchObject) => p.id === this.foldPadTouchId);
-        if (!first) return;
-        this.foldPadSecondId = incoming.id;
-        this.foldPadScroll = true;
-        this.foldPadMoved = true;
-        this.foldPadLastX = (first.windowX + incoming.windowX) / 2;
-        this.foldPadLastY = (first.windowY + incoming.windowY) / 2;
+      const incoming = changed.length > 0 ? changed : (touches.length === 1 ? touches : []);
+      for (const contact of incoming) this.beginFoldPadContact(contact, touches, now);
+      return;
+    }
+    if (this.foldPadRejected) {
+      if (event.type === TouchType.Up &&
+        touches.every((p: TouchObject) => p.id === this.foldPadButtonTouchId || changed.some((c: TouchObject) => c.id === p.id))) {
+        this.finishFoldPadGesture();
       }
       return;
     }
-    const point = touches.find((p: TouchObject) => p.id === this.foldPadTouchId);
+    const firstUp = changed.find((p: TouchObject) => p.id === this.foldPadTouchId);
+    const secondUp = changed.find((p: TouchObject) => p.id === this.foldPadSecondId);
+    const first = touches.find((p: TouchObject) => p.id === this.foldPadTouchId);
     const second = touches.find((p: TouchObject) => p.id === this.foldPadSecondId);
-    if (event.type === TouchType.Move && this.foldPadScroll && point && second) {
-      const x = (point.windowX + second.windowX) / 2;
-      const y = (point.windowY + second.windowY) / 2;
-      this.sendTouchScroll(x - this.foldPadLastX, y - this.foldPadLastY);
-      this.foldPadLastX = x;
-      this.foldPadLastY = y;
-    } else if (event.type === TouchType.Move && !this.foldPadScroll) {
-      const owner = point;
-      if (!owner) return;
-      if (!this.foldPadMoved && Math.hypot(owner.windowX - this.foldPadStartX, owner.windowY - this.foldPadStartY) < 5) return;
+    const firstLifted = this.foldPadTouchId >= 0 && (!!firstUp || (changed.length === 0 && !first));
+    const secondLifted = this.foldPadSecondId >= 0 && (!!secondUp || (changed.length === 0 && !second));
+    if (this.foldPadScroll) {
+      const firstSample = event.type === TouchType.Up ? (firstUp ?? first) : first;
+      const secondSample = event.type === TouchType.Up ? (secondUp ?? second) : second;
+      const moved = (firstSample !== undefined &&
+        Math.hypot(firstSample.windowX - this.foldPadPairFirstX, firstSample.windowY - this.foldPadPairFirstY) >= FOLD_PAD_TAP_SLOP) ||
+        (secondSample !== undefined &&
+        Math.hypot(secondSample.windowX - this.foldPadPairSecondX, secondSample.windowY - this.foldPadPairSecondY) >= FOLD_PAD_TAP_SLOP);
+      if (moved) this.foldPadPairCanTap = false;
+      if (event.type === TouchType.Move && first && second && this.foldPadButton === 0 && (moved || this.foldPadScrolling)) {
+        this.foldPadScrolling = true;
+        const x = (first.windowX + second.windowX) / 2;
+        const y = (first.windowY + second.windowY) / 2;
+        this.sendTouchScroll(x - this.foldPadLastX, y - this.foldPadLastY);
+        this.foldPadLastX = x;
+        this.foldPadLastY = y;
+      }
+      if (event.type !== TouchType.Up || (!firstLifted && !secondLifted)) return;
+      if ((firstLifted && !firstUp) || (secondLifted && !secondUp)) this.foldPadPairCanTap = false;
+      if (firstLifted) this.foldPadTouchId = -1;
+      if (secondLifted) this.foldPadSecondId = -1;
+      if (this.foldPadTouchId >= 0 || this.foldPadSecondId >= 0) return;
+      const click = this.foldPadPairCanTap && now - this.foldPadGestureAt <= FOLD_PAD_TAP_MAX_MS && this.canClickFoldPad();
+      this.finishFoldPadGesture();
+      if (click) {
+        this.syncFoldPadPointer();
+        this.sendRightDown(this.lastAbsX, this.lastAbsY);
+        this.sendRightUp(this.lastAbsX, this.lastAbsY);
+      }
+      return;
+    }
+    if (event.type === TouchType.Move && first) {
+      if (!this.foldPadMoved &&
+        Math.hypot(first.windowX - this.foldPadStartX, first.windowY - this.foldPadStartY) < FOLD_PAD_TAP_SLOP) return;
+      this.flushFoldPadTap();
       this.foldPadMoved = true;
-      const dx = owner.windowX - this.foldPadLastX;
-      const dy = owner.windowY - this.foldPadLastY;
-      this.foldPadLastX = owner.windowX;
-      this.foldPadLastY = owner.windowY;
+      const dx = first.windowX - this.foldPadLastX;
+      const dy = first.windowY - this.foldPadLastY;
+      this.foldPadLastX = first.windowX;
+      this.foldPadLastY = first.windowY;
       if (this.relativeMouseEnabled) ConnectionService.sendRelativeMouseDelta(dx, dy);
       else {
         this.updatePointerFromDelta(dx / Math.max(0.01, this.zoomScale), dy / Math.max(0.01, this.zoomScale));
         this.syncFoldPadPointer();
       }
+    } else if (event.type === TouchType.Up && firstLifted) {
+      const click = !this.foldPadMoved && now - this.foldPadGestureAt <= FOLD_PAD_TAP_MAX_MS && this.canClickFoldPad();
+      this.finishFoldPadGesture();
+      if (click && firstUp &&
+        Math.hypot(firstUp.windowX - this.foldPadStartX, firstUp.windowY - this.foldPadStartY) < FOLD_PAD_TAP_SLOP) {
+        this.tapFoldPad(firstUp.windowX, firstUp.windowY, now);
+      }
     }
-    if (event.type !== TouchType.Up) return;
-    if (this.foldPadTouchId < 0 && this.foldPadSecondId < 0) return;
-    if (point && !event.changedTouches.some((p: TouchObject) => p.id === this.foldPadTouchId)) return;
-    this.foldPadTouchId = -1;
-    if (this.foldPadScroll && second && !event.changedTouches.some((p: TouchObject) => p.id === this.foldPadSecondId)) return;
-    if (!this.foldPadMoved && this.foldPadButton === 0 && !this.leftButtonHeld && !this.rightButtonHeld) {
-      this.syncFoldPadPointer();
-      this.sendLeftClick(this.lastAbsX, this.lastAbsY);
-    }
-    this.foldPadTouchId = -1;
-    this.foldPadSecondId = -1;
-    this.foldPadScroll = false;
-    this.foldPadMoved = false;
-    this.endLocalPointerGesture();
   }
 
   startToolbarTimer(): void {
@@ -9376,7 +9544,7 @@ struct RemotePage {
   }
 
   releaseHeldMouseButtons(reason: string): void {
-    if (this.foldPadButton > 0 || this.foldPadTouchId >= 0 || this.foldPadScroll) this.releaseFoldPadPointer();
+    if (this.foldPadButton > 0 || this.foldPadTouchId >= 0 || this.foldPadScroll || this.foldPadTapTimer >= 0) this.releaseFoldPadPointer();
     if (this.virtualMouseButtonTouchActive) this.releaseVirtualMouseButtons();
     let released: boolean = false;
     if (this.leftButtonHeld) {
@@ -9739,7 +9907,7 @@ struct RemotePage {
     // remote position has already been received.
     this.updateCursorOverlayFromPosition(remoteX, remoteY);
     if (this.showVirtualMouse && !this.virtualMouseDragActive && this.isHandheldDevice()) {
-      this.alignVirtualMouseToRemotePosition(remoteX, remoteY);
+      this.alignVirtualMouseToRemotePosition(remoteX, remoteY, false);
     }
     return { x: remoteX, y: remoteY };
   }
@@ -10558,6 +10726,9 @@ struct RemotePage {
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.clampViewportOffset();
+    if (wasActive && this.showVirtualMouse && this.isHandheldDevice()) {
+      this.syncVirtualMouseToCurrentPointer();
+    }
     if (wasActive && this.showKeyboardPanel) this.traceRemoteKeyboardState('manual_pan_finished');
   }
 
@@ -10727,27 +10898,27 @@ struct RemotePage {
     return false;
   }
 
-  sendKeyboardText(text: string): number {
+  sendKeyboardText(text: string, editId: number = 0): number {
     if (text.length <= 0) return 0;
     // A text newline is not a physical Enter. Different RustDesk hosts inject
     // text differently, so an unverified multiline sequence must be staged.
     if (text.includes('\n') || text.includes('\r')) return -2;
     if (!this.allowWaylandText()) return -1;
-    return this.sendKeyboardTextSegment(text);
+    return this.sendKeyboardTextSegment(text, editId);
   }
 
-  sendKeyboardTextSegment(text: string): number {
+  sendKeyboardTextSegment(text: string, editId: number = 0): number {
     if (text.length === 1) {
       const modifierMask: number = this.getVirtualModifierMask();
       const keyCode: number = this.getPrintableShortcutKeyCode(text);
       if (modifierMask !== 0 && keyCode > 0) {
         const result: number = ConnectionService.sendPrintableShortcutKey(keyCode, modifierMask);
         RustDeskNapi.appendDiagnosticLog('input-shortcut',
-          `soft_key key=redacted modifiers=${modifierMask}`);
+          `soft_key key=redacted modifiers=${modifierMask} ime_edit=${editId}`);
         return result;
       }
     }
-    return ConnectionService.sendText(text);
+    return editId > 0 ? ConnectionService.sendImeEdit(editId, 0, text) : ConnectionService.sendText(text);
   }
 
   orientationModeLabel(): string {
@@ -11134,11 +11305,12 @@ struct RemotePage {
   }
 
   getRemoteToolbarCollapsedSize(): number {
-    return 54;
+    return FLOATING_LAUNCHER_HEIGHT;
   }
 
   getRemoteToolbarCurrentWidth(): number {
-    const collapsedWidth: number = this.remoteToolbarDockEdge === 'left' || this.remoteToolbarDockEdge === 'right' ? 16 : 56;
+    const collapsedWidth: number = this.remoteToolbarDockEdge === 'left' || this.remoteToolbarDockEdge === 'right' ?
+      16 : FLOATING_LAUNCHER_WIDTH;
     return this.remoteToolbarCollapsed ? Math.min(collapsedWidth, Math.max(1,
       (this.pageWidth > 0 ? this.pageWidth : 360) - 16)) : this.getRemoteToolbarWidth();
   }
@@ -11360,7 +11532,7 @@ struct RemotePage {
     const keyboard: FloatingControlRect = { x: this.getKeyboardLauncherBase(true) +
       this.clampKeyboardLauncherOffset(this.keyboardLauncherOffsetX, true),
       y: this.getKeyboardLauncherBase(false) + this.clampKeyboardLauncherOffset(this.keyboardLauncherOffsetY, false),
-      width: 52, height: 46 };
+      width: FLOATING_LAUNCHER_WIDTH, height: FLOATING_LAUNCHER_HEIGHT };
     const original: FloatingControlPlan = { fits: true, toolbar, keyboard };
     // Menus may temporarily hide the gamepad. Keep the floating positions
     // stable while opening one, then restore them when the gamepad is off.
@@ -11824,8 +11996,9 @@ struct RemotePage {
     if (!this.remotePageVisible || !this.showKeyboardPanel || this.connectionStatus !== ConnectionStatus.CONNECTED) return;
     if (this.pendingKeyboardText.length > 0) return;
     this.keyboardInput = value;
+    const wasComposing: boolean = this.keyboardComposing;
     const composing: boolean = previewText !== undefined && previewText.value.length > 0;
-    if (composing !== this.keyboardComposing) {
+    if (composing !== wasComposing) {
       RustDeskNapi.appendDiagnosticLog('input-navigation', `ime_composition active=${composing ? 1 : 0}`);
     }
     this.keyboardComposing = composing;
@@ -11854,26 +12027,50 @@ struct RemotePage {
     while (commonLength < maxCommonLength && previous.charAt(commonLength) === value.charAt(commonLength)) {
       commonLength++;
     }
+    // A shared UTF-16 high surrogate is not a shared character.
+    if (commonLength > 0 && commonLength < previous.length &&
+      previous.charCodeAt(commonLength) >= 0xDC00 && previous.charCodeAt(commonLength) <= 0xDFFF) {
+      commonLength--;
+    }
 
-    let removedLength: number = previous.length - commonLength;
-    let addedText: string = value.substring(commonLength);
+    const removedLength: number = Array.from(previous.substring(commonLength)).length;
+    const addedText: string = value.substring(commonLength);
+    const changed: boolean = removedLength > 0 || addedText.length > 0;
+    const editId: number = changed ? ++this.keyboardEditId : 0;
+    if (changed) {
+      RustDeskNapi.appendDiagnosticLog('input-ime',
+        `edit=${editId} phase=commit removed_chars=${removedLength} added_units=${addedText.length}`);
+    } else if (wasComposing) {
+      RustDeskNapi.appendDiagnosticLog('input-ime', 'phase=composition_ended_without_delta');
+    }
     if (addedText.includes('\n') || addedText.includes('\r')) {
       // No deletion or text has been sent for this edit. If the IME replaced
       // earlier text, keep the full new value so the user can reconcile it.
       const pending: string = removedLength > 0 ?
         (value.startsWith(KEYBOARD_CAPTURE_SENTINEL) ? value.substring(KEYBOARD_CAPTURE_SENTINEL.length) : value) : addedText;
+      RustDeskNapi.appendDiagnosticLog('input-ime', `edit=${editId} phase=staged reason=multiline`);
       this.stagePendingKeyboardText(pending, removedLength > 0, 'multiline');
       return;
     }
-    for (let index: number = 0; index < removedLength; index++) {
-      this.sendControlKey(8);
-    }
-    if (addedText.length > 0) {
-      const result: number = this.sendKeyboardText(addedText);
+    if (changed) {
+      const result: number = removedLength === 0 ? this.sendKeyboardText(addedText, editId) :
+        ((addedText.length === 0 || this.allowWaylandText()) ?
+          ConnectionService.sendImeEdit(editId, removedLength, addedText) : -1);
+      RustDeskNapi.appendDiagnosticLog('input-ime',
+        `edit=${editId} phase=${result === 0 ? 'queued' : 'rejected'} result=${result}`);
       if (result !== 0) {
+        this.keyboardSubmitPending = false;
         const pending: string = removedLength > 0 ?
           (value.startsWith(KEYBOARD_CAPTURE_SENTINEL) ? value.substring(KEYBOARD_CAPTURE_SENTINEL.length) : value) : addedText;
-        this.stagePendingKeyboardText(pending, removedLength > 0, 'queue_failed');
+        if (pending.length > 0) {
+          RustDeskNapi.appendDiagnosticLog('input-ime', `edit=${editId} phase=staged reason=queue_failed`);
+          this.stagePendingKeyboardText(pending, removedLength > 0, 'queue_failed');
+        } else {
+          // A failed delete-all has no replacement text to keep. Preserve the
+          // committed shadow and do not send a deferred Enter.
+          this.keyboardInput = this.directKeyboardCommittedText;
+          this.showFileToast(translate('未能发送删除操作，请重试', this.uiLanguage));
+        }
         return;
       }
     }
@@ -11881,7 +12078,7 @@ struct RemotePage {
 
     if (hadPendingSubmit) {
       this.keyboardSubmitPending = false;
-      if (removedLength > 0 || addedText.length > 0) {
+      if (changed) {
         this.finishRemoteKeyboardSubmit();
       } else {
         RustDeskNapi.appendDiagnosticLog('input-keyboard', 'submit_composition_cancelled');
