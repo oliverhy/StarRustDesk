@@ -9,19 +9,21 @@ const base = fs.readFileSync(path.join(__dirname, 'test-touch-center-follow.cjs'
 const harness = base.slice(0, base.indexOf("test('first movement"));
 const { make, method, context, near, setNow } = new Function('require', '__dirname', harness +
   '\nreturn {make, method, context, near, setNow: value => {now=value;}};')(require, __dirname);
-Object.assign(context, { VIEWPORT_PAN_SPEED: 1.5, TOUCH_MOVE_THRESHOLD: 8,
+Object.assign(context, { VIEWPORT_PAN_SPEED: 1.5, VIEWPORT_PAN_TAP_MAX_MS: 300, TOUCH_MOVE_THRESHOLD: 8,
   PINCH_DISTANCE_THRESHOLD: 10, MULTI_TOUCH_MOVE_THRESHOLD: 8, INPUT_MODE_TOUCH: 1,
   SourceType: { Mouse: 99 }, SourceTool: { MOUSE: 99, TOUCHPAD: 98 } });
-const methods = ['handleViewportPan', 'handleDirectTouch', 'handleMultiTouch', 'handleRemoteTouch',
+const methods = ['handleViewportPan', 'canTapDuringViewportPan', 'cancelActiveTouchGesture', 'handleDirectTouch',
+  'handleMultiTouch', 'finishMultiTouchGesture', 'handleRemoteTouch',
   'applyPinchTransform', 'clampHorizontalOffset', 'clampVerticalOffset', 'clampOffsetToLimit'];
 vm.runInContext(ts.transpile('class Extra {' + methods.map(method).join('\n') +
   '} globalThis.Extra=Extra;'), context);
 function page(overrides={}) {
   const p = make(overrides);
   for (const name of methods) p[name] = context.Extra.prototype[name];
-  Object.assign(p, { clearTapTimer(){}, discardViewportPanFrame(){}, updateSystemPointerVisibility(){},
+  Object.assign(p, { remotePageVisible: true, clearTapTimer(){}, discardViewportPanFrame(){}, flushViewportPanFrame(){}, updateSystemPointerVisibility(){},
     keepRemoteKeyboardForPointer(){},
-    finishViewportPan(){this.viewportPanActive=false;},
+    remoteWheel: {reset(){}}, displaySwipe: {reset(){}}, releaseHeldMouseButtons(){this.leftButtonHeld=false;},
+    syncOrdinaryMouseButtonPosition(){return 0;},
     queueViewportPanFrame(x,y){this.offsetX=this.clampHorizontalOffset(this.offsetX+x,this.zoomScale);
       this.offsetY=this.clampVerticalOffset(this.offsetY+y,this.zoomScale);},
     syncVirtualMouseToCurrentPointer(){}, sendTouchScroll(x,y){this.scroll=[x,y];} });
@@ -108,6 +110,64 @@ test('new Down immediately after pinch is delivered, residual fingers remain sup
   send(p,'handleRemoteTouch',1,[[200,200]],1001);assert(!p.viewportPanActive);
   send(p,'handleRemoteTouch',0,[[200,200]],1002);assert(p.viewportPanActive);
   send(p,'handleRemoteTouch',1,[[220,200]],1003);near(p.offsetX,30);
+});
+function panClickPage(overrides={}) {
+  const p=page({isPanMode:true,inputMode:1,offsetX:80,offsetY:-25,...overrides});
+  const clicks=[];
+  p.sendLeftClick=(x,y)=>clicks.push([x,y]);
+  p.updatePointerFromLocal=(x,y)=>({x:x*1000/p.getDisplayWidth(),y:y*1000/p.getDisplayHeight()});
+  return {p,clicks};
+}
+function release(p, x, y, time, retain=false, id=0) {
+  setNow(time);
+  const finger=point(p,x,y,id);
+  p.handleRemoteTouch({type:2,touches:retain?[finger]:[],changedTouches:[finger]});
+}
+test('direct touch with Move view enabled sends one mapped tap; tiny motion leaves the picture still',()=>{
+  for (const retain of [false, true]) for (const zoomScale of [1.5,2,4,5]) {
+    const {p,clicks}=panClickPage({zoomScale});
+    send(p,'handleRemoteTouch',0,[[215,180]],1000);
+    send(p,'handleRemoteTouch',1,[[217,183]],1020);
+    near(p.offsetX,80); near(p.offsetY,-25);
+    assert.deepEqual(clicks,[],'no click before release');
+    const target=point(p,217,183);
+    release(p,217,183,1070,retain);
+    release(p,217,183,1071,retain);
+    assert.deepEqual(clicks,[[target.x*1000/400,target.y*1000/400]]);
+  }
+});
+test('drag crosses the touch threshold with full displacement and never clicks, even after returning',()=>{
+  const {p,clicks}=panClickPage({zoomScale:3});
+  send(p,'handleRemoteTouch',0,[[200,200]],1000);
+  send(p,'handleRemoteTouch',1,[[205,200]],1010); near(p.offsetX,80);
+  send(p,'handleRemoteTouch',1,[[215,200]],1020); near(p.offsetX,102.5);
+  send(p,'handleRemoteTouch',1,[[200,200]],1030); near(p.offsetX,80);
+  release(p,200,200,1050);
+  assert.deepEqual(clicks,[]);
+});
+test('pan tap is suppressed on held, cancelled, multi-touch, mismatched, or outside-picture input',()=>{
+  for (const mode of ['held','cancel','multi','different','outside','release_delta','disabled','mode_exit']) {
+    const {p,clicks}=panClickPage();
+    const x=mode==='outside'? -300:200;
+    send(p,'handleRemoteTouch',0,[[x,200]],1000);
+    if (mode==='cancel')send(p,'handleRemoteTouch',3,[[x,200]],1020);
+    // This second Down is routed to the multi-touch path, not back into pan.
+    if (mode==='multi')send(p,'handleRemoteTouch',0,[[x,200],[x+30,200]],1020);
+    if (mode==='disabled')p.connectionStatus=0;
+    if (mode==='mode_exit') { p.cancelActiveTouchGesture(); p.isPanMode=false; }
+    release(p,mode==='release_delta'?x+10:x,200,mode==='held'?1450:1050,false,mode==='different'?1:0);
+    assert.deepEqual(clicks,[],mode);
+    assert(!p.viewportPanTap,mode);
+  }
+});
+test('virtual mouse, mouse mode and relative pointer remain pan-only',()=>{
+  for (const options of [{showVirtualMouse:true},{inputMode:0},{relativeMouseEnabled:true}]) {
+    const {p,clicks}=panClickPage(options);
+    send(p,'handleRemoteTouch',0,[[200,200]]);
+    send(p,'handleRemoteTouch',1,[[203,200]],1020); near(p.offsetX,84.5);
+    release(p,203,200,1050);
+    assert.deepEqual(clicks,[]);
+  }
 });
 test('fallback reconstructs viewport distances when window fields are absent',()=>{
   const p=page({zoomScale:4,offsetX:70,offsetY:-20});

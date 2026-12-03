@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.14'
-export const RELEASE_NOTES_BUILD: string = '2000014'
+export const RELEASE_NOTES_VERSION: string = '2.0.15'
+export const RELEASE_NOTES_BUILD: string = '2000015'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,10 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.0.15（2000015）· 分屏与触摸修复', [
+            '下方触控板右上角新增关闭按钮，一键退出分屏并恢复原画面，无需断开远控。',
+            '修复触摸模式开启「移动画面」后无法点击的问题。轻点可点击远端，拖动只移动画面，不误触。'
+          ])
           this.buildSection('2.0.14（2000014）· 键盘与远控操作优化', [
             '修复手机键盘选词或纠错时可能丢字的问题，完善不记录输入内容的诊断。',
             '虚拟鼠标将滚动条与中键分开，支持点按、长按连续滚动和滑动；光标与鼠标面板在画面边缘保持同步。',

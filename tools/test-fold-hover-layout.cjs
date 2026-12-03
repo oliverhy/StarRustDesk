@@ -56,6 +56,7 @@ const functions = ['applyFoldHoverLayout', 'releaseFoldHoverInputs', 'releaseFol
   'foldHoverCanInput', 'splitTrackpadCanInput', 'handleFoldHoverKey', 'syncFoldPadPointer', 'handleFoldPadButton', 'handleFoldPadTouch',
   'finishFoldPadGesture', 'clearFoldPadTap', 'canClickFoldPad', 'flushFoldPadTap', 'tapFoldPad', 'beginFoldPadContact',
   'canUseManualSplitKeyboard', 'getSplitInputPageHeight', 'readManualSplitKeyboardLayout', 'toggleManualSplitKeyboard',
+  'closeManualSplitKeyboard',
   'refreshFoldHoverLayout'];
 const constants = page.match(/^const FOLD_PAD_[A-Z_]+: number = \d+;/gm).join('\n');
 vm.runInNewContext(ts.transpile(constants + '\nclass FoldPage {' + functions.map(method).join('\n') +
@@ -221,9 +222,13 @@ p.readFoldHoverLayout = () => undefined;
 p.refreshFoldHoverLayout();
 assert.equal(p.remoteSplitInputMode, 'manual');
 assert.equal(imeOpenRequests, 1);
-p.toggleManualSplitKeyboard();
+p.closeManualSplitKeyboard();
 assert.equal(p.remoteSplitInputMode, 'none');
 assert.equal(localPreference, '0');
+assert.equal(p.foldHoverTop, 0, 'close restores the full viewport');
+assert.equal(p.connectionStatus, 1, 'close keeps the remote connection');
+p.closeManualSplitKeyboard();
+assert.equal(localPreference, '0', 'stale close click cannot reopen split view');
 p.showKeyboardPanel = true;
 p.toggleManualSplitKeyboard();
 assert.equal(p.remoteSplitInputMode, 'manual');
@@ -237,5 +242,8 @@ assert.equal(p.manualSplitKeyboardEnabled, true);
 assert.equal(p.connectionStatus, 1);
 assert(!method('applyFoldHoverLayout').match(/disconnect|reconnect|onSurfaceDestroy/i));
 assert.equal((method('buildRemoteScreen').match(/buildRemoteViewportWithQualityMonitor/g) || []).length, 1);
+assert.match(method('buildRemoteScreen'), /onCloseSplit: \(\) => \{ this\.closeManualSplitKeyboard\(\); \}/);
+const widget = fs.readFileSync(path.join(root, 'entry/src/main/ets/widget/FoldHoverInput.ets'), 'utf8');
+assert.match(widget, /Stack\(\{ alignContent: Alignment\.TopEnd \}\)[\s\S]*if \(this\.manual\)[\s\S]*\.id\('closeManualSplitKeyboard'\)[\s\S]*\.hitTestBehavior\(HitTestMode\.Block\)[\s\S]*this\.onCloseSplit\(\)/);
 assert.match(page, /this\.foldHoverTop > 0 \? KeyboardAvoidMode\.NONE : KeyboardAvoidMode\.RESIZE/);
 console.log('PASS fold layout and IME; single/double tap, two-finger right click vs scroll, button drag and safe release');

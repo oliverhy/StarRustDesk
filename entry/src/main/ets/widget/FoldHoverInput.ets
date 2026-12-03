@@ -10,6 +10,7 @@ export struct FoldHoverInput {
   @Prop language: string = 'zh-Hans';
   onKey: (key: string) => void = () => {};
   onIme: () => void = () => {};
+  onCloseSplit: () => void = () => {};
   onPadOpen: (open: boolean) => void = () => {};
   onPadTouch: (event: TouchEvent) => void = () => {};
   onMouseButton: (button: number, event: TouchEvent) => void = () => {};
@@ -78,13 +79,26 @@ export struct FoldHoverInput {
   @Builder
   trackpad() {
     Column({ space: 5 }) {
-      Column() {
-        Text(translate('触控板', this.language)).fontSize(14).fontColor('#A9BED8')
+      Stack({ alignContent: Alignment.TopEnd }) {
+        Column() {
+          Text(translate('触控板', this.language)).fontSize(14).fontColor('#A9BED8')
+        }
+        .width('100%').height('100%').justifyContent(FlexAlign.Center)
+        .onTouch((event: TouchEvent) => { this.onPadTouch(event); })
+        if (this.manual) {
+          Button('×', { type: ButtonType.Normal })
+            .id('closeManualSplitKeyboard')
+            .width(44).height(44).padding(0).margin({ top: 4, right: 4 })
+            .fontSize(22).fontColor('#DCEBFF').borderRadius(10)
+            .backgroundColor('#263347')
+            .accessibilityText(translate('退出分屏', this.language))
+            .hitTestBehavior(HitTestMode.Block)
+            .onClick(() => { this.onCloseSplit(); })
+        }
       }
-      .width('100%').layoutWeight(1).justifyContent(FlexAlign.Center)
+      .width('100%').layoutWeight(1)
       .borderRadius(10).backgroundColor('#172234')
       .border({ color: '#54647D', width: 1 })
-      .onTouch((event: TouchEvent) => { this.onPadTouch(event); })
       Row({ space: 4 }) {
         this.mouseButton('左键', 1)
         this.mouseButton('右键', 2)

@@ -99,6 +99,10 @@ interface RemotePoint {
   x: number;
   y: number;
 }
+interface ViewportPanTap extends RemotePoint {
+  id: number;
+  time: number;
+}
 
 // A memory-only copy of the outgoing video. Geometry is frozen independently
 // of the incoming display, whose aspect ratio may be different.
@@ -195,6 +199,7 @@ const EDGE_AUTO_PAN_FRAME_MS: number = 16;
 const EDGE_AUTO_PAN_MIN_SPEED: number = 88;
 const EDGE_AUTO_PAN_MAX_SPEED: number = 640;
 const VIEWPORT_PAN_SPEED: number = 1.5;
+const VIEWPORT_PAN_TAP_MAX_MS: number = 300;
 const VIRTUAL_MOUSE_WIDTH: number = 216;
 const VIRTUAL_MOUSE_HEIGHT: number = 158;
 const VIRTUAL_MOUSE_POINTER_HOT_X: number = 1;
@@ -785,6 +790,7 @@ struct RemotePage {
   private viewportPanUsesKeyboardShift: boolean = false;
   private viewportPanLastX: number = 0;
   private viewportPanLastY: number = 0;
+  private viewportPanTap: ViewportPanTap | undefined;
   private directKeyboardCommittedText: string = KEYBOARD_CAPTURE_SENTINEL;
   private keyboardEditId: number = 0;
   // Unsent input stays in memory only. It is never included in diagnostics.
@@ -2584,6 +2590,7 @@ struct RemotePage {
               modifierMask: this.getVirtualModifierMask(),
               onKey: (key: string) => { this.handleFoldHoverKey(key); },
               onIme: () => { this.setFoldHoverPadOpen(false); this.openRemoteKeyboard(); },
+              onCloseSplit: () => { this.closeManualSplitKeyboard(); },
               onPadOpen: (open: boolean) => { this.setFoldHoverPadOpen(open); },
               onPadTouch: (event: TouchEvent) => { this.handleFoldPadTouch(event); },
               onMouseButton: (button: number, event: TouchEvent) => { this.handleFoldPadButton(button, event); }
@@ -7191,6 +7198,13 @@ struct RemotePage {
     }
   }
 
+  closeManualSplitKeyboard(): void {
+    // This button exits the active manual split; a stale click cannot re-enable it.
+    if (this.remoteSplitInputMode === 'manual' && this.manualSplitKeyboardEnabled) {
+      this.toggleManualSplitKeyboard();
+    }
+  }
+
   refreshFoldHoverLayout(): void {
     const next = this.readFoldHoverLayout();
     if (!next) {
@@ -8944,6 +8958,7 @@ struct RemotePage {
   }
 
   cancelActiveTouchGesture(): void {
+    if (this.viewportPanActive) this.touchSequenceDraining = true;
     this.remoteWheel.reset();
     this.touchpadFinalMovePending = false;
     this.discardViewportPanFrame();
@@ -8967,6 +8982,7 @@ struct RemotePage {
     this.touchpadDragCandidate = false;
     this.ignoreTouchUntilNextDown = false;
     this.viewportPanActive = false;
+    this.viewportPanTap = undefined;
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.endLocalPointerGesture();
@@ -9045,7 +9061,7 @@ struct RemotePage {
 
     if (event.touches.length <= 0) {
       if (this.isPanMode || (this.showVirtualMouse && this.isHandheldDevice())) {
-        this.finishViewportPan();
+        this.handleViewportPan(event);
       } else {
         this.finishSingleTouch(event.type === TouchType.Cancel);
       }
@@ -10688,6 +10704,27 @@ struct RemotePage {
   }
 
   handleViewportPan(event: TouchEvent): void {
+    if (event.type === TouchType.Up) {
+      const tap = this.viewportPanTap;
+      const finger = tap ? (event.changedTouches.find((point: TouchObject) => point.id === tap.id) ??
+        event.touches.find((point: TouchObject) => point.id === tap.id)) : undefined;
+      const wasActive = this.viewportPanActive;
+      this.finishViewportPan();
+      if (wasActive && tap && finger && this.canTapDuringViewportPan() &&
+        Date.now() - tap.time <= VIEWPORT_PAN_TAP_MAX_MS) {
+        const touch = this.touchGesturePoint(finger);
+        if (Math.hypot(touch.x - tap.x, touch.y - tap.y) < TOUCH_TAP_SLOP &&
+          Number.isFinite(finger.x) && Number.isFinite(finger.y) && finger.x >= 0 && finger.y >= 0 &&
+          finger.x < this.getDisplayWidth() && finger.y < this.getDisplayHeight()) {
+          this.beginLocalPointerGesture();
+          this.requestRemoteInputFocus();
+          const remote = this.updatePointerFromLocal(finger.x, finger.y);
+          this.sendLeftClick(remote.x, remote.y);
+          this.endLocalPointerGesture();
+        }
+      }
+      return;
+    }
     if (event.touches.length <= 0) {
       this.finishViewportPan();
       return;
@@ -10702,11 +10739,23 @@ struct RemotePage {
       this.discardViewportPanFrame();
       this.viewportPanLastX = touch.x;
       this.viewportPanLastY = touch.y;
+      this.viewportPanTap = this.canTapDuringViewportPan() ?
+        { id: event.touches[0].id, x: touch.x, y: touch.y, time: Date.now() } : undefined;
       RustDeskNapi.appendDiagnosticLog('gesture',
         `viewport_pan_begin zoom=${this.zoomScale.toFixed(2)} gain=${VIEWPORT_PAN_SPEED} distance_space=window_vp`);
       return;
     }
     if (event.type === TouchType.Move && this.viewportPanActive) {
+      if (this.viewportPanTap) {
+        if (event.touches[0].id !== this.viewportPanTap.id) {
+          this.finishViewportPan();
+          return;
+        }
+        if (Math.hypot(touch.x - this.viewportPanTap.x, touch.y - this.viewportPanTap.y) < TOUCH_TAP_SLOP) return;
+        // Once a stroke pans the canvas, it can never become a click on Up.
+        // The first pan frame uses all the motion since Down.
+        this.viewportPanTap = undefined;
+      }
       let deltaX: number = (touch.x - this.viewportPanLastX) * VIEWPORT_PAN_SPEED;
       let deltaY: number = (touch.y - this.viewportPanLastY) * VIEWPORT_PAN_SPEED;
       this.viewportPanLastX = touch.x;
@@ -10714,15 +10763,22 @@ struct RemotePage {
       this.queueViewportPanFrame(deltaX, deltaY);
       return;
     }
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+    if (event.type === TouchType.Cancel) {
       this.finishViewportPan();
     }
+  }
+
+  canTapDuringViewportPan(): boolean {
+    return this.isPanMode && this.inputMode === INPUT_MODE_TOUCH && !this.showVirtualMouse &&
+      !this.relativeMouseEnabled && this.remotePageVisible && this.connectionStatus === ConnectionStatus.CONNECTED &&
+      this.remoteWidth > 0 && this.remoteHeight > 0;
   }
 
   finishViewportPan(): void {
     const wasActive: boolean = this.viewportPanActive;
     this.flushViewportPanFrame();
     this.viewportPanActive = false;
+    this.viewportPanTap = undefined;
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.clampViewportOffset();
