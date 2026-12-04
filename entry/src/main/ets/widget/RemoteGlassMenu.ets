@@ -67,7 +67,6 @@ export struct RemoteGlassMenu {
       case 'splitKeyboard': return '上画面下键盘';
       case 'gameMode': return '游戏模式';
       case 'highPerformance': return '高性能优先';
-      case 'physicalGamepad': return '实体手柄映射';
       case 'virtualGamepad': return '虚拟手柄';
       case 'gamepadSettings': return '手柄映射设置';
       case 'fullscreen': return this.state.fullscreen ? '退出全屏' : '全屏';
@@ -92,7 +91,7 @@ export struct RemoteGlassMenu {
   }
   isToggle(key: string): boolean {
     return ['virtualMouse', 'clipboard', 'pan', 'edgePan', 'splitKeyboard', 'privacy', 'monitor', 'displaySwipe', 'gameMode', 'highPerformance',
-      'physicalGamepad', 'virtualGamepad', 'controlAccess'].includes(key);
+      'virtualGamepad', 'controlAccess'].includes(key);
   }
   isOn(key: string): boolean {
     switch (key) {
@@ -107,7 +106,6 @@ export struct RemoteGlassMenu {
       case 'displaySwipe': return this.state.displaySwipe;
       case 'gameMode': return this.state.gameMode;
       case 'highPerformance': return this.state.highPerformance;
-      case 'physicalGamepad': return this.state.physicalGamepad;
       case 'virtualGamepad': return this.state.virtualGamepad;
       default: return false;
     }
@@ -357,7 +355,6 @@ export struct RemoteGlassMenu {
       this.action('gestureHelp')
       this.action('keyboardSettings')
       this.action('mouseSettings')
-      this.action('gamepadSettings')
     } else if (this.state.inputTools.length > 0) {
       this.divider()
       ForEach(this.state.inputTools, (key: string) => { this.action(key) }, (key: string) => key)

@@ -1130,6 +1130,17 @@ static napi_value StartGamepadMonitor(napi_env env, napi_callback_info info) {
     return value;
 }
 
+static napi_value GetGamepadInputStats(napi_env env, napi_callback_info info) {
+    // 供上层诊断：原生回调收到多少、丢弃多少、当前映射了几台设备
+    const std::string stats = "btn=" + std::to_string(GamepadInputButtonEvents()) +
+        " axis=" + std::to_string(GamepadInputAxisEvents()) +
+        " drop=" + std::to_string(GamepadInputDroppedEvents()) +
+        " dev=" + std::to_string(GamepadInputDeviceCount());
+    napi_value value;
+    napi_create_string_utf8(env, stats.c_str(), stats.size(), &value);
+    return value;
+}
+
 static napi_value StopGamepadMonitor(napi_env env, napi_callback_info info) {
     g_gamepadGeneration.store(0);
     StopGamepadInput();
@@ -1175,6 +1186,74 @@ static napi_value SetGameFps(napi_env env, napi_callback_info info) {
     }
     napi_value result;
     napi_create_int32(env, rust_set_game_fps(fps, g_connectionStatus.load() == 2 ? 1 : 0), &result);
+    return result;
+}
+
+static napi_value SetAudioSampleRate(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t rate = 0;
+    if (argc < 1 || napi_get_value_int32(env, args[0], &rate) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "audio sample rate requires a number");
+        return nullptr;
+    }
+    napi_value result;
+    napi_create_int32(env, rust_set_audio_sample_rate(rate), &result);
+    return result;
+}
+
+static napi_value SetPreferH265(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t enable = 0;
+    if (argc < 1 || napi_get_value_int32(env, args[0], &enable) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "prefer h265 requires a number");
+        return nullptr;
+    }
+    napi_value result;
+    napi_create_int32(env, rust_set_prefer_h265(enable, g_connectionStatus.load() == 2 ? 1 : 0), &result);
+    return result;
+}
+
+static napi_value SetCodecPreference(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t codec = 0;
+    if (argc < 1 || napi_get_value_int32(env, args[0], &codec) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "codec preference requires a number");
+        return nullptr;
+    }
+    napi_value result;
+    napi_create_int32(env, rust_set_codec_preference(codec), &result);
+    return result;
+}
+
+static napi_value GetPeerCodecCaps(napi_env env, napi_callback_info info) {
+    napi_value result;
+    napi_create_int32(env, rust_get_peer_codec_caps(), &result);
+    return result;
+}
+
+static napi_value GetPreferH265(napi_env env, napi_callback_info info) {
+    napi_value result;
+    napi_create_int32(env, rust_get_prefer_h265(), &result);
+    return result;
+}
+
+static napi_value SetStreamQuality(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t percent = 0;
+    if (argc < 1 || napi_get_value_int32(env, args[0], &percent) != napi_ok) {
+        napi_throw_type_error(env, nullptr, "stream quality requires a number");
+        return nullptr;
+    }
+    napi_value result;
+    napi_create_int32(env, rust_set_stream_quality(percent, g_connectionStatus.load() == 2 ? 1 : 0), &result);
     return result;
 }
 
@@ -1329,6 +1408,51 @@ static napi_value SendMouseRelative(napi_env env, napi_callback_info info) {
         napi_get_value_double(env, args[1], &dy) == napi_ok &&
         napi_get_value_int32(env, args[2], &modifiers) == napi_ok) {
         result = rust_send_mouse_relative(dx, dy, modifiers);
+    }
+    napi_value ret;
+    napi_create_int32(env, result, &ret);
+    return ret;
+}
+
+static napi_value SetDecoderPreference(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t mode = 0;
+    if (argc == 1 && napi_get_value_int32(env, args[0], &mode) == napi_ok) {
+        // 0=自动（优先硬解），1=强制硬解（同自动），2=强制软解
+        setDecoderSoftwarePreference(mode == 2);
+    }
+    napi_value ret;
+    napi_create_int32(env, decoderSoftwarePreferred() ? 2 : 0, &ret);
+    return ret;
+}
+
+static napi_value RequestDisplayResolution(napi_env env, napi_callback_info info) {
+    size_t argc = 2;
+    napi_value args[2] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t width = 0, height = 0;
+    int result = -1;
+    if (argc == 2 && napi_get_value_int32(env, args[0], &width) == napi_ok &&
+        napi_get_value_int32(env, args[1], &height) == napi_ok) {
+        result = rust_request_display_resolution(width, height);
+    }
+    napi_value ret;
+    napi_create_int32(env, result, &ret);
+    return ret;
+}
+
+static napi_value SendGamepadEvent(napi_env env, napi_callback_info info) {
+    size_t argc = 9;
+    napi_value args[9] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t v[9] = {0};
+    int result = -1;
+    bool ok = argc == 9;
+    for (size_t i = 0; ok && i < 9; ++i) ok = napi_get_value_int32(env, args[i], &v[i]) == napi_ok;
+    if (ok) {
+        result = rust_send_gamepad_event(v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]);
     }
     napi_value ret;
     napi_create_int32(env, result, &ret);
@@ -2990,9 +3114,19 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"setGameMode", nullptr, SetGameMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setHighPerformance", nullptr, SetHighPerformance, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"startGamepadMonitor", nullptr, StartGamepadMonitor, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setDecoderPreference", nullptr, SetDecoderPreference, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"requestDisplayResolution", nullptr, RequestDisplayResolution, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"sendGamepadEvent", nullptr, SendGamepadEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stopGamepadMonitor", nullptr, StopGamepadMonitor, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getGamepadInputStats", nullptr, GetGamepadInputStats, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeGamepadEvents", nullptr, TakeGamepadEvents, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setGameFps", nullptr, SetGameFps, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setPreferH265", nullptr, SetPreferH265, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setCodecPreference", nullptr, SetCodecPreference, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getPeerCodecCaps", nullptr, GetPeerCodecCaps, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setAudioSampleRate", nullptr, SetAudioSampleRate, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getPreferH265", nullptr, GetPreferH265, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setStreamQuality", nullptr, SetStreamQuality, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setPrivacyMode", nullptr, SetPrivacyMode, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPrivacyModeState", nullptr, GetPrivacyModeState, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"disconnect", nullptr, Disconnect, nullptr, nullptr, nullptr, napi_default, nullptr},

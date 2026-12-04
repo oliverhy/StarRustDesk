@@ -24,7 +24,7 @@ impl PerformanceConfig {
                     && parts[1].bytes().all(|v| v.is_ascii_digit())
                     && parts[2].bytes().all(|v| v.is_ascii_digit()) {
                     if let (Ok(quality), Ok(fps)) = (parts[1].parse::<i32>(), parts[2].parse::<i32>()) {
-                        return Self { fps: fps.clamp(5, 120), quality: ImageQuality::NotSet,
+                        return Self { fps: fps.clamp(5, 200), quality: ImageQuality::NotSet,
                             custom_quality: quality.clamp(10, 2000) };
                     }
                 }
@@ -60,9 +60,11 @@ impl PerformanceConfig {
         let selected = if priority && self.custom_quality > 0 {
             self
         } else if priority {
-            Self { fps: self.fps.max(60), quality: ImageQuality::NotSet, custom_quality: 100 }
+            // 游戏模式下由游戏菜单的帧率说了算，优先级只做兜底提升
+            Self { fps: if game { game_fps.clamp(5, 200) } else { self.fps.max(60) },
+                quality: ImageQuality::NotSet, custom_quality: 100 }
         } else if game {
-            Self { fps: game_fps.clamp(20, 60), quality: ImageQuality::Low, custom_quality: 0 }
+            Self { fps: game_fps.clamp(5, 200), quality: ImageQuality::Low, custom_quality: 0 }
         } else {
             self
         };
@@ -132,7 +134,7 @@ mod tests {
     fn high_performance_is_opt_in_preserves_custom_and_never_bypasses_safety_caps() {
         let custom = PerformanceConfig::from_preset("custom:500:90");
         let priority = custom.for_session_with_priority(true, 20, true, false, false);
-        assert_eq!((priority.fps, priority.custom_quality), (90, 500));
+        assert_eq!((priority.fps, priority.custom_quality), (20, 500));
         let relay = custom.for_session_with_priority(true, 20, true, false, true);
         assert_eq!((relay.fps, relay.custom_quality), (30, 50));
         let background = custom.for_session_with_priority(true, 20, true, true, false);

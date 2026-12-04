@@ -22,6 +22,10 @@ void* g_library = nullptr; // Intentionally kept loaded while callbacks may be i
 std::deque<GamepadInputEvent> g_events;
 std::unordered_map<std::string, int32_t> g_deviceSlots;
 int32_t g_nextSlot = 1;
+// 诊断计数：某些设备 GetDeviceId 返回空串，早前会被当成无效设备直接丢弃
+std::atomic<int32_t> g_buttonEvents{0};
+std::atomic<int32_t> g_axisEvents{0};
+std::atomic<int32_t> g_droppedEvents{0};
 
 using ButtonCallback = GamePad_ButtonInputMonitorCallback;
 using AxisCallback = GamePad_AxisInputMonitorCallback;
@@ -59,8 +63,9 @@ template <typename T> T Symbol(const char* name) {
 }
 
 int32_t SlotLocked(const char* id, bool create) {
-    if (!id || !*id) return 0;
-    const std::string key(id);
+    // 设备 ID 可能为空：退化为默认槽位，否则整台手柄的输入都会被静默丢掉
+    const char* raw = (id && *id) ? id : "pad_default";
+    const std::string key(raw);
     auto it = g_deviceSlots.find(key);
     if (it != g_deviceSlots.end()) return it->second;
     if (!create || g_deviceSlots.size() >= kMaxDevices) return 0;
@@ -93,13 +98,14 @@ void ButtonEvent(const GamePad_ButtonEvent* event) {
     char* id = nullptr;
     GamePad_Button_ActionType action{};
     int32_t code = 0;
+    g_buttonEvents++;
     if (g_buttonId(event, &id) != GAME_CONTROLLER_SUCCESS || !id ||
         g_buttonAction(event, &action) != GAME_CONTROLLER_SUCCESS ||
         g_buttonCode(event, &code) != GAME_CONTROLLER_SUCCESS) {
         std::free(id);
         return;
     }
-    if (action != DOWN && action != UP) { std::free(id); return; }
+    if (action != DOWN && action != UP) { g_droppedEvents++; std::free(id); return; }
     {
         std::lock_guard<std::mutex> lock(g_mutex);
         if (g_active.load()) {
@@ -115,6 +121,7 @@ void AxisEvent(const GamePad_AxisEvent* event) {
     char* id = nullptr;
     GamePad_AxisSourceType source{};
     double x = 0, y = 0;
+    g_axisEvents++;
     if (g_axisId(event, &id) != GAME_CONTROLLER_SUCCESS || !id ||
         g_axisSource(event, &source) != GAME_CONTROLLER_SUCCESS) {
         std::free(id);
@@ -130,6 +137,7 @@ void AxisEvent(const GamePad_AxisEvent* event) {
         case RIGHT_TRIGGER: first = g_gas(event, &x); break;
         default: break;
     }
+    if (!(first == GAME_CONTROLLER_SUCCESS && second == GAME_CONTROLLER_SUCCESS)) g_droppedEvents++;
     if (first == GAME_CONTROLLER_SUCCESS && second == GAME_CONTROLLER_SUCCESS &&
         std::isfinite(x) && std::isfinite(y)) {
         x = std::max(-1.0, std::min(1.0, x));
@@ -251,6 +259,14 @@ void StopGamepadInput() {
     std::lock_guard<std::mutex> lock(g_mutex);
     g_events.clear();
     g_deviceSlots.clear();
+}
+
+int32_t GamepadInputButtonEvents() { return g_buttonEvents.load(); }
+int32_t GamepadInputAxisEvents() { return g_axisEvents.load(); }
+int32_t GamepadInputDroppedEvents() { return g_droppedEvents.load(); }
+int32_t GamepadInputDeviceCount() {
+    std::lock_guard<std::mutex> lock(g_mutex);
+    return static_cast<int32_t>(g_deviceSlots.size());
 }
 
 std::vector<GamepadInputEvent> TakeGamepadInput() {
