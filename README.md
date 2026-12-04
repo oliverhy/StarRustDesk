@@ -147,6 +147,10 @@ The app first asks the rendezvous server for a connection path. If direct punch-
 - This project is still under active development. APIs and behavior may change.  
   本项目仍在开发中，接口和行为后续可能调整。
 
+## Contributors & Acknowledgments / 贡献者与致谢
+
+- [@zzmzz](https://github.com/zzmzz)：感谢你在 [PR #7](https://github.com/oliverhy/StarRustDesk/pull/7) 中提出「上画面下键盘」的分屏交互方案，在 Pura X Max 上实测半折布局，并提供布局说明和回归测试。
+
 ## License / 许可证
 
 No license has been selected yet. Add a license before publishing this project publicly.
