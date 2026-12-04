@@ -215,7 +215,7 @@ export struct SavedConnectionEditorDialog {
               })
             Text(translate(`目标帧率：${PerformanceSettings.fps(this.performancePreset)} FPS`, this.uiLanguage))
               .fontSize(13).fontColor(this.primary()).width('100%')
-            Slider({ value: PerformanceSettings.fps(this.performancePreset), min: 5, max: 120, step: 1 })
+            Slider({ value: PerformanceSettings.fps(this.performancePreset), min: 5, max: 200, step: 1 })
               .width('100%').enabled(!this.busy).onChange((value: number) => {
                 this.performancePreset = PerformanceSettings.custom(PerformanceSettings.bitrate(this.performancePreset), value)
               })

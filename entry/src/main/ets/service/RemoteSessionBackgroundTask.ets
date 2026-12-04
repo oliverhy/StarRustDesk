@@ -4,6 +4,7 @@ import { BusinessError, deviceInfo } from '@kit.BasicServicesKit'
 import { ConnectionStatus } from '../model/ConnectionModel'
 import { RemoteAudioSession } from './RemoteAudioSession'
 import { RustDeskNapi } from './RustDeskNapi'
+import { RemoteLiveStatus } from './RemoteLiveStatus'
 
 class RemoteTaskRequestError extends Error {
   code: number
@@ -29,6 +30,7 @@ export class RemoteSessionBackgroundTask {
   private static context: common.UIAbilityContext | undefined = undefined
   private static state: RemoteTaskState = RemoteTaskState.STOPPED
   private static sessionDesired: boolean = false
+  private static peerLabel: string = ''
   private static dataTransferActive: boolean = false
   private static audioPlaybackActive: boolean = false
   private static voiceCallActive: boolean = false
@@ -108,6 +110,10 @@ export class RemoteSessionBackgroundTask {
     RemoteSessionBackgroundTask.scheduleReconcile()
   }
 
+  static setPeerLabel(label: string): void {
+    RemoteSessionBackgroundTask.peerLabel = label
+  }
+
   static setAppBackground(background: boolean): void {
     if (RemoteSessionBackgroundTask.appBackground === background) {
       return
@@ -116,6 +122,13 @@ export class RemoteSessionBackgroundTask {
     const reduceVideo: boolean = background && RemoteSessionBackgroundTask.sessionDesired &&
       !RemoteSessionBackgroundTask.pictureInPictureActive
     RemoteSessionBackgroundTask.applyBackgroundVideoMode()
+    if (background && RemoteSessionBackgroundTask.sessionDesired) {
+      const peer: string = RemoteSessionBackgroundTask.peerLabel
+      RemoteLiveStatus.show(peer.length > 0 ? `正在远控 ${peer}` : '正在远控远端设备')
+      RemoteSessionBackgroundTask.scheduleReconcile()
+    } else if (!background) {
+      RemoteLiveStatus.hide()
+    }
     RustDeskNapi.appendDiagnosticLog('background-task',
       `app_background=${background} reduce_video=${reduceVideo}`)
   }

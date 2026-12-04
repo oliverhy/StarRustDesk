@@ -17,6 +17,8 @@ struct VideoDecoderSelection {
     std::string name;
 };
 
+void setDecoderSoftwarePreference(bool forceSoftware);
+bool decoderSoftwarePreferred();
 VideoDecoderSelection createPreferredVideoDecoder(const char* mime);
 VideoDecoderSelection createVideoDecoderByMode(const char* mime, VideoDecodeMode mode);
 VideoDecodeMode preferredSystemDecoderMode(const char* mime);

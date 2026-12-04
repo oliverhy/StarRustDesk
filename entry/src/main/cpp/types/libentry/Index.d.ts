@@ -119,7 +119,24 @@ export interface GamepadInputEvent {
 export const startGamepadMonitor: () => number;
 export const stopGamepadMonitor: () => number;
 export const takeGamepadEvents: () => GamepadInputEvent[];
+/**
+ * Forwards one raw gamepad state to the controlled side (XInput layout).
+ * @param pad 0-based pad index, buttons XInput bitmask, leftX..rightY in
+ * -32768..32767, triggers 0..255, connected 0/1.
+ */
+export const setDecoderPreference: (mode: number) => number;
+export const requestDisplayResolution: (width: number, height: number) => number;
+export const sendGamepadEvent: (pad: number, buttons: number, leftX: number, leftY: number,
+  rightX: number, rightY: number, leftTrigger: number, rightTrigger: number,
+  connected: number) => number;
 export const setGameFps: (fps: number) => number;
+export const setPreferH265: (enable: number) => number;
+export const setCodecPreference: (codec: number) => number;
+export const getPeerCodecCaps: () => number;
+export const getGamepadInputStats: () => string;
+export const getPreferH265: () => number;
+export const setStreamQuality: (percent: number) => number;
+export const setAudioSampleRate: (rate: number) => number;
 export const setPrivacyMode: (enabled: boolean) => number;
 export const getPrivacyModeState: () => number;
 export const sendKeyEvent: (keyCode: number, action: number, modifierMask?: number) => number;

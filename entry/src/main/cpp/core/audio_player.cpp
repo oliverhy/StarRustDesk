@@ -37,10 +37,22 @@ AudioPlayer::~AudioPlayer() {
     releaseDetached(renderer, decoder);
 }
 
+// Opus only decodes 8/12/16/24/48 kHz. Streams above 48 kHz (e.g. 96 kHz)
+// are decoded at 48 kHz and linearly upsampled to the renderer rate.
+static int opusDecodeRate(int renderRate) {
+    if (renderRate <= 8000) return 8000;
+    if (renderRate <= 12000) return 12000;
+    if (renderRate <= 16000) return 16000;
+    if (renderRate <= 24000) return 24000;
+    return 48000;
+}
+
 int AudioPlayer::start(int sampleRate, int channels) {
     if (sampleRate <= 0 || channels <= 0 || channels > 2) {
         return -1;
     }
+    if (sampleRate > 96000) sampleRate = 96000;
+    const int decodeRate = opusDecodeRate(sampleRate);
 
     std::lock_guard<std::mutex> lifecycleLock(lifecycleMutex_);
     {
@@ -64,7 +76,7 @@ int AudioPlayer::start(int sampleRate, int channels) {
     releaseDetached(oldRenderer, oldDecoder);
 
     int opusError = OPUS_OK;
-    OpusDecoder* decoder = opus_decoder_create(sampleRate, channels, &opusError);
+    OpusDecoder* decoder = opus_decoder_create(decodeRate, channels, &opusError);
     if (opusError != OPUS_OK || decoder == nullptr) {
         OH_LOG_ERROR(LOG_APP, "opus decoder create failed error=%{public}d", opusError);
         return -2;
@@ -106,7 +118,9 @@ int AudioPlayer::start(int sampleRate, int channels) {
         std::lock_guard<std::mutex> lock(mutex_);
         renderer_ = renderer;
         decoder_ = decoder;
-        decodeBuffer_.assign(static_cast<size_t>(sampleRate) * static_cast<size_t>(channels), 0);
+        decodeBuffer_.assign(static_cast<size_t>(decodeRate) * static_cast<size_t>(channels), 0);
+        resamplePrev_.assign(static_cast<size_t>(channels), 0);
+        decodeRate_ = decodeRate;
         sampleRate_ = sampleRate;
         channels_ = channels;
         running_ = true;
@@ -170,7 +184,26 @@ void AudioPlayer::pushOpusFrame(const uint8_t* data, int length) {
     int sampleCount = frameSize * channels_;
     ++health_.decodedFrames;
     health_.decodedSamples += static_cast<uint64_t>(sampleCount);
-    queue_.insert(queue_.end(), decodeBuffer_.data(), decodeBuffer_.data() + sampleCount);
+    if (decodeRate_ > 0 && sampleRate_ > decodeRate_) {
+        // 线性插值上采样：48 kHz -> 96 kHz（2 倍），保持声道交错顺序
+        const int steps = sampleRate_ / decodeRate_;
+        for (int i = 0; i < frameSize; ++i) {
+            for (int ch = 0; ch < channels_; ++ch) {
+                const int16_t prev = resamplePrev_[static_cast<size_t>(ch)];
+                const int16_t cur = decodeBuffer_[static_cast<size_t>(i * channels_ + ch)];
+                for (int step = 0; step < steps; ++step) {
+                    const float t = static_cast<float>(step) / static_cast<float>(steps);
+                    const float mixed = static_cast<float>(prev) + (static_cast<float>(cur) - static_cast<float>(prev)) * t;
+                    queue_.push_back(static_cast<int16_t>(mixed));
+                }
+            }
+            for (int ch = 0; ch < channels_; ++ch) {
+                resamplePrev_[static_cast<size_t>(ch)] = decodeBuffer_[static_cast<size_t>(i * channels_ + ch)];
+            }
+        }
+    } else {
+        queue_.insert(queue_.end(), decodeBuffer_.data(), decodeBuffer_.data() + sampleCount);
+    }
     lastFrameAtMs_ = NowMs();
     while (queue_.size() > MAX_BUFFERED_SAMPLES) {
         queue_.pop_front();

@@ -18,7 +18,7 @@ export function remoteControlCategoryItems(category: string, order: string[]): s
   let keys: string[] = [];
   switch (category) {
     case 'screens': keys = ['displays']; break;
-    case 'input': keys = ['input', 'virtualMouse', 'physicalGamepad', 'virtualGamepad', 'mobileActions', 'gestureHelp', 'clipboard']; break;
+    case 'input': keys = ['input', 'virtualMouse', 'virtualGamepad', 'mobileActions', 'gestureHelp', 'clipboard']; break;
     case 'view': keys = ['gameMode', 'highPerformance', 'edgePan', 'pan', 'splitKeyboard', 'zoomIn', 'zoomOut', 'fullscreen', 'pip', 'orientation']; break;
     case 'more': keys = ['chat', 'upload', 'uploadFolder', 'download', 'recording', 'recordings', 'privacy']; break;
   }

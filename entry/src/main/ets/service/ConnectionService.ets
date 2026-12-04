@@ -407,6 +407,12 @@ export class ConnectionService {
     // Do not carry a previous peer's transient game policy into this session.
     RustDeskNapi.setGameMode(ConnectionService.gameTransportEnabled)
     RustDeskNapi.setHighPerformance(false)
+    // 设置 → 远控体验里的帧率作为默认值：连接未指定专用性能档（默认 smooth）时生效
+    const globalFpsText: string = RustDeskNapi.getOption('frame-rate')
+    const globalFps: number = Number(globalFpsText)
+    if (performancePreset === 'smooth' && globalFpsText.length > 0 && Number.isFinite(globalFps) && globalFps >= 5) {
+      performancePreset = `custom:100:${Math.round(globalFps)}`
+    }
     RustDeskNapi.setPerformancePreset(performancePreset)
     let result: number
     if (rendezvousServer.length > 0) {

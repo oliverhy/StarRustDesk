@@ -19,6 +19,7 @@ import { FloatingControlRect, FloatingControlPlan, avoidGamepadFloatingControls 
 import { VirtualGamepadRect, virtualGamepadRects } from '../model/VirtualGamepadGeometry';
 import { GameScreenOverlay } from '../widget/GameScreenOverlay';
 import { GamepadMappingDialog } from '../widget/GamepadMappingDialog';
+import { FrameRateDialog } from '../widget/FrameRateDialog';
 import { VirtualGamepad } from '../widget/VirtualGamepad';
 import { RemoteDisplaySwipe, DisplaySwipePoint, adjacentRemoteDisplay } from '../model/RemoteDisplaySwipe';
 import { isNavigationControlKey, navigationKeyName, NAVIGATION_LOCAL, RemoteNavigationKeys } from '../model/RemoteNavigationKeys';
@@ -30,7 +31,10 @@ import { display, FrameCallback, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { FoldHoverLayout, RemoteSplitInputMode, MANUAL_SPLIT_KEYBOARD_OPTION, foldHoverLayout, isFoldHoverPosture,
   manualSplitKeyboardLayout } from '../model/FoldHoverLayout';
 import { FoldHoverInput } from '../widget/FoldHoverInput';
+import { DirectGamepad } from '../model/DirectGamepad';
+import { GamepadControlLayout, VirtualGamepadLayout } from '../model/VirtualGamepadLayout';
 import { BusinessError, deviceInfo, zlib } from '@kit.BasicServicesKit';
+import { sensor } from '@kit.SensorServiceKit';
 import { translate } from '../utils/I18n';
 import { ConnectionStatus } from '../model/ConnectionModel';
 import { ConnectionService } from '../service/ConnectionService';
@@ -98,10 +102,6 @@ interface SecondaryHeldKey { keyCode: number; deviceId: number; }
 interface RemotePoint {
   x: number;
   y: number;
-}
-interface ViewportPanTap extends RemotePoint {
-  id: number;
-  time: number;
 }
 
 // A memory-only copy of the outgoing video. Geometry is frozen independently
@@ -174,6 +174,9 @@ interface DownloadedFileCandidate {
 
 const TOUCHPAD_POINTER_SPEED: number = 1.25;
 const FLOATING_LAUNCHER_WIDTH: number = 52;
+// 悬浮标收起后缩成贴边的细长条（与设置页悬浮工具条同一形态）
+const LAUNCHER_COLLAPSED_WIDTH: number = 14;
+const LAUNCHER_COLLAPSED_HEIGHT: number = 56;
 const FLOATING_LAUNCHER_HEIGHT: number = 46;
 const FLOATING_LAUNCHER_ICON_SIZE: number = 26;
 const TOUCH_MOVE_THRESHOLD: number = 12;
@@ -199,7 +202,6 @@ const EDGE_AUTO_PAN_FRAME_MS: number = 16;
 const EDGE_AUTO_PAN_MIN_SPEED: number = 88;
 const EDGE_AUTO_PAN_MAX_SPEED: number = 640;
 const VIEWPORT_PAN_SPEED: number = 1.5;
-const VIEWPORT_PAN_TAP_MAX_MS: number = 300;
 const VIRTUAL_MOUSE_WIDTH: number = 216;
 const VIRTUAL_MOUSE_HEIGHT: number = 158;
 const VIRTUAL_MOUSE_POINTER_HOT_X: number = 1;
@@ -237,7 +239,7 @@ const MODIFIER_MASK_META: number = 8;
 const KEYBOARD_CAPTURE_SENTINEL: string =
   '1111111111111111111111111111111111111111111111111111111111111111';
 const CONTROL_TOOLBAR_DEFAULT_ORDER: string[] = [
-  'displays', 'input', 'virtualMouse', 'physicalGamepad', 'virtualGamepad', 'gameMode', 'highPerformance', 'edgePan', 'keyboard', 'mobileActions', 'gestureHelp',
+  'displays', 'input', 'virtualMouse', 'virtualGamepad', 'gameMode', 'highPerformance', 'edgePan', 'keyboard', 'mobileActions', 'gestureHelp',
   'pan', 'splitKeyboard', 'chat', 'upload', 'uploadFolder', 'download', 'recording', 'recordings', 'clipboard', 'privacy', 'zoomIn', 'zoomOut', 'fullscreen', 'pip', 'orientation', 'disconnect'
 ];
 const KEYBOARD_TOOLBAR_DEFAULT_ORDER: string[] = [
@@ -333,6 +335,10 @@ struct RemotePage {
   private remoteKeyboardPointerHandoffUntil: number = 0;
   @State keyboardLauncherOffsetX: number = 0;
   @State keyboardLauncherOffsetY: number = 0;
+  // 悬浮键盘：贴边停靠 + 静置自动半隐藏
+  @State keyboardLauncherDockEdge: string = 'right';
+  @State keyboardLauncherHidden: boolean = false;
+  private keyboardLauncherHideTimer: number = -1;
   private keyboardLauncherDragStartX: number = 0;
   private keyboardLauncherDragStartY: number = 0;
   @State keyboardViewportHeight: number = 0;
@@ -357,6 +363,22 @@ struct RemotePage {
   @State gameConsoleExpanded: boolean = false;
   @State gameConsoleX: number = 8;
   @State gameConsoleY: number = 80;
+  // 手柄悬浮标：收起到屏幕边缘后自动隐藏，只留一个窄条
+  @State gameLauncherHidden: boolean = false;
+  // 码率：0 表示自动，其余为自定义百分比（对端按百分比换算目标码率）
+  @State gameBitrateAuto: boolean = true;
+  @State gameBitrateMbps: number = 100;
+  // 虚拟手柄键位编辑（游戏菜单内直接拖动）
+  @State virtualGamepadEditing: boolean = false;
+  @State virtualGamepadEditSelected: string = '';
+  private gameLauncherHideTimer: number = -1;
+  private gamepadKnownDevices: number[] = [];
+  private gamepadMonitorUnsupported: boolean = false;
+  private gameDecoderPreferenceBackup: number = -1;
+  // 体感助手：手机陀螺仪 -> 右摇杆
+  private motionAssistActive: boolean = false;
+  private gamepadPrefSyncAt: number = 0;
+  private gamepadStatsAt: number = 0;
   private gameConsoleDragX: number = 0;
   private gameConsoleDragY: number = 0;
   private gameConsoleDragAt: number = 0;
@@ -380,12 +402,16 @@ struct RemotePage {
   @State virtualGamepadEnabled: boolean = false;
   @State showGamepadMappingDialog: boolean = false;
   private gamepadMappingDialog?: CustomDialogController;
+  private gameFrameRateDialog?: CustomDialogController;
   private gamepadMapping: GamepadMapping = defaultGamepadMapping();
   private gamepadMapper?: GamepadMapper;
   private gamepadTimer: number = -1;
   private gamepadGeneration: number = 0;
   private gamepadNativeStarted: boolean = false;
   private gamepadRetryAt: number = 0;
+  // 物理手柄原始直通（不做键位映射），由被控端虚拟手柄还原
+  private directGamepad: DirectGamepad = new DirectGamepad();
+  @State virtualGamepadLayout: GamepadControlLayout[] = [];
   @State gameModeEffectiveFps: number = 0;
   private gameModePolicy: GameModePolicy = new GameModePolicy();
   private gameTransportHealth: GameTransportHealth = new GameTransportHealth();
@@ -790,7 +816,6 @@ struct RemotePage {
   private viewportPanUsesKeyboardShift: boolean = false;
   private viewportPanLastX: number = 0;
   private viewportPanLastY: number = 0;
-  private viewportPanTap: ViewportPanTap | undefined;
   private directKeyboardCommittedText: string = KEYBOARD_CAPTURE_SENTINEL;
   private keyboardEditId: number = 0;
   // Unsent input stays in memory only. It is never included in diagnostics.
@@ -981,6 +1006,7 @@ struct RemotePage {
   }
 
   aboutToDisappear(): void {
+    this.restoreRotationAfterVideo();
     this.remotePageVisible = false;
     this.stopFoldHoverTracking();
     if (this.foldHoverTop > 0) this.applyFoldHoverLayout(undefined, 'none');
@@ -1192,6 +1218,21 @@ struct RemotePage {
           }
         }
         if (this.highPerformanceEnabled) RustDeskNapi.setHighPerformance(true);
+        // 游戏性能模式下固定硬解 + H.265，避免被用户原有软解设置覆盖
+        RustDeskNapi.setDecoderPreference(this.gameModeEnabled ? 1 :
+          (RustDeskNapi.getOption('decoder-preference') === 'software' ? 2 : 0));
+        if (this.gameModeEnabled) RustDeskNapi.setPreferH265(true);
+        this.applySavedDisplayResolution();
+        // 恢复用户选择的音频采样率请求（0 = 自动）
+        const savedAudioRate: number = Number(RustDeskNapi.getOption('audio-sample-rate'));
+        if (Number.isFinite(savedAudioRate) && savedAudioRate > 0) {
+          RustDeskNapi.setAudioSampleRate(savedAudioRate);
+          RustDeskNapi.appendDiagnosticLog('audio', `sample_rate_applied rate=${savedAudioRate}`);
+        }
+        // 连接后常驻轻量手柄监听，用于“手柄已连接”提示
+        this.gamepadMonitorUnsupported = false;
+        this.startGamepadPolling();
+        this.scheduleGameLauncherAutoHide();
       } else if (status !== ConnectionStatus.CONNECTED) {
         this.inputCompatibilityLoaded = false;
         this.remoteToolbarHoverCursorSuppressed = false;
@@ -1199,6 +1240,7 @@ struct RemotePage {
         this.waylandPermissionEpoch++;
         this.relativePointerSampleValid = false;
       }
+      RemoteSessionBackgroundTask.setPeerLabel(this.connectedPeerId);
       RemoteSessionBackgroundTask.syncForConnectionStatus(this.connectionStatus);
       RemoteSessionBackgroundTask.setAudioPlaybackActive(
         status === ConnectionStatus.CONNECTED && this.remoteAudioEnabled && RustDeskNapi.isRemoteAudioActive(),
@@ -1336,6 +1378,8 @@ struct RemotePage {
         let firstVideoFrame: boolean = !this.hasVideo;
         if (firstVideoFrame) {
           this.hasVideo = true;
+          // 首次出画面后按远端画面方向自动旋转，避免竖握看横屏
+          this.applyAutoRotationForVideo(frame.width, frame.height);
         }
         if (frame.width > 0 && frame.height > 0 && (frame.width !== this.remoteWidth || frame.height !== this.remoteHeight)) {
           let previousWidth: number = this.remoteWidth;
@@ -1494,6 +1538,56 @@ struct RemotePage {
     this.decoderText = '-';
   }
 
+  // 自适应档位以 0x0 交给被控端自行选择
+  applySavedDisplayResolution(): void {
+    const saved: string = RustDeskNapi.getOption('resolution');
+    let width: number = 0;
+    let height: number = 0;
+    if (saved === '1080p') { width = 1920; height = 1080 }
+    else if (saved === '2K') { width = 2560; height = 1440 }
+    else if (saved === '4K') { width = 3840; height = 2160 }
+    const superResOn: boolean = RustDeskNapi.getOption('super-resolution') === 'on';
+    if (superResOn) {
+      // 超分开启：无论档位都按 4K 取流，由系统合成阶段缩放
+      width = 3840;
+      height = 2160;
+    } else if (width === 0 && RustDeskNapi.getOption('game-mode') === '1') {
+      // 游戏模式 + 自适应：被控端原生分辨率可能高到 6016x3384，解码跟不上会积压延迟
+      width = 2560;
+      height = 1440;
+      RustDeskNapi.appendDiagnosticLog('display-res', 'game_guard saved=Auto request=2560x1440 reason=decode_backlog');
+    }
+    if (width === 0 && saved.length === 0) return;
+    const codecKey: string = this.gameCodecKey();
+    const codecCode: number = codecKey === 'vp8' ? 1 : codecKey === 'vp9' ? 2 :
+      codecKey === 'av1' ? 3 : codecKey === 'hevc' ? 4 : 0;
+    RustDeskNapi.setCodecPreference(codecCode);
+    RustDeskNapi.appendDiagnosticLog('display-res',
+      `apply saved=${saved.length > 0 ? saved : "Auto"} request=${width}x${height} super_res=${superResOn ? 1 : 0} codec=${codecKey}`);
+    RustDeskNapi.requestDisplayResolution(width, height);
+  }
+
+  applyAutoRotationForVideo(width: number, height: number): void {
+    if (RustDeskNapi.getOption('auto-rotation-on-video') === '0') return;
+    const landscape: boolean = width >= height;
+    try {
+      const win: window.Window | undefined = this.desktopWindow;
+      if (win === undefined) return;
+      win.setPreferredOrientation(landscape ?
+        window.Orientation.AUTO_ROTATION_LANDSCAPE : window.Orientation.AUTO_ROTATION_PORTRAIT);
+      RustDeskNapi.appendDiagnosticLog('projection',
+        `auto_rotation frame=${width}x${height} landscape=${landscape ? 1 : 0}`);
+    } catch (_error) {
+      RustDeskNapi.appendDiagnosticLog('projection', 'auto_rotation unavailable');
+    }
+  }
+
+  restoreRotationAfterVideo(): void {
+    try {
+      if (this.desktopWindow) this.desktopWindow.setPreferredOrientation(window.Orientation.UNSPECIFIED);
+    } catch (_error) {}
+  }
+
   checkFirstVideoHealth(frame: VideoFrameInfo): void {
     if (this.connectionStatus !== ConnectionStatus.CONNECTED || frame.hasFrame || this.hasVideo ||
       RemoteSessionBackgroundTask.isAppBackground()) {
@@ -1506,17 +1600,35 @@ struct RemotePage {
     const elapsed: number = Date.now() - this.firstVideoWaitStartedAt;
     if (elapsed >= 4000 && this.firstVideoRecoveryStage === 0) {
       this.firstVideoRecoveryStage = 1;
+      const caps: number = RustDeskNapi.getPeerCodecCaps();
+      if (this.gameCodecKey() === 'hevc' && (caps & 2) === 0) {
+        // 对端 PeerInfo 里没有 h265：它没有 HEVC 编码器，只通告 HEVC 必然黑屏
+        RustDeskNapi.setCodecPreference(0);
+        RustDeskNapi.setOption('codec-preference', '');
+        RustDeskNapi.appendDiagnosticLog('video-recovery',
+          `codec_hevc_unsupported_by_peer caps=${caps} action=auto`);
+        this.showFileToast('被控端未上报 H.265（HEVC）编码能力，已自动改为自动协商；请在 up 端启用 HEVC 编码');
+        return;
+      }
       const result: number = RustDeskNapi.refreshVideo();
       RustDeskNapi.appendDiagnosticLog('video-recovery',
         `first_frame_missing action=refresh result=${result} input=${frame.totalFrames ?? 0}`);
     }
     if (elapsed >= 10000 && this.firstVideoRecoveryStage === 1) {
       this.firstVideoRecoveryStage = 2;
-      if ((frame.totalFrames ?? 0) === 0 && this.retryStalledDirectConnection('first_frame_timeout')) {
-        return;
+      // 远端仍在发音频/心跳时，首帧缺失多为对端采集问题（如 macOS 屏幕录制
+      // 权限缺失）。此时拆连接只会丢会话，改为继续刷新并再次重协商编码。
+      const refresh: number = RustDeskNapi.refreshVideo();
+      RustDeskNapi.appendDiagnosticLog('video-recovery',
+        `first_frame_missing action=refresh_retry result=${refresh} input=${frame.totalFrames ?? 0}`);
+      if ((frame.totalFrames ?? 0) === 0 && this.gameCodecKey() === 'hevc') {
+        // 只通告 HEVC 时若对端没有 HEVC 编码器会一直黑屏：退回自动协商并留痕
+        RustDeskNapi.setCodecPreference(0);
+        RustDeskNapi.setOption('codec-preference', '');
+        RustDeskNapi.appendDiagnosticLog('video-recovery',
+          'codec_hevc_fallback reason=no_first_frame action=auto');
+        this.showFileToast('HEVC 未取到画面，已退回自动协商；若需 HEVC 请确认被控端启用了 HEVC 编码');
       }
-      // Renegotiate only when no encoded frames arrive. Decoder stalls have
-      // their own recovery path below, to avoid repeatedly changing codecs.
       if ((frame.totalFrames ?? 0) === 0 && !this.videoFallbackRequested) {
         const result: number = RustDeskNapi.fallbackVideoToVp9();
         this.videoFallbackRequested = result === 0 || result === -3;
@@ -2590,7 +2702,6 @@ struct RemotePage {
               modifierMask: this.getVirtualModifierMask(),
               onKey: (key: string) => { this.handleFoldHoverKey(key); },
               onIme: () => { this.setFoldHoverPadOpen(false); this.openRemoteKeyboard(); },
-              onCloseSplit: () => { this.closeManualSplitKeyboard(); },
               onPadOpen: (open: boolean) => { this.setFoldHoverPadOpen(open); },
               onPadTouch: (event: TouchEvent) => { this.handleFoldPadTouch(event); },
               onMouseButton: (button: number, event: TouchEvent) => { this.handleFoldPadButton(button, event); }
@@ -3299,8 +3410,15 @@ struct RemotePage {
         if (this.qualityViewportWidth >= 240 && this.qualityViewportHeight >= 160) {
           if (this.gameScreenCoexistFits && this.gamepadFloatingControlsPlan().fits) {
             VirtualGamepad({ viewportWidth: this.qualityViewportWidth, viewportHeight: this.qualityViewportHeight,
+              layout: this.virtualGamepadLayout,
+              editing: this.virtualGamepadEditing, editSelected: this.virtualGamepadEditSelected,
               onButton: (code: number, down: boolean) => { this.gamepadVirtualButton(code, down) },
-              onAxis: (axis: number, x: number, y: number) => { this.gamepadVirtualAxis(axis, x, y) } })
+              onAxis: (axis: number, x: number, y: number) => { this.gamepadVirtualAxis(axis, x, y) },
+              onEditSelect: (id: string) => { this.virtualGamepadEditSelected = id; },
+              onEditTransform: (id: string, dx: number, dy: number, scale: number) => {
+                this.updateVirtualGamepadLayout(id, dx, dy, scale);
+              },
+              onEditEnd: () => { this.saveVirtualGamepadLayout(); } })
           } else if (!this.gameScreenCoexistFits) {
             Text(translate('屏幕空间不足，虚拟手柄暂时隐藏；请放大窗口或减少屏幕按键', this.uiLanguage))
               .fontSize(12).fontColor(Color.White).padding(8).backgroundColor('#B0283448')
@@ -3334,7 +3452,8 @@ struct RemotePage {
       }
       if (this.gameModeEnabled && this.connectionStatus === ConnectionStatus.CONNECTED && !this.fileOnly &&
         !this.pipSurfaceOwned && this.qualityViewportWidth > 0 && this.qualityViewportHeight > 0) {
-        this.buildGameConsole()
+        if (this.gameConsoleExpanded) this.buildGameConsole()
+        this.buildGameConsoleLauncher()
       }
     }
     .width('100%')
@@ -4048,7 +4167,6 @@ struct RemotePage {
       case 'monitor': this.showQualityMonitor = !this.showQualityMonitor; return;
       case 'gameMode': this.setGameMode(!this.gameModeEnabled); return;
       case 'highPerformance': this.setHighPerformance(!this.highPerformanceEnabled); return;
-      case 'physicalGamepad': this.setGamepadEnabled('physical', !this.physicalGamepadEnabled); return;
       case 'virtualGamepad':
         this.setGamepadEnabled('virtual', !this.virtualGamepadEnabled);
         // The menu suppresses remote input, so close it when enabling the
@@ -4362,7 +4480,6 @@ struct RemotePage {
       case 'virtualMouse': return '虚拟鼠标';
       case 'gameMode': return '游戏模式';
       case 'highPerformance': return '高性能优先';
-      case 'physicalGamepad': return '实体手柄映射';
       case 'virtualGamepad': return '虚拟手柄';
       case 'edgePan': return '边缘跟随';
       case 'keyboard': return '键盘';
@@ -6238,14 +6355,22 @@ struct RemotePage {
   @Builder
   buildKeyboardLauncher() {
     Button({ type: ButtonType.Normal }) {
-      Image($r('app.media.keyboard_launcher'))
-        .width(FLOATING_LAUNCHER_ICON_SIZE).height(FLOATING_LAUNCHER_ICON_SIZE)
-        .fillColor(this.showKeyboardPanel ? this.controlSelectedTextColor() :
-          (this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON))
-        .hitTestBehavior(HitTestMode.None)
+      if (this.keyboardLauncherHidden) {
+        Row()
+          .width(4).height(22).borderRadius(2)
+          .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON)
+          .hitTestBehavior(HitTestMode.None)
+      } else {
+        Image($r('app.media.keyboard_launcher'))
+          .width(FLOATING_LAUNCHER_ICON_SIZE).height(FLOATING_LAUNCHER_ICON_SIZE)
+          .fillColor(this.showKeyboardPanel ? this.controlSelectedTextColor() :
+            (this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON))
+          .hitTestBehavior(HitTestMode.None)
+      }
     }
     .id('remoteKeyboardLauncher')
-    .width(FLOATING_LAUNCHER_WIDTH).height(FLOATING_LAUNCHER_HEIGHT).padding(0)
+    .width(this.keyboardLauncherHidden ? LAUNCHER_COLLAPSED_WIDTH : FLOATING_LAUNCHER_WIDTH)
+    .height(this.keyboardLauncherHidden ? LAUNCHER_COLLAPSED_HEIGHT : FLOATING_LAUNCHER_HEIGHT).padding(0)
     .borderRadius(16)
     .backgroundColor(this.showKeyboardPanel ? this.controlSelectedBackgroundColor() :
       this.floatingLauncherBackgroundColor())
@@ -6253,11 +6378,13 @@ struct RemotePage {
       (this.isDarkMode ? '#805C93E6' : '#80518BDD') })
     .shadow({ radius: 10, color: '#26000000', offsetX: 0, offsetY: 3 })
     .focusable(false)
+    .opacity(this.keyboardLauncherHidden ? 0.92 : 1)
     .accessibilityText(translate(this.showKeyboardPanel ? '收起键盘' : '打开键盘', this.uiLanguage))
     .position({ x: this.getKeyboardLauncherDisplayX(), y: this.getKeyboardLauncherDisplayY() })
     .zIndex(70)
     .gesture(PanGesture({ fingers: 1, direction: PanDirection.All, distance: 6 })
       .onActionStart(() => {
+        this.keyboardLauncherHidden = false;
         this.keyboardLauncherDragStartX = this.getKeyboardLauncherDisplayX() - this.getKeyboardLauncherBase(true);
         this.keyboardLauncherDragStartY = this.getKeyboardLauncherDisplayY() - this.getKeyboardLauncherBase(false);
       })
@@ -6266,8 +6393,12 @@ struct RemotePage {
           this.keyboardLauncherDragStartX + event.offsetX, true);
         this.keyboardLauncherOffsetY = this.clampKeyboardLauncherOffset(
           this.keyboardLauncherDragStartY + event.offsetY, false);
-      }))
-    .onClick(() => { this.toggleRemoteKeyboard(); })
+      })
+      .onActionEnd(() => { this.snapKeyboardLauncherToEdge(); }))
+    .onClick(() => {
+      this.wakeKeyboardLauncher();
+      this.toggleRemoteKeyboard();
+    })
     .onHover((isHovering: boolean) => { this.handleNonRemoteHover(isHovering); })
     .attributeModifier(new ButtonShapeModifier(this.roundedRectButtons, 16, ButtonType.Capsule))
   }
@@ -6347,14 +6478,226 @@ struct RemotePage {
   }
 
   gameConsoleWidth(): number {
-    const expandedWidth = 248 + Math.max(0, this.uiFontScale - 1) * 50;
-    const collapsedWidth = 146 + Math.max(0, this.uiFontScale - 1) * 28;
-    return Math.max(1, Math.min(this.gameConsoleExpanded ? Math.min(320, expandedWidth) : Math.min(190, collapsedWidth), this.qualityViewportWidth));
+    const expandedWidth = 276 + Math.max(0, this.uiFontScale - 1) * 56;
+    return Math.max(1, Math.min(Math.min(330, expandedWidth), Math.max(220, this.qualityViewportWidth - 16)));
   }
 
+  // 面板高度上限：留出悬浮标和屏幕边距，内部用 Scroll 滚动
   gameConsoleMaxY(): number {
-    const visibleHeight = this.gameConsoleExpanded ? Math.min(210, this.qualityViewportHeight) : Math.min(44, this.qualityViewportHeight);
+    const visibleHeight: number = Math.max(180, Math.min(this.qualityViewportHeight - FLOATING_LAUNCHER_HEIGHT - 24,
+      this.qualityViewportHeight * 0.68));
     return Math.max(0, this.qualityViewportHeight - visibleHeight);
+  }
+
+  gameLauncherX(): number {
+    return Math.max(0, Math.min(this.gameConsoleX, Math.max(0, this.qualityViewportWidth - FLOATING_LAUNCHER_WIDTH)));
+  }
+
+  gameLauncherY(): number {
+    return Math.max(0, Math.min(this.gameConsoleY, Math.max(0, this.qualityViewportHeight - FLOATING_LAUNCHER_HEIGHT)));
+  }
+
+  // 自动隐藏时缩成贴边细长条，与设置页悬浮工具条同一形态
+  gameLauncherDisplayX(): number {
+    const x: number = this.gameLauncherX();
+    if (!this.gameLauncherHidden) return x;
+    const nearLeft: boolean = x + FLOATING_LAUNCHER_WIDTH / 2 < this.qualityViewportWidth / 2;
+    return nearLeft ? 0 : Math.max(0, this.qualityViewportWidth - LAUNCHER_COLLAPSED_WIDTH);
+  }
+
+  gameLauncherDisplayY(): number {
+    const y: number = this.gameLauncherY();
+    if (!this.gameLauncherHidden) return y;
+    return Math.max(0, Math.min(y, Math.max(0, this.qualityViewportHeight - LAUNCHER_COLLAPSED_HEIGHT)));
+  }
+
+  gameConsolePanelY(): number {
+    const below: number = this.gameLauncherY() + FLOATING_LAUNCHER_HEIGHT + 6;
+    return Math.max(0, Math.min(below, this.gameConsoleMaxY()));
+  }
+
+  // 拖动结束时吸附到最近的左右边缘
+  snapGameLauncherToEdge(): void {
+    const center: number = this.gameLauncherX() + FLOATING_LAUNCHER_WIDTH / 2;
+    this.gameConsoleX = center < this.qualityViewportWidth / 2 ? 0 :
+      Math.max(0, this.qualityViewportWidth - FLOATING_LAUNCHER_WIDTH);
+    this.peerPreferences?.set('game-launcher-x', this.gameConsoleX.toString());
+    this.scheduleGameLauncherAutoHide();
+  }
+
+  scheduleGameLauncherAutoHide(): void {
+    if (this.gameLauncherHideTimer !== -1) clearTimeout(this.gameLauncherHideTimer);
+    this.gameLauncherHideTimer = -1;
+    if (this.gameConsoleExpanded || this.gameScreenEditing) return;
+    this.gameLauncherHideTimer = setTimeout(() => {
+      this.gameLauncherHideTimer = -1;
+      if (!this.gameConsoleExpanded) this.gameLauncherHidden = true;
+    }, 6000);
+  }
+
+  wakeGameLauncher(): void {
+    if (this.gameLauncherHidden) this.gameLauncherHidden = false;
+    this.scheduleGameLauncherAutoHide();
+  }
+
+  // --- 游戏画质/帧率/码率/指令 ---
+  gameResolutionKey(): string {
+    const saved: string = RustDeskNapi.getOption('resolution');
+    if (saved === '1080p' || saved === '2K' || saved === '4K') return saved;
+    return 'Auto';
+  }
+
+  gameResolutionLabel(key: string): string {
+    if (key === '1080p') return '1080P';
+    if (key === '2K') return '2K';
+    if (key === '4K') return '4K';
+    return '自适应';
+  }
+
+  applyGameResolution(key: string): void {
+    const stored: string = key === 'Auto' ? '' : key;
+    RustDeskNapi.setOption('resolution', stored);
+    let width: number = 0;
+    let height: number = 0;
+    if (key === '1080p') { width = 1920; height = 1080 }
+    else if (key === '2K') { width = 2560; height = 1440 }
+    else if (key === '4K') { width = 3840; height = 2160 }
+    const result: number = RustDeskNapi.requestDisplayResolution(width, height);
+    RustDeskNapi.appendDiagnosticLog('display-res', `game_menu key=${key} request=${width}x${height} result=${result}`);
+    this.showFileToast(result === 0 ? `已请求远端分辨率：${this.gameResolutionLabel(key)}` : '分辨率切换失败，请重试');
+  }
+
+  gameFrameRate(): number {
+    const raw: string = RustDeskNapi.getOption('frame-rate');
+    const parsed: number = Number(raw);
+    return Number.isFinite(parsed) && parsed >= 5 && parsed <= 200 ? Math.round(parsed) : 60;
+  }
+
+  applyGameFrameRate(fps: number): void {
+    const clamped: number = Math.max(5, Math.min(200, Math.round(fps)));
+    RustDeskNapi.setOption('frame-rate', clamped.toString());
+    const result: number = RustDeskNapi.setGameFps(clamped);
+    RustDeskNapi.appendDiagnosticLog('game-mode', `game_menu fps=${clamped} result=${result}`);
+    this.showFileToast(result === 0 ? `已切换帧率上限：${clamped} FPS` : '帧率切换失败，请重试');
+  }
+
+  // 对端按百分比换算目标码率；这里只给出估算值方便调节
+  gameBitrateBaseMbps(): number {
+    const key: string = this.gameResolutionKey();
+    if (key === '4K') return 32;
+    if (key === '2K') return 16;
+    return 8;
+  }
+
+  gameBitrateText(): string {
+    if (this.gameBitrateAuto) return translate('自动', this.uiLanguage);
+    return `${this.gameBitrateMbps} Mbps`;
+  }
+
+  // 对端按“画质百分比”换算目标码率，这里把用户选的 Mbps 换算成百分比
+  gameBitratePercentFromMbps(mbps: number): number {
+    const base: number = Math.max(1, this.gameBitrateBaseMbps());
+    return Math.max(10, Math.min(4000, Math.round(mbps * 100 / base)));
+  }
+
+  applyGameBitrateMbps(mbps: number): void {
+    const auto: boolean = mbps <= 0;
+    const clamped: number = auto ? 0 : Math.max(1, Math.min(200, Math.round(mbps)));
+    this.gameBitrateAuto = auto;
+    this.gameBitrateMbps = auto ? 100 : clamped;
+    if (!auto) this.gameConsoleExpanded = true;
+    const percent: number = auto ? 0 : this.gameBitratePercentFromMbps(clamped);
+    RustDeskNapi.setOption('stream-bitrate', clamped.toString());
+    this.peerPreferences?.flush();
+    const result: number = RustDeskNapi.setStreamQuality(percent);
+    RustDeskNapi.appendDiagnosticLog('performance',
+      `game_menu bitrate_mode=${auto ? 'auto' : 'custom'} mbps=${clamped} percent=${percent} result=${result}`);
+    if (result !== 0) this.showFileToast('码率切换失败，请重试');
+  }
+
+  // 协议里的百分比换算回 Mbps，用于连接信息展示
+  gameBitrateMbpsFromPercent(percent: number): number {
+    if (percent <= 0) return 0;
+    const base: number = Math.max(1, this.gameBitrateBaseMbps());
+    return Math.round(percent * base / 100);
+  }
+
+  loadGameStreamPreferences(): void {
+    const savedBitrate: number = Number(RustDeskNapi.getOption('stream-bitrate'));
+    const valid: boolean = Number.isFinite(savedBitrate) && savedBitrate > 0 && savedBitrate <= 200;
+    this.gameBitrateAuto = !valid;
+    this.gameBitrateMbps = valid ? Math.round(savedBitrate) : 100;
+  }
+
+  // 指令：远端 Steam 大屏模式（Win+R 打开运行框，输入 steam 协议链接）
+  launchRemoteSteam(): void {
+    if (this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+    RustDeskNapi.sendPrintableShortcutKey(82, 8);
+    setTimeout(() => { RustDeskNapi.sendText('steam://open/bigpicture') }, 900);
+    setTimeout(() => {
+      RustDeskNapi.sendPhysicalKeyEvent(40, 0, 0);
+      RustDeskNapi.sendPhysicalKeyEvent(40, 1, 0);
+    }, 1400);
+    RustDeskNapi.appendDiagnosticLog('game-mode', 'command steam_big_picture_sent');
+    this.showFileToast('已向远端发送 Steam 大屏启动指令');
+  }
+
+  openGameFrameRateDialog(): void {
+    const initial: number = this.gameFrameRate();
+    try {
+      if (!this.gameFrameRateDialog) {
+        this.gameFrameRateDialog = new CustomDialogController({
+          builder: FrameRateDialog({
+            initial: initial,
+            onSubmit: (fps: number) => { this.applyGameFrameRate(fps) }
+          }),
+          autoCancel: true,
+          customStyle: true,
+        });
+      }
+      this.gameFrameRateDialog.open();
+    } catch (_error) {
+      RustDeskNapi.appendDiagnosticLog('game-mode', 'fps_dialog_open_failed');
+    }
+  }
+
+  onGameChip(group: string, value: string): void {
+    if (group === 'resolution') {
+      this.applyGameResolution(value === '自适应' ? 'Auto' : value === '1080P' ? '1080p' : value);
+    } else if (group === 'fps') {
+      if (value === '自定义') this.openGameFrameRateDialog();
+      else this.applyGameFrameRate(Number(value));
+    } else if (group === 'bitrate') {
+      if (value === '自动') this.applyGameBitrateMbps(0);
+      else this.applyGameBitrateMbps(this.gameBitrateAuto ? 20 : this.gameBitrateMbps);
+      this.showFileToast(this.gameBitrateAuto ? '码率：自动（由远端决定）' : `码率：${this.gameBitrateMbps} Mbps`);
+    } else if (group === 'command' && value === 'Steam') this.launchRemoteSteam();
+    else if (group === 'codec') this.applyGameCodec(value);
+    else if (group === 'gp-scale-down') this.adjustVirtualGamepadScale(-0.1);
+    else if (group === 'gp-scale-up') this.adjustVirtualGamepadScale(0.1);
+    else if (group === 'gp-key-visible') this.toggleVirtualGamepadKeyVisible();
+  }
+
+  gameCodecKey(): string {
+    const saved: string = RustDeskNapi.getOption('codec-preference');
+    if (saved === 'vp8' || saved === 'vp9' || saved === 'av1' || saved === 'hevc') return saved;
+    return 'auto';
+  }
+
+  applyGameCodec(key: string): void {
+    RustDeskNapi.setOption('codec-preference', key === 'auto' ? '' : key);
+    const code: number = key === 'vp8' ? 1 : key === 'vp9' ? 2 : key === 'av1' ? 3 : key === 'hevc' ? 4 : 0;
+    const result: number = RustDeskNapi.setCodecPreference(code);
+    RustDeskNapi.appendDiagnosticLog('game-mode', `codec_select key=${key} code=${code} result=${result}`);
+    this.showFileToast(result === 0 ? `编码器：${this.gameCodecLabel(key)}（重连后完全生效）` : '编码器切换失败，请重试');
+  }
+
+  gameCodecLabel(key: string): string {
+    if (key === 'vp8') return 'VP8';
+    if (key === 'vp9') return 'VP9';
+    if (key === 'av1') return 'AV1';
+    if (key === 'hevc') return 'HEVC (H.265)';
+    return '自动';
   }
 
   gameConsoleUseTwoColumns(): boolean {
@@ -6363,6 +6706,12 @@ struct RemotePage {
 
   toggleGameConsole(): void {
     if (this.gameScreenEditing || Date.now() - this.gameConsoleDragAt <= 250) return;
+    if (this.gameLauncherHidden && !this.gameConsoleExpanded) {
+      // 自动隐藏状态下的第一次点击只负责唤出
+      this.gameLauncherHidden = false;
+      this.scheduleGameLauncherAutoHide();
+      return;
+    }
     try {
       this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseOut }, () => {
         this.gameConsoleExpanded = !this.gameConsoleExpanded;
@@ -6370,6 +6719,10 @@ struct RemotePage {
     } catch (_error) {
       this.gameConsoleExpanded = !this.gameConsoleExpanded;
     }
+    if (this.gameConsoleExpanded) {
+      if (this.gameLauncherHideTimer !== -1) clearTimeout(this.gameLauncherHideTimer);
+      this.gameLauncherHideTimer = -1;
+    } else this.scheduleGameLauncherAutoHide();
   }
 
   gameConsoleActionLabel(key: string): string {
@@ -6404,6 +6757,87 @@ struct RemotePage {
     else if (key === 'screen') this.toggleGameScreenControls(!this.gameScreenEnabled);
     else if (key === 'edit') this.beginGameScreenEdit();
     else if (key === 'relative' && this.relativeMouseSupported) this.setRelativeMouse(!this.relativeMouseEnabled);
+  }
+
+  @Builder
+  buildGameChip(label: string, selected: boolean, group: string) {
+    Button({ type: ButtonType.Normal }) {
+      Text(translate(label, this.uiLanguage)).fontFamily(RemoteGlassStyle.FONT).fontSize(11)
+        .minFontSize(9).maxFontSize(11).maxLines(1)
+        .fontWeight(selected ? 600 : 500)
+        .fontColor(selected ? this.controlSelectedTextColor() : this.primaryTextColor())
+        .hitTestBehavior(HitTestMode.None)
+    }
+    .layoutWeight(1).height(30).padding({ left: 2, right: 2 }).focusable(false)
+    .backgroundColor(selected ? this.controlSelectedBackgroundColor() :
+      (this.isDarkMode ? RemoteGlassStyle.KEY_DARK : RemoteGlassStyle.KEY))
+    .border({ width: 1, color: selected ? this.controlSelectedBorderColor() : this.themeBorderColor() })
+    .borderRadius(8)
+    .onClick(() => { this.onGameChip(group, label); })
+  }
+
+  @Builder
+  buildGameStreamSection() {
+    Column({ space: 6 }) {
+      Text(translate('分辨率', this.uiLanguage)).fontSize(11).fontColor(this.secondaryTextColor()).width('100%')
+      Row({ space: 5 }) {
+        this.buildGameChip('自适应', this.gameResolutionKey() === 'Auto', 'resolution')
+        this.buildGameChip('1080P', this.gameResolutionKey() === '1080p', 'resolution')
+        this.buildGameChip('2K', this.gameResolutionKey() === '2K', 'resolution')
+        this.buildGameChip('4K', this.gameResolutionKey() === '4K', 'resolution')
+      }.width('100%')
+      Text(translate('帧率', this.uiLanguage)).fontSize(11).fontColor(this.secondaryTextColor()).width('100%')
+      Row({ space: 5 }) {
+        ForEach([30, 60, 90, 120], (fps: number) => {
+          this.buildGameChip(`${fps}`, this.gameFrameRate() === fps, 'fps')
+        })
+      }.width('100%')
+      Row({ space: 5 }) {
+        this.buildGameChip('自定义', ![30, 60, 90, 120].includes(this.gameFrameRate()), 'fps')
+        Text(`${this.gameFrameRate()} FPS`).fontSize(11).fontColor(this.secondaryTextColor())
+          .layoutWeight(2).maxLines(1).wordBreak(WordBreak.BREAK_ALL)
+      }.width('100%')
+      Row({ space: 5 }) {
+        Text(translate('码率', this.uiLanguage)).fontSize(11).fontColor(this.secondaryTextColor()).layoutWeight(1)
+      }.width('100%')
+      Row({ space: 5 }) {
+        this.buildGameChip('自动', this.gameBitrateAuto, 'bitrate')
+        this.buildGameChip('自定义', !this.gameBitrateAuto, 'bitrate')
+      }.width('100%')
+      if (!this.gameBitrateAuto) {
+        Text(this.gameBitrateText()).fontSize(12).fontWeight(600).fontColor(this.primaryTextColor())
+          .width('100%').maxLines(1).textAlign(TextAlign.Center)
+        Slider({ value: this.gameBitrateMbps, min: 1, max: 200, step: 1 }).width('100%').height(28)
+          .showSteps(false)
+          .onChange((value: number, mode: SliderChangeMode) => {
+            const mbps: number = Math.round(value);
+            this.gameBitrateMbps = mbps;
+            if (mode === SliderChangeMode.End || mode === SliderChangeMode.Click) this.applyGameBitrateMbps(mbps);
+          })
+        Text(translate('左右滑动调整码率（1 - 200 Mbps）', this.uiLanguage))
+          .fontSize(10).fontColor(this.secondaryTextColor()).width('100%').maxLines(2).wordBreak(WordBreak.BREAK_ALL)
+      }
+      Text(translate('编码器', this.uiLanguage)).fontSize(11).fontColor(this.secondaryTextColor()).width('100%')
+      Row({ space: 4 }) {
+        this.buildGameChip('自动', this.gameCodecKey() === 'auto', 'codec')
+        this.buildGameChip('VP8', this.gameCodecKey() === 'vp8', 'codec')
+        this.buildGameChip('VP9', this.gameCodecKey() === 'vp9', 'codec')
+      }.width('100%')
+      Row({ space: 4 }) {
+        this.buildGameChip('AV1', this.gameCodecKey() === 'av1', 'codec')
+        this.buildGameChip('HEVC', this.gameCodecKey() === 'hevc', 'codec')
+        Text(this.gameCodecLabel(this.gameCodecKey())).fontSize(10).fontColor(this.secondaryTextColor())
+          .layoutWeight(1).maxLines(1)
+      }.width('100%')
+      Text(translate('指令', this.uiLanguage)).fontSize(11).fontColor(this.secondaryTextColor()).width('100%')
+      Row({ space: 5 }) {
+        this.buildGameChip('Steam', false, 'command')
+        Text(translate('远端 Steam 大屏模式', this.uiLanguage)).fontSize(11)
+          .fontColor(this.secondaryTextColor()).layoutWeight(2).maxLines(2).wordBreak(WordBreak.BREAK_ALL)
+      }.width('100%')
+      Divider().color(this.themeBorderColor()).width('100%').margin({ top: 2, bottom: 2 })
+      Text(translate('输入与手柄', this.uiLanguage)).fontSize(11).fontColor(this.secondaryTextColor()).width('100%')
+    }.width('100%')
   }
 
   @Builder
@@ -6446,12 +6880,7 @@ struct RemotePage {
               this.gameConsoleY = Math.max(0, Math.min(this.gameConsoleMaxY(), this.gameConsoleDragY + event.offsetY));
               this.gameConsoleDragAt = Date.now();
             }))
-        Image($r('app.media.game_console_gamepad')).width(19).height(19)
-          .fillColor(this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON)
-          .hitTestBehavior(HitTestMode.None)
-        Text(translate('游戏', this.uiLanguage)).fontFamily(RemoteGlassStyle.FONT).fontColor(this.primaryTextColor())
-          .fontSize(13).fontWeight(FontWeight.Bold).maxLines(1).minFontSize(10).maxFontSize(13).layoutWeight(1)
-          .onClick(() => { this.toggleGameConsole(); })
+        Blank()
         Button({ type: ButtonType.Normal }) {
           Image($r('app.media.glass_chevron')).width(16).height(16)
             .fillColor(this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON)
@@ -6464,9 +6893,44 @@ struct RemotePage {
       if (this.gameConsoleExpanded) {
         Scroll() {
           Column({ space: 7 }) {
+            this.buildGameStreamSection()
             Text(`${this.fpsText} · ${this.delayText} · ${this.routeText}`).fontFamily(RemoteGlassStyle.FONT)
               .fontSize(11).fontColor(this.secondaryTextColor()).width('100%').maxLines(2).wordBreak(WordBreak.BREAK_ALL)
-            if (!this.gameScreenEditing) {
+            if (this.virtualGamepadEditing && !this.gameScreenEditing) {
+              Text(translate('拖动虚拟手柄上的键位调整位置，双指捏合调整大小；改完点“完成”保存', this.uiLanguage))
+                .fontSize(11).fontColor(this.secondaryTextColor()).width('100%').wordBreak(WordBreak.BREAK_ALL)
+              Text(this.virtualGamepadEditSelected.length > 0 ?
+                `${translate('已选中', this.uiLanguage)}：${this.virtualGamepadEditSelected}  ` +
+                  `${Math.round((this.virtualGamepadLayout.find((item: GamepadControlLayout) =>
+                    item.id === this.virtualGamepadEditSelected)?.scale ?? 1) * 100)}%` :
+                translate('点击任意键位开始调整', this.uiLanguage))
+                .fontSize(11).fontColor(this.primaryTextColor()).width('100%').maxLines(1)
+              if (this.virtualGamepadEditSelected.length > 0) {
+                Row({ space: 6 }) {
+                  this.buildGameChip(translate('缩小', this.uiLanguage), false, 'gp-scale-down')
+                  this.buildGameChip(translate('放大', this.uiLanguage), false, 'gp-scale-up')
+                  this.buildGameChip(
+                    this.virtualGamepadLayout.find((item: GamepadControlLayout) =>
+                      item.id === this.virtualGamepadEditSelected)?.visible === false ?
+                      translate('恢复显示', this.uiLanguage) : translate('隐藏键位', this.uiLanguage),
+                    false, 'gp-key-visible')
+                }.width('100%')
+              }
+              Row({ space: 6 }) {
+                Button(translate('恢复默认', this.uiLanguage)).fontSize(11).layoutWeight(1)
+                  .fontColor(this.primaryTextColor()).backgroundColor(this.isDarkMode ? RemoteGlassStyle.KEY_DARK : RemoteGlassStyle.KEY)
+                  .border({ width: 1, color: this.themeBorderColor() }).borderRadius(9)
+                  .onClick(() => {
+                    VirtualGamepadLayout.reset();
+                    this.virtualGamepadLayout = VirtualGamepadLayout.load();
+                    this.virtualGamepadEditSelected = '';
+                  })
+                Button(translate('完成', this.uiLanguage)).fontSize(11).layoutWeight(1)
+                  .fontColor(this.controlSelectedTextColor()).backgroundColor(this.controlSelectedBackgroundColor())
+                  .border({ width: 1, color: this.controlSelectedBorderColor() }).borderRadius(9)
+                  .onClick(() => { this.saveVirtualGamepadLayout(); this.toggleVirtualGamepadEditing(); })
+              }.width('100%')
+            } else if (!this.gameScreenEditing) {
               if (this.gameConsoleUseTwoColumns()) {
                 Row({ space: 6 }) { this.buildGameConsoleAction('virtual'); this.buildGameConsoleAction('screen'); }.width('100%')
                 Row({ space: 6 }) { this.buildGameConsoleAction('edit'); this.buildGameConsoleAction('relative'); }.width('100%')
@@ -6496,18 +6960,21 @@ struct RemotePage {
                 })
               Button({ type: ButtonType.Normal }) {
                 Row({ space: 7 }) {
-                  Image($r('app.media.game_console_gamepad')).width(17).height(17)
+                  Image($r('app.media.game_console_edit')).width(17).height(17)
                     .fillColor(this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON)
                     .hitTestBehavior(HitTestMode.None)
-                  Text(translate('手柄映射设置', this.uiLanguage)).fontSize(12).fontColor(this.primaryTextColor())
+                  Text(translate('虚拟手柄键位修改', this.uiLanguage)).fontSize(12).fontColor(this.primaryTextColor())
                     .layoutWeight(1).wordBreak(WordBreak.BREAK_ALL).heightAdaptivePolicy(TextHeightAdaptivePolicy.MAX_LINES_FIRST)
                   Image($r('app.media.glass_chevron')).width(14).height(14).fillColor(this.secondaryTextColor())
                     .hitTestBehavior(HitTestMode.None)
                 }.width('100%')
-              }.id('game-console-mapping').width('100%').constraintSize({ minHeight: 42 }).padding({ left: 8, right: 8 })
-                .backgroundColor(this.isDarkMode ? RemoteGlassStyle.KEY_DARK : RemoteGlassStyle.KEY)
-                .border({ width: 1, color: this.themeBorderColor() }).borderRadius(10).focusable(false)
-                .accessibilityText(translate('手柄映射设置', this.uiLanguage)).onClick(() => { this.openGamepadMappingDialog(); })
+              }.id('game-console-gamepad-edit').width('100%').constraintSize({ minHeight: 42 }).padding({ left: 8, right: 8 })
+                .backgroundColor(this.virtualGamepadEditing ? this.controlSelectedBackgroundColor() :
+                  (this.isDarkMode ? RemoteGlassStyle.KEY_DARK : RemoteGlassStyle.KEY))
+                .border({ width: 1, color: this.virtualGamepadEditing ? this.controlSelectedBorderColor() : this.themeBorderColor() })
+                .borderRadius(10).focusable(false)
+                .accessibilityText(translate('虚拟手柄键位修改', this.uiLanguage))
+                .onClick(() => { this.toggleVirtualGamepadEditing(); })
             } else {
               Text(translate('拖动按键调整位置，点击按键后修改', this.uiLanguage))
                 .fontSize(11).fontColor(this.secondaryTextColor()).width('100%').wordBreak(WordBreak.BREAK_ALL)
@@ -6574,7 +7041,7 @@ struct RemotePage {
             }
           }.width('100%')
         }.width('100%').constraintSize({ maxHeight: Math.max(1, this.qualityViewportHeight -
-          Math.max(0, Math.min(this.gameConsoleY, this.gameConsoleMaxY())) - 52) })
+          this.gameConsolePanelY() - 60) })
           .scrollBar(BarState.Auto)
       }
     }.id('game-console').width(this.gameConsoleWidth()).padding(8)
@@ -6583,10 +7050,77 @@ struct RemotePage {
         ThemeColorMode.LIGHT, adaptiveColor: AdaptiveColor.DEFAULT, scale: 0.35 })
       .border({ width: 1, color: this.isDarkMode ? '#805C93E6' : '#80518BDD' }).borderRadius(16)
       .shadow({ radius: 12, color: '#26000000', offsetX: 0, offsetY: 4 })
-      .position({ x: Math.max(0, Math.min(this.gameConsoleX, this.qualityViewportWidth - this.gameConsoleWidth())),
-        y: Math.max(0, Math.min(this.gameConsoleY, this.gameConsoleMaxY())) })
+      .position({ x: Math.max(0, Math.min(this.gameLauncherX(),
+        Math.max(0, this.qualityViewportWidth - this.gameConsoleWidth()))),
+        y: this.gameConsolePanelY() })
       .zIndex(45).hitTestBehavior(HitTestMode.Default)
       .onHover((hovered: boolean) => { this.handleNonRemoteHover(hovered); })
+  }
+
+  @Builder
+  buildGameConsoleLauncher() {
+    Button({ type: ButtonType.Normal }) {
+      if (this.gameLauncherHidden && !this.gameConsoleExpanded) {
+        Row()
+          .width(4).height(22).borderRadius(2)
+          .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON)
+          .hitTestBehavior(HitTestMode.None)
+      } else {
+        Image($r('app.media.game_console_gamepad'))
+          .width(FLOATING_LAUNCHER_ICON_SIZE).height(FLOATING_LAUNCHER_ICON_SIZE)
+          .fillColor(this.gameConsoleExpanded ? this.controlSelectedTextColor() :
+            (this.isDarkMode ? RustDeskTheme.CONTROL_ICON_DARK : RustDeskTheme.CONTROL_ICON))
+          .hitTestBehavior(HitTestMode.None)
+      }
+    }
+    .id('game-console-launcher')
+    .width(this.gameLauncherHidden && !this.gameConsoleExpanded ? LAUNCHER_COLLAPSED_WIDTH : FLOATING_LAUNCHER_WIDTH)
+    .height(this.gameLauncherHidden && !this.gameConsoleExpanded ? LAUNCHER_COLLAPSED_HEIGHT : FLOATING_LAUNCHER_HEIGHT)
+    .padding(0)
+    .borderRadius(16)
+    .backgroundColor(this.gameConsoleExpanded ? this.controlSelectedBackgroundColor() :
+      this.floatingLauncherBackgroundColor())
+    .border({ width: 1, color: this.gameConsoleExpanded ? this.controlSelectedBorderColor() :
+      (this.isDarkMode ? '#805C93E6' : '#80518BDD') })
+    .shadow({ radius: 10, color: '#26000000', offsetX: 0, offsetY: 3 })
+    .focusable(false)
+    .opacity(this.gameLauncherHidden ? 0.92 : 1)
+    .accessibilityText(translate(this.gameConsoleExpanded ? '收起游戏菜单' : '游戏菜单', this.uiLanguage))
+    .position({ x: this.gameLauncherDisplayX(), y: this.gameLauncherDisplayY() })
+    .zIndex(70)
+    .gesture(PanGesture({ fingers: 1, direction: PanDirection.All, distance: 6 })
+      .onActionStart(() => {
+        if (this.gameLauncherHidden) {
+          // 收起态是贴边细条，先把图标落到细条位置再开始拖，避免跳位
+          this.gameConsoleX = this.gameLauncherDisplayX();
+          this.gameConsoleY = this.gameLauncherDisplayY();
+          this.gameLauncherHidden = false;
+        }
+        this.gameConsoleDragX = this.gameLauncherX();
+        this.gameConsoleDragY = this.gameLauncherY();
+        this.gameConsoleDragAt = Date.now();
+      })
+      .onActionUpdate((event: GestureEvent) => {
+        this.gameConsoleX = Math.max(0, Math.min(Math.max(0, this.qualityViewportWidth - FLOATING_LAUNCHER_WIDTH),
+          this.gameConsoleDragX + event.offsetX));
+        this.gameConsoleY = Math.max(0, Math.min(Math.max(0, this.qualityViewportHeight - FLOATING_LAUNCHER_HEIGHT),
+          this.gameConsoleDragY + event.offsetY));
+        this.gameConsoleDragAt = Date.now();
+      })
+      .onActionEnd(() => {
+        this.gameConsoleDragAt = Date.now();
+        this.snapGameLauncherToEdge();
+      }))
+    .onClick(() => {
+      if (this.gameLauncherHidden) {
+        this.gameConsoleX = this.gameLauncherDisplayX();
+        this.gameConsoleY = this.gameLauncherDisplayY();
+        this.gameLauncherHidden = false;
+      }
+      this.toggleGameConsole();
+    })
+    .onHover((isHovering: boolean) => { this.handleNonRemoteHover(isHovering); })
+    .attributeModifier(new ButtonShapeModifier(this.roundedRectButtons, 16, ButtonType.Capsule))
   }
 
   @Builder
@@ -6685,7 +7219,7 @@ struct RemotePage {
       ConnectionQualityRow({ label: '画面接收速率', value: this.speedText })
       ConnectionQualityRow({ label: '实际帧率', value: this.fpsText })
       ConnectionQualityRow({ label: '请求帧率', value: this.requestedFpsText })
-      ConnectionQualityRow({ label: '请求码率比例', value: this.requestedBitrateText })
+      ConnectionQualityRow({ label: '请求码率', value: this.requestedBitrateText })
       if (this.gameModeEnabled && !this.highPerformanceEnabled) {
         ConnectionQualityRow({ label: '游戏目标帧率', value: this.gameModeEffectiveFps > 0 ? `${this.gameModeEffectiveFps} FPS` : '-' })
       }
@@ -7198,13 +7732,6 @@ struct RemotePage {
     }
   }
 
-  closeManualSplitKeyboard(): void {
-    // This button exits the active manual split; a stale click cannot re-enable it.
-    if (this.remoteSplitInputMode === 'manual' && this.manualSplitKeyboardEnabled) {
-      this.toggleManualSplitKeyboard();
-    }
-  }
-
   refreshFoldHoverLayout(): void {
     const next = this.readFoldHoverLayout();
     if (!next) {
@@ -7555,7 +8082,9 @@ struct RemotePage {
     this.gamepadMapper = new GamepadMapper((target: string, down: boolean) => { this.sendGamepadTarget(target, down) },
       (x: number, y: number) => { this.moveGamepadPointer(x, y) });
     this.gamepadMapper.setMapping(this.gamepadMapping);
-    this.physicalGamepadEnabled = !this.fileOnly && this.peerPreferences?.get('gamepad-physical') === '1';
+    this.reloadVirtualGamepadLayout();
+    // 实体手柄一律纯直通，不再提供映射开关
+    this.physicalGamepadEnabled = !this.fileOnly;
     this.virtualGamepadEnabled = !this.fileOnly && this.peerPreferences?.get('gamepad-virtual') === '1';
     this.refreshGameScreenAvoidance();
     RustDeskNapi.appendDiagnosticLog('game-mode', `screen_layout_loaded configured=${savedScreenConfig.length > 0 ? 1 : 0} ` +
@@ -7598,36 +8127,57 @@ struct RemotePage {
     const poll = (): void => {
       if (generation !== this.gamepadGeneration || !this.remotePageVisible) return;
       this.gamepadTimer = -1;
-      if (!this.physicalGamepadEnabled && !this.virtualGamepadEnabled && !(this.gameScreenEnabled && this.gameModeEnabled)) {
+      const wantsForward: boolean = this.physicalGamepadEnabled || this.virtualGamepadEnabled ||
+        (this.gameScreenEnabled && this.gameModeEnabled);
+      // 没有开启任何手柄功能时仍保持轻量监听，用于“手柄已连接”提示
+      if (!wantsForward && (this.gamepadMonitorUnsupported || this.connectionStatus !== ConnectionStatus.CONNECTED)) {
         this.stopGamepadPolling(); return;
       }
       if (!this.gamepadCanForward()) {
+        // 只暂停转发，不卸载原生监听：反复 stop/start 会让 GameControllerKit 回调静默失效
         this.gamepadMapper?.releaseAll();
-        if (this.gamepadNativeStarted) { RustDeskNapi.stopGamepadMonitor(); this.gamepadNativeStarted = false; }
         this.gamepadTimer = setTimeout(poll, 100);
         return;
       }
       const now: number = Date.now();
-      if (this.physicalGamepadEnabled && !this.gamepadNativeStarted && now >= this.gamepadRetryAt) {
+      if (!this.gamepadNativeStarted && now >= this.gamepadRetryAt && !this.gamepadMonitorUnsupported) {
         const result: number = RustDeskNapi.startGamepadMonitor();
         if (result === 0) this.gamepadNativeStarted = true;
         else if (result === -1 || result === -2) {
-          this.physicalGamepadEnabled = false;
-          this.peerPreferences?.set('gamepad-physical', '0'); this.peerPreferences?.flush();
-          RustDeskNapi.appendDiagnosticLog('gamepad', `physical_unavailable result=${result}`);
-          this.showFileToast('当前系统无法使用实体手柄，虚拟手柄仍可使用');
+          this.gamepadMonitorUnsupported = true;
+          if (this.physicalGamepadEnabled) {
+            this.physicalGamepadEnabled = false;
+            this.peerPreferences?.set('gamepad-physical', '0'); this.peerPreferences?.flush();
+            this.showFileToast('当前系统无法使用实体手柄，虚拟手柄仍可使用');
+          }
+          RustDeskNapi.appendDiagnosticLog('gamepad', `monitor_unavailable result=${result}`);
         } else this.gamepadRetryAt = now + 1000;
       }
       if (this.gamepadNativeStarted) {
         const events: GamepadInputEvent[] = RustDeskNapi.takeGamepadEvents();
         for (const event of events) {
+          // 首次收到某台手柄的事件即为已连接（系统只在按键/摇杆变化时才有事件）
+          if (event.device > 0 && (event.kind === 0 || event.kind === 1) &&
+            this.gamepadKnownDevices.indexOf(event.device) < 0) {
+            this.gamepadKnownDevices.push(event.device);
+            this.showFileToast('手柄已连接');
+            RustDeskNapi.appendDiagnosticLog('gamepad', `device_connected slot=${event.device}`);
+          }
+          // 未开启手柄功能时只做连接探测，不把手柄输入转发到远端
+          if (!wantsForward) continue;
+          // 物理手柄一律原始直通，不再做键鼠映射
           if (event.kind === 0 && (event.action === 0 || event.action === 1)) {
-            this.gamepadMapper?.button(event.device, event.control, event.action === 0);
+            this.directGamepad.button(event.device, event.control, event.action === 0);
           } else if (event.kind === 1) {
-            this.gamepadMapper?.axis(event.device, event.control, event.x, event.y);
+            this.directGamepad.axis(event.device, event.control, event.x, event.y);
           } else if (event.kind === 2) {
-            this.gamepadMapper?.releaseDevice(event.device);
+            this.directGamepad.releaseDevice(event.device);
+            this.gamepadKnownDevices = this.gamepadKnownDevices.filter((slot: number) => slot !== event.device);
+            this.showFileToast('手柄已断开');
+            RustDeskNapi.appendDiagnosticLog('gamepad', `device_removed slot=${event.device}`);
           } else if (event.kind === 3) {
+            this.gamepadKnownDevices = [];
+            this.directGamepad.releaseAll();
             this.gamepadMapper?.releaseAll();
             // A reset can mean overflow or a session-generation change. Restart
             // the monitor only after the current connection is eligible again.
@@ -7638,10 +8188,59 @@ struct RemotePage {
           }
         }
       }
+      if (now >= this.gamepadPrefSyncAt) {
+        this.gamepadPrefSyncAt = now + 2000;
+        this.syncGamepadPreferences();
+      }
+      if (this.gamepadNativeStarted && now >= this.gamepadStatsAt) {
+        this.gamepadStatsAt = now + 5000;
+        RustDeskNapi.appendDiagnosticLog('gamepad',
+          `input_stats ${RustDeskNapi.getGamepadInputStats()} forward=${this.physicalGamepadEnabled ? 1 : 0}`);
+      }
       this.gamepadMapper?.tick(now);
-      this.gamepadTimer = setTimeout(poll, 16);
+      this.gamepadTimer = setTimeout(poll, wantsForward && this.gamepadCanForward() ? 16 : 250);
     };
     this.gamepadTimer = setTimeout(poll, 16);
+  }
+
+  syncGamepadPreferences(): void {
+    this.directGamepad.setFaceSwap(RustDeskNapi.getOption('gamepad-swap-face') === '1');
+    const motion: boolean = RustDeskNapi.getOption('gamepad-motion-assist') === '1';
+    if (motion && !this.motionAssistActive) this.startMotionAssist();
+    else if (!motion && this.motionAssistActive) this.stopMotionAssist();
+  }
+
+  startMotionAssist(): void {
+    if (this.motionAssistActive) return;
+    try {
+      sensor.on(sensor.SensorId.GYROSCOPE, (data: sensor.GyroscopeResponse) => {
+        if (!this.motionAssistActive || !this.gamepadCanForward()) return;
+        // 角速度 rad/s：死区 0.08，满量程约 2.5 rad/s 映射到摇杆满偏
+        const deadzone: number = 0.08;
+        const norm = (value: number): number => {
+          const magnitude: number = Math.abs(value);
+          if (magnitude < deadzone) return 0;
+          const scaled: number = Math.min(1, (magnitude - deadzone) / 2.4);
+          return value > 0 ? scaled : -scaled;
+        };
+        this.directGamepad.axis(-1, 2, norm(data.x), norm(data.y));
+      }, { interval: 20000000 });
+      this.motionAssistActive = true;
+      RustDeskNapi.appendDiagnosticLog('gamepad', 'motion_assist started source=phone_gyroscope');
+    } catch (_error) {
+      this.motionAssistActive = false;
+      RustDeskNapi.appendDiagnosticLog('gamepad', 'motion_assist unavailable');
+    }
+  }
+
+  stopMotionAssist(): void {
+    if (!this.motionAssistActive) return;
+    try {
+      sensor.off(sensor.SensorId.GYROSCOPE);
+    } catch (_error) {}
+    this.motionAssistActive = false;
+    this.directGamepad.axis(-1, 2, 0, 0);
+    RustDeskNapi.appendDiagnosticLog('gamepad', 'motion_assist stopped');
   }
 
   stopGamepadPolling(): void {
@@ -7649,14 +8248,77 @@ struct RemotePage {
     if (this.gamepadTimer !== -1) clearTimeout(this.gamepadTimer);
     this.gamepadTimer = -1;
     this.gamepadMapper?.releaseAll();
+    this.directGamepad.releaseAll();
     if (this.gamepadNativeStarted) RustDeskNapi.stopGamepadMonitor();
     this.gamepadNativeStarted = false;
     this.gamepadRetryAt = 0;
+    this.gamepadKnownDevices = [];
+    this.stopMotionAssist();
+  }
+
+  toggleVirtualGamepadEditing(): void {
+    if (!this.virtualGamepadEditing && !this.virtualGamepadEnabled) {
+      this.setGamepadEnabled('virtual', true);
+    }
+    this.virtualGamepadEditing = !this.virtualGamepadEditing;
+    this.virtualGamepadEditSelected = '';
+    this.gameScreenEditing = false;
+    if (this.virtualGamepadEditing) this.gameConsoleExpanded = true;
+    RustDeskNapi.appendDiagnosticLog('gamepad', `layout_edit enabled=${this.virtualGamepadEditing ? 1 : 0}`);
+  }
+
+  updateVirtualGamepadLayout(id: string, dx: number, dy: number, scale: number): void {
+    const maxOffset: number = 600;
+    const next: GamepadControlLayout[] = this.virtualGamepadLayout.map((item: GamepadControlLayout) => {
+      if (item.id !== id) return item;
+      return {
+        id: item.id, bit: item.bit, visible: item.visible,
+        dx: Math.max(-maxOffset, Math.min(maxOffset, Math.round(dx))),
+        dy: Math.max(-maxOffset, Math.min(maxOffset, Math.round(dy))),
+        scale: Math.max(0.6, Math.min(1.8, Math.round(scale * 100) / 100))
+      };
+    });
+    if (!next.some((item: GamepadControlLayout) => item.id === id)) {
+      next.push({ id, bit: -1, visible: true, dx: Math.round(dx), dy: Math.round(dy),
+        scale: Math.max(0.6, Math.min(1.8, Math.round(scale * 100) / 100)) });
+    }
+    this.virtualGamepadLayout = next;
+  }
+
+  adjustVirtualGamepadScale(delta: number): void {
+    const id: string = this.virtualGamepadEditSelected;
+    if (id.length === 0) return;
+    const current: GamepadControlLayout | undefined = this.virtualGamepadLayout.find((item: GamepadControlLayout) => item.id === id);
+    const scale: number = (current === undefined ? 1 : current.scale) + delta;
+    this.updateVirtualGamepadLayout(id, current === undefined ? 0 : current.dx,
+      current === undefined ? 0 : current.dy, scale);
+    this.saveVirtualGamepadLayout();
+  }
+
+  toggleVirtualGamepadKeyVisible(): void {
+    const id: string = this.virtualGamepadEditSelected;
+    if (id.length === 0) return;
+    this.virtualGamepadLayout = this.virtualGamepadLayout.map((item: GamepadControlLayout) => {
+      if (item.id !== id) return item;
+      return { id: item.id, bit: item.bit, dx: item.dx, dy: item.dy, scale: item.scale, visible: !(item.visible !== false) };
+    });
+    this.saveVirtualGamepadLayout();
+  }
+
+  saveVirtualGamepadLayout(): void {
+    VirtualGamepadLayout.save(this.virtualGamepadLayout);
+    this.directGamepad.setBitOverrides(VirtualGamepadLayout.bitOverrides(this.virtualGamepadLayout));
+  }
+
+  reloadVirtualGamepadLayout(): void {
+    this.virtualGamepadLayout = VirtualGamepadLayout.load();
+    this.directGamepad.setBitOverrides(VirtualGamepadLayout.bitOverrides(this.virtualGamepadLayout));
+    this.directGamepad.setFaceSwap(RustDeskNapi.getOption('gamepad-swap-face') === '1');
   }
 
   gamepadVirtualButton(code: number, down: boolean): void {
     if (down && (!this.gamepadCanForward() || !this.gameScreenCoexistFits || !this.gamepadFloatingControlsPlan().fits)) return;
-    this.gamepadMapper?.button(-1, code, down);
+    this.directGamepad.button(-1, code, down);
   }
 
   gameScreenButton(id: number, target: string, down: boolean): void {
@@ -7826,7 +8488,7 @@ struct RemotePage {
 
   gamepadVirtualAxis(axis: number, x: number, y: number): void {
     if (!this.gamepadCanForward() || !this.gameScreenCoexistFits || !this.gamepadFloatingControlsPlan().fits) { x = 0; y = 0; }
-    this.gamepadMapper?.axis(-1, axis, x, y);
+    this.directGamepad.axis(-1, axis, x, y);
   }
 
   sendGamepadTarget(target: string, down: boolean): void {
@@ -7895,8 +8557,12 @@ struct RemotePage {
     this.gameModeAppliedFps = 0;
     this.gameModeRetryAfter = 0;
     this.gameModeEffectiveFps = 0;
+    const savedLauncherX: number = Number(RustDeskNapi.getOption('game-launcher-x'));
+    if (Number.isFinite(savedLauncherX)) this.gameConsoleX = Math.max(0, Math.round(savedLauncherX));
     const result: number = RustDeskNapi.setGameMode(this.gameModeEnabled);
     ConnectionService.setGameTransportEnabled(this.gameModeEnabled);
+    this.applyGameCodecPolicy(this.gameModeEnabled);
+    this.loadGameStreamPreferences();
     RustDeskNapi.appendDiagnosticLog('game-mode', `restore enabled=${this.gameModeEnabled ? 1 : 0} result=${result}`);
   }
 
@@ -7949,6 +8615,9 @@ struct RemotePage {
       this.gameConsoleExpanded = false;
       if (!this.physicalGamepadEnabled && !this.virtualGamepadEnabled) this.stopGamepadPolling();
     } else if (this.gameScreenEnabled) this.startGamepadPolling();
+    this.applyGameCodecPolicy(enabled);
+    this.loadGameStreamPreferences();
+    this.scheduleGameLauncherAutoHide();
     this.refreshGameScreenAvoidance();
     ConnectionService.setGameTransportEnabled(enabled);
     this.gameTransportHealth.reset();
@@ -7963,6 +8632,23 @@ struct RemotePage {
       if (!saved) this.showFileToast('游戏模式已切换，但设置未保存');
       this.showGameReconnectChoice();
     } else this.showFileToast(!saved ? '游戏模式已切换，但设置未保存' : '游戏模式已关闭，恢复原画质设置');
+  }
+
+  // 游戏性能模式：优先 H.265 硬解；退出时恢复用户原来的解码偏好
+  applyGameCodecPolicy(enabled: boolean): void {
+    if (enabled) {
+      const saved: string = RustDeskNapi.getOption('decoder-preference');
+      this.gameDecoderPreferenceBackup = saved === 'software' ? 2 : (saved === 'hardware' ? 1 : 0);
+      RustDeskNapi.setDecoderPreference(1);
+      const result: number = RustDeskNapi.setPreferH265(true);
+      RustDeskNapi.appendDiagnosticLog('game-mode', `codec_policy enabled=1 decoder=hardware h265=${result === 0 ? 1 : 0} result=${result}`);
+      if (result === -2) this.showFileToast('本机不支持 H.265 硬解，继续使用 H.264 硬解');
+    } else {
+      RustDeskNapi.setPreferH265(false);
+      RustDeskNapi.setDecoderPreference(this.gameDecoderPreferenceBackup >= 0 ? this.gameDecoderPreferenceBackup : 0);
+      this.gameDecoderPreferenceBackup = -1;
+      RustDeskNapi.appendDiagnosticLog('game-mode', 'codec_policy enabled=0 decoder=restored h265=0');
+    }
   }
 
   showGameReconnectChoice(): void {
@@ -8958,7 +9644,6 @@ struct RemotePage {
   }
 
   cancelActiveTouchGesture(): void {
-    if (this.viewportPanActive) this.touchSequenceDraining = true;
     this.remoteWheel.reset();
     this.touchpadFinalMovePending = false;
     this.discardViewportPanFrame();
@@ -8982,7 +9667,6 @@ struct RemotePage {
     this.touchpadDragCandidate = false;
     this.ignoreTouchUntilNextDown = false;
     this.viewportPanActive = false;
-    this.viewportPanTap = undefined;
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.endLocalPointerGesture();
@@ -9061,7 +9745,7 @@ struct RemotePage {
 
     if (event.touches.length <= 0) {
       if (this.isPanMode || (this.showVirtualMouse && this.isHandheldDevice())) {
-        this.handleViewportPan(event);
+        this.finishViewportPan();
       } else {
         this.finishSingleTouch(event.type === TouchType.Cancel);
       }
@@ -10704,27 +11388,6 @@ struct RemotePage {
   }
 
   handleViewportPan(event: TouchEvent): void {
-    if (event.type === TouchType.Up) {
-      const tap = this.viewportPanTap;
-      const finger = tap ? (event.changedTouches.find((point: TouchObject) => point.id === tap.id) ??
-        event.touches.find((point: TouchObject) => point.id === tap.id)) : undefined;
-      const wasActive = this.viewportPanActive;
-      this.finishViewportPan();
-      if (wasActive && tap && finger && this.canTapDuringViewportPan() &&
-        Date.now() - tap.time <= VIEWPORT_PAN_TAP_MAX_MS) {
-        const touch = this.touchGesturePoint(finger);
-        if (Math.hypot(touch.x - tap.x, touch.y - tap.y) < TOUCH_TAP_SLOP &&
-          Number.isFinite(finger.x) && Number.isFinite(finger.y) && finger.x >= 0 && finger.y >= 0 &&
-          finger.x < this.getDisplayWidth() && finger.y < this.getDisplayHeight()) {
-          this.beginLocalPointerGesture();
-          this.requestRemoteInputFocus();
-          const remote = this.updatePointerFromLocal(finger.x, finger.y);
-          this.sendLeftClick(remote.x, remote.y);
-          this.endLocalPointerGesture();
-        }
-      }
-      return;
-    }
     if (event.touches.length <= 0) {
       this.finishViewportPan();
       return;
@@ -10739,23 +11402,11 @@ struct RemotePage {
       this.discardViewportPanFrame();
       this.viewportPanLastX = touch.x;
       this.viewportPanLastY = touch.y;
-      this.viewportPanTap = this.canTapDuringViewportPan() ?
-        { id: event.touches[0].id, x: touch.x, y: touch.y, time: Date.now() } : undefined;
       RustDeskNapi.appendDiagnosticLog('gesture',
         `viewport_pan_begin zoom=${this.zoomScale.toFixed(2)} gain=${VIEWPORT_PAN_SPEED} distance_space=window_vp`);
       return;
     }
     if (event.type === TouchType.Move && this.viewportPanActive) {
-      if (this.viewportPanTap) {
-        if (event.touches[0].id !== this.viewportPanTap.id) {
-          this.finishViewportPan();
-          return;
-        }
-        if (Math.hypot(touch.x - this.viewportPanTap.x, touch.y - this.viewportPanTap.y) < TOUCH_TAP_SLOP) return;
-        // Once a stroke pans the canvas, it can never become a click on Up.
-        // The first pan frame uses all the motion since Down.
-        this.viewportPanTap = undefined;
-      }
       let deltaX: number = (touch.x - this.viewportPanLastX) * VIEWPORT_PAN_SPEED;
       let deltaY: number = (touch.y - this.viewportPanLastY) * VIEWPORT_PAN_SPEED;
       this.viewportPanLastX = touch.x;
@@ -10763,22 +11414,15 @@ struct RemotePage {
       this.queueViewportPanFrame(deltaX, deltaY);
       return;
     }
-    if (event.type === TouchType.Cancel) {
+    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
       this.finishViewportPan();
     }
-  }
-
-  canTapDuringViewportPan(): boolean {
-    return this.isPanMode && this.inputMode === INPUT_MODE_TOUCH && !this.showVirtualMouse &&
-      !this.relativeMouseEnabled && this.remotePageVisible && this.connectionStatus === ConnectionStatus.CONNECTED &&
-      this.remoteWidth > 0 && this.remoteHeight > 0;
   }
 
   finishViewportPan(): void {
     const wasActive: boolean = this.viewportPanActive;
     this.flushViewportPanFrame();
     this.viewportPanActive = false;
-    this.viewportPanTap = undefined;
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.clampViewportOffset();
@@ -11148,8 +11792,31 @@ struct RemotePage {
     if (!this.remoteKeyboardVisibilityKnown) this.remoteKeyboardVisible = this.remoteKeyboardEditing;
     if (wasEditing !== this.remoteKeyboardEditing) this.traceRemoteKeyboardState('editing_changed');
     if (wasEditing && !editing && this.showKeyboardPanel) {
+      // 部分输入法在选词/纠错时只更新文本、不再回调 change，导致尾部丢字；
+      // 失焦或收起键盘前把已提交但未发送的尾部补发一次。
+      this.flushPendingKeyboardDelta();
       this.scheduleRemoteKeyboardClose();
     }
+  }
+
+  flushPendingKeyboardDelta(): void {
+    if (!this.remotePageVisible || this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+    const committed: string = this.directKeyboardCommittedText;
+    const current: string = this.keyboardInput;
+    if (current.length === 0 || current === committed) return;
+    const base: string = committed.startsWith(KEYBOARD_CAPTURE_SENTINEL) ?
+      committed.substring(KEYBOARD_CAPTURE_SENTINEL.length) : committed;
+    const currentBase: string = current.startsWith(KEYBOARD_CAPTURE_SENTINEL) ?
+      current.substring(KEYBOARD_CAPTURE_SENTINEL.length) : current;
+    // 只在“追加”场景补发，避免把输入法的整段替换误判成删除远端内容
+    if (!currentBase.startsWith(base)) return;
+    const tail: string = currentBase.substring(base.length);
+    if (tail.length === 0) return;
+    const editId: number = ++this.keyboardEditId;
+    const result: number = this.sendKeyboardText(tail, editId);
+    RustDeskNapi.appendDiagnosticLog('input-ime',
+      `edit=${editId} phase=flush_tail units=${tail.length} result=${result}`);
+    if (result === 0) this.directKeyboardCommittedText = current;
   }
 
   cancelRemoteKeyboardClose(): void {
@@ -11625,8 +12292,53 @@ struct RemotePage {
     return this.foldHoverTop > 0 ? Math.min(proposed, Math.max(0,
       this.foldHoverTop - this.getRemoteToolbarCurrentHeight() - 4)) : proposed;
   }
-  getKeyboardLauncherDisplayX(): number { return this.gamepadFloatingControlsPlan().keyboard.x; }
-  getKeyboardLauncherDisplayY(): number { return this.gamepadFloatingControlsPlan().keyboard.y; }
+  // 与设置页悬浮工具条一致：收起后缩成贴边细长条，而不是把图标藏一半
+  getKeyboardLauncherDisplayX(): number {
+    if (this.keyboardLauncherHidden) {
+      const width: number = this.pageWidth > 0 ? this.pageWidth : 360;
+      return this.keyboardLauncherDockEdge === 'left' ? 0 : width - LAUNCHER_COLLAPSED_WIDTH;
+    }
+    // 直接用用户摆放的位置，避免被虚拟手柄避让算法挪开导致吸附失效
+    return this.getKeyboardLauncherBase(true) + this.clampKeyboardLauncherOffset(this.keyboardLauncherOffsetX, true);
+  }
+
+  getKeyboardLauncherDisplayY(): number {
+    const y: number = this.gamepadFloatingControlsPlan().keyboard.y;
+    if (!this.keyboardLauncherHidden) return y;
+    const height: number = this.getKeyboardUsablePageHeight();
+    return Math.max(8, Math.min(y, Math.max(8, height - LAUNCHER_COLLAPSED_HEIGHT - 8)));
+  }
+
+  // 拖动结束一律吸附到最近的左右边线，和游戏悬浮标同一套手感
+  snapKeyboardLauncherToEdge(): void {
+    const width: number = this.pageWidth > 0 ? this.pageWidth : 360;
+    const center: number = this.getKeyboardLauncherDisplayX() + FLOATING_LAUNCHER_WIDTH / 2;
+    const base: number = this.getKeyboardLauncherBase(true);
+    if (center < width / 2) {
+      this.keyboardLauncherDockEdge = 'left';
+      this.keyboardLauncherOffsetX = this.clampKeyboardLauncherOffset(0 - base, true);
+    } else {
+      this.keyboardLauncherDockEdge = 'right';
+      this.keyboardLauncherOffsetX = this.clampKeyboardLauncherOffset(
+        Math.max(0, width - FLOATING_LAUNCHER_WIDTH) - base, true);
+    }
+    this.scheduleKeyboardLauncherAutoHide();
+  }
+
+  wakeKeyboardLauncher(): void {
+    if (this.keyboardLauncherHidden) this.keyboardLauncherHidden = false;
+    this.scheduleKeyboardLauncherAutoHide();
+  }
+
+  scheduleKeyboardLauncherAutoHide(): void {
+    if (this.keyboardLauncherHideTimer !== -1) clearTimeout(this.keyboardLauncherHideTimer);
+    this.keyboardLauncherHideTimer = -1;
+    if (this.showKeyboardPanel) return;
+    this.keyboardLauncherHideTimer = setTimeout(() => {
+      this.keyboardLauncherHideTimer = -1;
+      if (!this.showKeyboardPanel) this.keyboardLauncherHidden = true;
+    }, 6000);
+  }
 
   getKeyboardToolsWidth(): number {
     if (this.isHandheldLandscape()) {
@@ -13813,7 +14525,8 @@ struct RemotePage {
     const requestedFps: number = frame.requestedFps ?? 0;
     const requestedBitrate: number = frame.requestedBitratePercent ?? 0;
     this.requestedFpsText = requestedFps > 0 ? `${requestedFps} FPS` : '-';
-    this.requestedBitrateText = requestedFps <= 0 ? '-' : requestedBitrate > 0 ? `${requestedBitrate}%` : translate('自动', this.uiLanguage);
+    this.requestedBitrateText = requestedFps <= 0 ? '-' : this.gameBitrateAuto ?
+      translate('自动', this.uiLanguage) : `${this.gameBitrateMbps} Mbps`;
     let now: number = Date.now();
     let totalFrames: number = frame.renderedFrames ?? frame.totalFrames ?? this.lastStatsFrames;
     let totalBytes: number = frame.totalBytes ?? this.lastStatsBytes;

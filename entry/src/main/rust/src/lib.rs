@@ -44,7 +44,9 @@ use hbb_common::message_proto::{
     message, misc, supported_decoding, video_frame, AudioFormat, Auth2FA, CaptureDisplays,
     Clipboard, ClipboardFormat, CodecAbility, ControlKey, CursorData, EncodedVideoFrames,
     FileAction, FileTransfer, FileTransferCancel, FileTransferSendConfirmRequest, Hash, IdPk,
-    KeyEvent, KeyboardMode, LoginRequest, Message as PeerMessage, Misc, MouseEvent,
+    DisplayResolution, GamepadEvent as PeerGamepadEvent, KeyEvent, KeyboardMode, LoginRequest,
+    Resolution,
+    Message as PeerMessage, Misc, MouseEvent,
     OSLogin, OptionMessage, PublicKey, ReadDir, SupportedDecoding, SwitchDisplay, TestDelay,
     TogglePrivacyMode, VideoFrame,
 };
@@ -249,6 +251,17 @@ static VP9_DECODER_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static VP8_DECODER_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static AV1_DECODER_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static H265_DECODER_SUPPORTED: AtomicBool = AtomicBool::new(false);
+// 游戏性能模式：优先 H.265 硬解（仅在本机确有 H.265 硬解时下发）
+// 编码器偏好：0=自动 1=VP8 2=VP9 3=AV1 4=H.265
+static CODEC_PREF: AtomicI32 = AtomicI32::new(0);
+// 对端上报的编码能力位掩码：1=h264 2=h265 4=vp8 8=vp9 16=av1
+static PEER_CODEC_CAPS: AtomicI32 = AtomicI32::new(0);
+static FORCE_H265_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static PREFER_H265: AtomicBool = AtomicBool::new(false);
+// 游戏菜单里选的码率百分比（0 = 自动，沿用预设）
+static GAME_BITRATE: AtomicI32 = AtomicI32::new(0);
+// 请求的音频采样率（0 = 自动，不额外请求）
+static AUDIO_SAMPLE_RATE: AtomicI32 = AtomicI32::new(0);
 // The HarmonyOS client draws a low-latency local cursor by default. Ask the
 // controlled peer to embed its cursor only when that local overlay is disabled,
 // otherwise the delayed video cursor and local cursor are both visible.
@@ -1338,6 +1351,11 @@ pub extern "C" fn rust_set_performance_preset(preset: *const c_char) -> i32 {
     0
 }
 
+fn game_bitrate_wire(performance: PerformanceConfig) -> i32 {
+    let custom = GAME_BITRATE.load(Ordering::SeqCst);
+    if custom > 0 { custom << 8 } else { performance.wire_quality() }
+}
+
 fn queue_game_performance_update(reason: &str) -> i32 {
     if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) {
         return 0;
@@ -1346,7 +1364,7 @@ fn queue_game_performance_update(reason: &str) -> i32 {
     let mut misc = Misc::new();
     misc.set_option(OptionMessage {
         image_quality: performance.quality.into(),
-        custom_image_quality: performance.wire_quality(),
+        custom_image_quality: game_bitrate_wire(performance),
         custom_fps: performance.fps,
         ..Default::default()
     });
@@ -1373,7 +1391,8 @@ fn queue_game_fps_update() -> i32 {
     // A changing frame-rate cap must not repeatedly replace the peer's image
     // quality or codec negotiation; those fields stay unset on this update.
     let mut misc = Misc::new();
-    misc.set_option(OptionMessage { custom_fps: performance.fps, ..Default::default() });
+    misc.set_option(OptionMessage { custom_fps: performance.fps,
+        custom_image_quality: game_bitrate_wire(performance), ..Default::default() });
     let mut option = PeerMessage::new();
     option.set_misc(misc);
     let option_result = queue_peer_message(option);
@@ -1392,7 +1411,10 @@ fn queue_game_fps_update() -> i32 {
 pub extern "C" fn rust_set_game_mode(enabled: i32, apply_live: i32) -> i32 {
     let enabled = enabled != 0;
     let previous = GAME_MODE.swap(enabled, Ordering::SeqCst);
-    if previous != enabled { GAME_FPS_CAP.store(60, Ordering::SeqCst); }
+    if previous != enabled {
+        GAME_FPS_CAP.store(60, Ordering::SeqCst);
+        if !enabled { GAME_BITRATE.store(0, Ordering::SeqCst); }
+    }
     // The transport can be active before the peer has accepted login. Only
     // publish runtime options after the native layer confirms authentication.
     if apply_live != 0 { queue_game_performance_update("mode") } else { 0 }
@@ -1401,8 +1423,122 @@ pub extern "C" fn rust_set_game_mode(enabled: i32, apply_live: i32) -> i32 {
 #[no_mangle]
 pub extern "C" fn rust_set_game_fps(fps: i32, apply_live: i32) -> i32 {
     if !GAME_MODE.load(Ordering::SeqCst) { return -3; }
-    GAME_FPS_CAP.store(fps.clamp(20, 60), Ordering::SeqCst);
+    GAME_FPS_CAP.store(fps.clamp(5, 200), Ordering::SeqCst);
     if apply_live != 0 { queue_game_fps_update() } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_get_peer_codec_caps() -> i32 {
+    PEER_CODEC_CAPS.load(Ordering::SeqCst)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_set_codec_preference(codec: i32) -> i32 {
+    let codec = codec.clamp(0, 4);
+    CODEC_PREF.store(codec, Ordering::SeqCst);
+    // 显式选 H.265 等同于强制 H.265；选其它则取消强制
+    FORCE_H265_ONLY.store(codec == 4, Ordering::SeqCst);
+    PREFER_H265.store(codec == 4, Ordering::SeqCst);
+    emit_event(&format!(
+        "codec preference explicit codec={} vp8_supported={} vp9_supported={} av1_supported={} h265_supported={}",
+        match codec {
+            1 => "vp8",
+            2 => "vp9",
+            3 => "av1",
+            4 => "h265",
+            _ => "auto",
+        },
+        VP8_DECODER_SUPPORTED.load(Ordering::SeqCst),
+        VP9_DECODER_SUPPORTED.load(Ordering::SeqCst),
+        AV1_DECODER_SUPPORTED.load(Ordering::SeqCst),
+        H265_DECODER_SUPPORTED.load(Ordering::SeqCst)
+    ));
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let mut misc = Misc::new();
+    misc.set_option(OptionMessage {
+        supported_decoding: MessageField::some(supported_decoding_options(false)),
+        ..Default::default()
+    });
+    let mut msg = PeerMessage::new();
+    msg.set_misc(misc);
+    let option_result = queue_peer_message(msg);
+    let mut refresh = Misc::new();
+    refresh.set_refresh_video(true);
+    let mut refresh_msg = PeerMessage::new();
+    refresh_msg.set_misc(refresh);
+    let refresh_result = queue_peer_message(refresh_msg);
+    emit_event(&format!(
+        "codec preference queued explicit={} option_result={} refresh_result={}",
+        codec, option_result, refresh_result
+    ));
+    option_result
+}
+
+#[no_mangle]
+pub extern "C" fn rust_set_prefer_h265(enable: i32, apply_live: i32) -> i32 {
+    let enable = enable != 0;
+    PREFER_H265.store(enable, Ordering::SeqCst);
+    FORCE_H265_ONLY.store(enable, Ordering::SeqCst);
+    emit_event(&format!("codec preference h265_forced={} supported={}",
+        if enable { "yes" } else { "no" },
+        if H265_DECODER_SUPPORTED.load(Ordering::SeqCst) { "yes" } else { "no" }));
+    if enable && !H265_DECODER_SUPPORTED.load(Ordering::SeqCst) {
+        return -2;
+    }
+    if apply_live == 0 || !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let mut misc = Misc::new();
+    misc.set_option(OptionMessage {
+        supported_decoding: MessageField::some(supported_decoding_options(false)),
+        ..Default::default()
+    });
+    let mut msg = PeerMessage::new();
+    msg.set_misc(misc);
+    let option_result = queue_peer_message(msg);
+    let mut refresh = Misc::new();
+    refresh.set_refresh_video(true);
+    let mut refresh_msg = PeerMessage::new();
+    refresh_msg.set_misc(refresh);
+    let refresh_result = queue_peer_message(refresh_msg);
+    emit_event(&format!("codec preference queued prefer={} option_result={} refresh_result={}",
+        preferred_codec_name(false), option_result, refresh_result));
+    option_result
+}
+
+#[no_mangle]
+pub extern "C" fn rust_set_stream_quality(percent: i32, apply_live: i32) -> i32 {
+    if !(0..=4000).contains(&percent) {
+        return -4;
+    }
+    // 0 表示恢复“自动”（由对端自行决定码率）
+    if percent > 0 && percent < 10 {
+        return -4;
+    }
+    if apply_live == 0 || !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let performance = performance_config();
+    GAME_BITRATE.store(percent, Ordering::SeqCst);
+    // 只改码率百分比，主画质档位保持 NotSet，避免覆盖用户原有预设。
+    let mut misc = Misc::new();
+    misc.set_option(OptionMessage {
+        custom_image_quality: percent << 8,
+        custom_fps: performance.fps,
+        ..Default::default()
+    });
+    let mut msg = PeerMessage::new();
+    msg.set_misc(misc);
+    let result = queue_peer_message(msg);
+    emit_event(&format!("stream quality queued percent={} fps={} result={}", percent, performance.fps, result));
+    result
+}
+
+#[no_mangle]
+pub extern "C" fn rust_get_prefer_h265() -> i32 {
+    PREFER_H265.load(Ordering::SeqCst) as i32
 }
 
 #[no_mangle]
@@ -1493,7 +1629,36 @@ pub extern "C" fn rust_set_audio_enabled(enabled: i32) -> i32 {
             if enabled { "enabled" } else { "disabled" }
         ));
     }
+    if result == 0 && enabled {
+        let _ = queue_audio_format_request();
+    }
     result
+}
+
+fn queue_audio_format_request() -> i32 {
+    let rate = AUDIO_SAMPLE_RATE.load(Ordering::SeqCst);
+    if rate <= 0 || !CONNECTION_ACTIVE.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let mut misc = Misc::new();
+    misc.set_audio_format(AudioFormat {
+        sample_rate: rate as u32,
+        channels: 2,
+        ..Default::default()
+    });
+    let mut msg = PeerMessage::new();
+    msg.set_misc(misc);
+    let result = queue_peer_message(msg);
+    emit_event(&format!("audio format requested sample_rate={} result={}", rate, result));
+    result
+}
+
+#[no_mangle]
+pub extern "C" fn rust_set_audio_sample_rate(rate: i32) -> i32 {
+    let rate = rate.clamp(0, 192000);
+    AUDIO_SAMPLE_RATE.store(rate, Ordering::SeqCst);
+    if rate == 0 { return 0; }
+    queue_audio_format_request()
 }
 
 #[no_mangle]
@@ -1768,6 +1933,58 @@ pub extern "C" fn rust_send_key_event(key_code: i32, action: i32, modifier_mask:
         PEER_IS_ONE_KVM.load(Ordering::SeqCst));
     let mut msg = PeerMessage::new();
     msg.set_key_event(event);
+    queue_peer_message(msg)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_request_display_resolution(width: i32, height: i32) -> i32 {
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) {
+        return -1;
+    }
+    let width = width.clamp(0, 16384);
+    let height = height.clamp(0, 16384);
+    let resolution = Resolution { width, height, ..Default::default() };
+    let mut change = DisplayResolution::new();
+    change.display = 0;
+    change.resolution = protobuf::MessageField::some(resolution);
+    let mut misc = Misc::new();
+    misc.set_change_display_resolution(change);
+    let mut msg = PeerMessage::new();
+    msg.union = Some(message::Union::Misc(misc));
+    let result = queue_peer_message(msg);
+    emit_event(&format!(
+        "display resolution requested width={} height={} result={}",
+        width, height, result
+    ));
+    result
+}
+
+#[no_mangle]
+pub extern "C" fn rust_send_gamepad_event(
+    pad: i32,
+    buttons: i32,
+    left_x: i32,
+    left_y: i32,
+    right_x: i32,
+    right_y: i32,
+    left_trigger: i32,
+    right_trigger: i32,
+    connected: i32,
+) -> i32 {
+    let evt = PeerGamepadEvent {
+        pad,
+        buttons: buttons as u32,
+        left_x: left_x.clamp(-32768, 32767),
+        left_y: left_y.clamp(-32768, 32767),
+        right_x: right_x.clamp(-32768, 32767),
+        right_y: right_y.clamp(-32768, 32767),
+        left_trigger: left_trigger.clamp(0, 255) as u32,
+        right_trigger: right_trigger.clamp(0, 255) as u32,
+        connected: connected != 0,
+        ..Default::default()
+    };
+    let mut msg = PeerMessage::new();
+    msg.union = Some(message::Union::GamepadEvent(evt));
     queue_peer_message(msg)
 }
 
@@ -6581,6 +6798,28 @@ async fn handle_peer_bytes(
                     if let Ok(mut guard) = CURRENT_PEER_VERSION.try_lock() {
                         *guard = info.version.clone();
                     }
+                    {
+                        let mut caps = 0;
+                        if let Some(encoding) = info.encoding.as_ref() {
+                            if encoding.h264 { caps |= 1; }
+                            if encoding.h265 { caps |= 2; }
+                            if encoding.vp8 { caps |= 4; }
+                            if encoding.av1 { caps |= 16; }
+                            if let Some(i444) = encoding.i444.as_ref() {
+                                if i444.vp9 { caps |= 8; }
+                            }
+                        }
+                        PEER_CODEC_CAPS.store(caps, Ordering::SeqCst);
+                        emit_event(&format!(
+                            "peer_codec caps={} h264={} h265={} vp8={} vp9={} av1={}",
+                            caps,
+                            if caps & 1 != 0 { 1 } else { 0 },
+                            if caps & 2 != 0 { 1 } else { 0 },
+                            if caps & 4 != 0 { 1 } else { 0 },
+                            if caps & 8 != 0 { 1 } else { 0 },
+                            if caps & 16 != 0 { 1 } else { 0 }
+                        ));
+                    }
                     PEER_SUPPORTS_MULTI_DISPLAY_FRAMES.store(
                         !info.version.trim().is_empty()
                             && version_at_least(&info.version, [1, 2, 4]),
@@ -7390,15 +7629,47 @@ fn supported_decoding_options(prefer_vp9: bool) -> SupportedDecoding {
     // mutually supported codec. The server's Auto preference favors H.265
     // over H.264 when hardware encoding is available. VP9 is pinned only by
     // the explicit decoder-recovery path.
+    let codec_pref = CODEC_PREF.load(Ordering::SeqCst);
+    if codec_pref != 0 && !prefer_vp9 {
+        // 用户显式选择编码器：只通告这一种，逼迫编码端使用
+        let (vp8, vp9, av1, h264, h265) = (codec_pref == 1, codec_pref == 2, codec_pref == 3,
+            false, codec_pref == 4);
+        let prefer = if vp8 {
+            supported_decoding::PreferCodec::VP8
+        } else if vp9 {
+            supported_decoding::PreferCodec::VP9
+        } else if av1 {
+            supported_decoding::PreferCodec::AV1
+        } else {
+            supported_decoding::PreferCodec::H265
+        };
+        return SupportedDecoding {
+            ability_vp8: if vp8 && vp8_supported { 1 } else { 0 },
+            ability_vp9: if vp9 && vp9_supported { 1 } else { 0 },
+            ability_av1: if av1 && av1_supported { 1 } else { 0 },
+            ability_h264: if h264 && h264_supported { 1 } else { 0 },
+            ability_h265: if h265 && h265_supported { 1 } else { 0 },
+            prefer: prefer.into(),
+            i444: MessageField::some(CodecAbility {
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+    }
     let use_vp9 = prefer_vp9 && vp9_supported;
+    let use_h265 = !use_vp9 && h265_supported && PREFER_H265.load(Ordering::SeqCst);
+    // 游戏模式强制 H.265：只通告 H.265，逼迫编码端放弃 VP9/H.264/AV1
+    let strict_h265 = use_h265 && FORCE_H265_ONLY.load(Ordering::SeqCst);
     SupportedDecoding {
-        ability_vp8: if vp8_supported { 1 } else { 0 },
-        ability_vp9: if vp9_supported { 1 } else { 0 },
-        ability_av1: if av1_supported { 1 } else { 0 },
-        ability_h264: if h264_supported { 1 } else { 0 },
+        ability_vp8: if !strict_h265 && vp8_supported { 1 } else { 0 },
+        ability_vp9: if !strict_h265 && vp9_supported { 1 } else { 0 },
+        ability_av1: if !strict_h265 && av1_supported { 1 } else { 0 },
+        ability_h264: if !strict_h265 && h264_supported { 1 } else { 0 },
         ability_h265: if h265_supported { 1 } else { 0 },
         prefer: if use_vp9 {
             supported_decoding::PreferCodec::VP9.into()
+        } else if use_h265 {
+            supported_decoding::PreferCodec::H265.into()
         } else {
             supported_decoding::PreferCodec::Auto.into()
         },
