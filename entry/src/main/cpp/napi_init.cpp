@@ -1231,6 +1231,13 @@ static napi_value SetCodecPreference(napi_env env, napi_callback_info info) {
     return result;
 }
 
+static napi_value GetPeerGamepadPassthrough(napi_env env, napi_callback_info info) {
+    (void)info;
+    napi_value result;
+    napi_create_int32(env, rust_get_peer_gamepad_passthrough(), &result);
+    return result;
+}
+
 static napi_value GetPeerCodecCaps(napi_env env, napi_callback_info info) {
     napi_value result;
     napi_create_int32(env, rust_get_peer_codec_caps(), &result);
@@ -3124,6 +3131,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"setPreferH265", nullptr, SetPreferH265, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setCodecPreference", nullptr, SetCodecPreference, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPeerCodecCaps", nullptr, GetPeerCodecCaps, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getPeerGamepadPassthrough", nullptr, GetPeerGamepadPassthrough, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setAudioSampleRate", nullptr, SetAudioSampleRate, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getPreferH265", nullptr, GetPreferH265, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setStreamQuality", nullptr, SetStreamQuality, nullptr, nullptr, nullptr, napi_default, nullptr},

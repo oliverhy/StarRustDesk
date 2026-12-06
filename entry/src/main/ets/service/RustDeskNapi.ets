@@ -275,6 +275,11 @@ export class RustDeskNapi {
     return rustdeskNapi.getPeerCodecCaps()
   }
 
+  // 对端是否声明支持自定义手柄直通；官方 1.5.x 未声明，需退回键鼠映射。
+  static getPeerGamepadPassthrough(): number {
+    return rustdeskNapi.getPeerGamepadPassthrough()
+  }
+
   static setPreferH265(enabled: boolean): number {
     return rustdeskNapi.setPreferH265(enabled ? 1 : 0)
   }

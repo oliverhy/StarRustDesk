@@ -256,6 +256,8 @@ static H265_DECODER_SUPPORTED: AtomicBool = AtomicBool::new(false);
 static CODEC_PREF: AtomicI32 = AtomicI32::new(0);
 // 对端上报的编码能力位掩码：1=h264 2=h265 4=vp8 8=vp9 16=av1
 static PEER_CODEC_CAPS: AtomicI32 = AtomicI32::new(0);
+/// 对端是否声明支持自定义手柄直通消息（GamepadEvent）。
+static PEER_GAMEPAD_PASSTHROUGH: AtomicBool = AtomicBool::new(false);
 static FORCE_H265_ONLY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static PREFER_H265: AtomicBool = AtomicBool::new(false);
 // 游戏菜单里选的码率百分比（0 = 自动，沿用预设）
@@ -1425,6 +1427,11 @@ pub extern "C" fn rust_set_game_fps(fps: i32, apply_live: i32) -> i32 {
     if !GAME_MODE.load(Ordering::SeqCst) { return -3; }
     GAME_FPS_CAP.store(fps.clamp(5, 200), Ordering::SeqCst);
     if apply_live != 0 { queue_game_fps_update() } else { 0 }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_get_peer_gamepad_passthrough() -> i32 {
+    if PEER_GAMEPAD_PASSTHROUGH.load(Ordering::SeqCst) { 1 } else { 0 }
 }
 
 #[no_mangle]
@@ -6810,6 +6817,15 @@ async fn handle_peer_bytes(
                             }
                         }
                         PEER_CODEC_CAPS.store(caps, Ordering::SeqCst);
+                        // 只在被控端明确声明时才启用直通：官方 1.5.x 没有该消息，
+                        // 默认退回键鼠映射，避免对端把未知字段当作错误。
+                        let gamepad = serde_json::from_str::<serde_json::Value>(&info.platform_additions).ok()
+                            .and_then(|additions| additions.get("gamepad_passthrough").cloned())
+                            .and_then(|value| value.as_i64())
+                            .map(|value| value == 1)
+                            .unwrap_or(false);
+                        PEER_GAMEPAD_PASSTHROUGH.store(gamepad, Ordering::SeqCst);
+                        emit_event(&format!("peer_gamepad passthrough={}", if gamepad { 1 } else { 0 }));
                         emit_event(&format!(
                             "peer_codec caps={} h264={} h265={} vp8={} vp9={} av1={}",
                             caps,

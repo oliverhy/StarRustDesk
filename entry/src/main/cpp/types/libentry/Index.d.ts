@@ -133,6 +133,7 @@ export const setGameFps: (fps: number) => number;
 export const setPreferH265: (enable: number) => number;
 export const setCodecPreference: (codec: number) => number;
 export const getPeerCodecCaps: () => number;
+export const getPeerGamepadPassthrough: () => number;
 export const getGamepadInputStats: () => string;
 export const getPreferH265: () => number;
 export const setStreamQuality: (percent: number) => number;

@@ -103,6 +103,10 @@ interface RemotePoint {
   x: number;
   y: number;
 }
+interface ViewportPanTap extends RemotePoint {
+  id: number;
+  time: number;
+}
 
 // A memory-only copy of the outgoing video. Geometry is frozen independently
 // of the incoming display, whose aspect ratio may be different.
@@ -202,6 +206,7 @@ const EDGE_AUTO_PAN_FRAME_MS: number = 16;
 const EDGE_AUTO_PAN_MIN_SPEED: number = 88;
 const EDGE_AUTO_PAN_MAX_SPEED: number = 640;
 const VIEWPORT_PAN_SPEED: number = 1.5;
+const VIEWPORT_PAN_TAP_MAX_MS: number = 300;
 const VIRTUAL_MOUSE_WIDTH: number = 216;
 const VIRTUAL_MOUSE_HEIGHT: number = 158;
 const VIRTUAL_MOUSE_POINTER_HOT_X: number = 1;
@@ -399,6 +404,7 @@ struct RemotePage {
   @State gameRelativeSensitivity: number = 100;
   @State highPerformanceEnabled: boolean = false;
   @State physicalGamepadEnabled: boolean = false;
+  private gamepadPassthroughFallbackLogged: boolean = false;
   @State virtualGamepadEnabled: boolean = false;
   @State showGamepadMappingDialog: boolean = false;
   private gamepadMappingDialog?: CustomDialogController;
@@ -816,6 +822,7 @@ struct RemotePage {
   private viewportPanUsesKeyboardShift: boolean = false;
   private viewportPanLastX: number = 0;
   private viewportPanLastY: number = 0;
+  private viewportPanTap: ViewportPanTap | undefined;
   private directKeyboardCommittedText: string = KEYBOARD_CAPTURE_SENTINEL;
   private keyboardEditId: number = 0;
   // Unsent input stays in memory only. It is never included in diagnostics.
@@ -1211,13 +1218,12 @@ struct RemotePage {
       this.reconnectAttempt = ConnectionService.getRecoveryAttempt();
       if (status === ConnectionStatus.CONNECTED && !this.inputCompatibilityLoaded && !this.fileOnly) {
         this.loadInputCompatibility();
+        if (this.highPerformanceEnabled) RustDeskNapi.setHighPerformance(true);
         if (this.gameModeEnabled) {
           RustDeskNapi.setGameMode(true);
-          if (!this.highPerformanceEnabled) {
-            this.gameModeAppliedFps = RustDeskNapi.setGameFps(this.gameModePolicy.fps()) === 0 ? this.gameModePolicy.fps() : 0;
-          }
+          // 高性能优先只影响画质目标，游戏菜单里选的帧率必须照样生效
+          this.gameModeAppliedFps = RustDeskNapi.setGameFps(this.gameModePolicy.fps()) === 0 ? this.gameModePolicy.fps() : 0;
         }
-        if (this.highPerformanceEnabled) RustDeskNapi.setHighPerformance(true);
         // 游戏性能模式下固定硬解 + H.265，避免被用户原有软解设置覆盖
         RustDeskNapi.setDecoderPreference(this.gameModeEnabled ? 1 :
           (RustDeskNapi.getOption('decoder-preference') === 'software' ? 2 : 0));
@@ -2702,6 +2708,7 @@ struct RemotePage {
               modifierMask: this.getVirtualModifierMask(),
               onKey: (key: string) => { this.handleFoldHoverKey(key); },
               onIme: () => { this.setFoldHoverPadOpen(false); this.openRemoteKeyboard(); },
+              onCloseSplit: () => { this.closeManualSplitKeyboard(); },
               onPadOpen: (open: boolean) => { this.setFoldHoverPadOpen(open); },
               onPadTouch: (event: TouchEvent) => { this.handleFoldPadTouch(event); },
               onMouseButton: (button: number, event: TouchEvent) => { this.handleFoldPadButton(button, event); }
@@ -7732,6 +7739,13 @@ struct RemotePage {
     }
   }
 
+  closeManualSplitKeyboard(): void {
+    // This button exits the active manual split; a stale click cannot re-enable it.
+    if (this.remoteSplitInputMode === 'manual' && this.manualSplitKeyboardEnabled) {
+      this.toggleManualSplitKeyboard();
+    }
+  }
+
   refreshFoldHoverLayout(): void {
     const next = this.readFoldHoverLayout();
     if (!next) {
@@ -8165,13 +8179,18 @@ struct RemotePage {
           }
           // 未开启手柄功能时只做连接探测，不把手柄输入转发到远端
           if (!wantsForward) continue;
-          // 物理手柄一律原始直通，不再做键鼠映射
+          // 只有被控端明确声明支持自定义 GamepadEvent 时才原始直通；
+          // 官方 RustDesk 1.5.x 没有该消息，必须继续走键鼠映射。
+          const passthrough: boolean = this.gamepadPassthroughSupported();
           if (event.kind === 0 && (event.action === 0 || event.action === 1)) {
-            this.directGamepad.button(event.device, event.control, event.action === 0);
+            if (passthrough) this.directGamepad.button(event.device, event.control, event.action === 0);
+            else this.gamepadMapper?.button(event.device, event.control, event.action === 0);
           } else if (event.kind === 1) {
-            this.directGamepad.axis(event.device, event.control, event.x, event.y);
+            if (passthrough) this.directGamepad.axis(event.device, event.control, event.x, event.y);
+            else this.gamepadMapper?.axis(event.device, event.control, event.x, event.y);
           } else if (event.kind === 2) {
             this.directGamepad.releaseDevice(event.device);
+            this.gamepadMapper?.releaseDevice(event.device);
             this.gamepadKnownDevices = this.gamepadKnownDevices.filter((slot: number) => slot !== event.device);
             this.showFileToast('手柄已断开');
             RustDeskNapi.appendDiagnosticLog('gamepad', `device_removed slot=${event.device}`);
@@ -8316,9 +8335,26 @@ struct RemotePage {
     this.directGamepad.setFaceSwap(RustDeskNapi.getOption('gamepad-swap-face') === '1');
   }
 
+
+  // 手柄直通需要被控端显式声明支持，否则退回既有键鼠映射。
+  gamepadPassthroughSupported(): boolean {
+    try {
+      const supported: boolean = RustDeskNapi.getPeerGamepadPassthrough() === 1;
+      if (!supported && !this.gamepadPassthroughFallbackLogged && this.physicalGamepadEnabled) {
+        this.gamepadPassthroughFallbackLogged = true;
+        RustDeskNapi.appendDiagnosticLog('gamepad', 'passthrough_unsupported fallback=keymap');
+        this.showFileToast('被控端不支持手柄直通，已改用键鼠映射');
+      }
+      return supported;
+    } catch (_e) {
+      return false;
+    }
+  }
+
   gamepadVirtualButton(code: number, down: boolean): void {
     if (down && (!this.gamepadCanForward() || !this.gameScreenCoexistFits || !this.gamepadFloatingControlsPlan().fits)) return;
-    this.directGamepad.button(-1, code, down);
+    if (this.gamepadPassthroughSupported()) this.directGamepad.button(-1, code, down);
+    else this.gamepadMapper?.button(-1, code, down);
   }
 
   gameScreenButton(id: number, target: string, down: boolean): void {
@@ -8488,7 +8524,8 @@ struct RemotePage {
 
   gamepadVirtualAxis(axis: number, x: number, y: number): void {
     if (!this.gamepadCanForward() || !this.gameScreenCoexistFits || !this.gamepadFloatingControlsPlan().fits) { x = 0; y = 0; }
-    this.directGamepad.axis(-1, axis, x, y);
+    if (this.gamepadPassthroughSupported()) this.directGamepad.axis(-1, axis, x, y);
+    else this.gamepadMapper?.axis(-1, axis, x, y);
   }
 
   sendGamepadTarget(target: string, down: boolean): void {
@@ -8586,7 +8623,8 @@ struct RemotePage {
     this.gameModePolicy.reset();
     this.gameModeAppliedFps = 0;
     this.gameModeRetryAfter = 0;
-    if (!enabled && this.gameModeEnabled) {
+    if (this.gameModeEnabled) {
+      // 开关优先级后立即重新下发游戏菜单帧率，避免回落到已保存的自定义帧率
       this.gameModeAppliedFps = RustDeskNapi.setGameFps(this.gameModePolicy.fps()) === 0 ? this.gameModePolicy.fps() : 0;
     }
     let saved: boolean = this.peerPreferences?.set('high-performance-priority', enabled ? '1' : '0') ?? false;
@@ -9644,6 +9682,7 @@ struct RemotePage {
   }
 
   cancelActiveTouchGesture(): void {
+    if (this.viewportPanActive) this.touchSequenceDraining = true;
     this.remoteWheel.reset();
     this.touchpadFinalMovePending = false;
     this.discardViewportPanFrame();
@@ -9667,6 +9706,7 @@ struct RemotePage {
     this.touchpadDragCandidate = false;
     this.ignoreTouchUntilNextDown = false;
     this.viewportPanActive = false;
+    this.viewportPanTap = undefined;
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.endLocalPointerGesture();
@@ -9745,7 +9785,7 @@ struct RemotePage {
 
     if (event.touches.length <= 0) {
       if (this.isPanMode || (this.showVirtualMouse && this.isHandheldDevice())) {
-        this.finishViewportPan();
+        this.handleViewportPan(event);
       } else {
         this.finishSingleTouch(event.type === TouchType.Cancel);
       }
@@ -11388,6 +11428,27 @@ struct RemotePage {
   }
 
   handleViewportPan(event: TouchEvent): void {
+    if (event.type === TouchType.Up) {
+      const tap = this.viewportPanTap;
+      const finger = tap ? (event.changedTouches.find((point: TouchObject) => point.id === tap.id) ??
+        event.touches.find((point: TouchObject) => point.id === tap.id)) : undefined;
+      const wasActive = this.viewportPanActive;
+      this.finishViewportPan();
+      if (wasActive && tap && finger && this.canTapDuringViewportPan() &&
+        Date.now() - tap.time <= VIEWPORT_PAN_TAP_MAX_MS) {
+        const touch = this.touchGesturePoint(finger);
+        if (Math.hypot(touch.x - tap.x, touch.y - tap.y) < TOUCH_TAP_SLOP &&
+          Number.isFinite(finger.x) && Number.isFinite(finger.y) && finger.x >= 0 && finger.y >= 0 &&
+          finger.x < this.getDisplayWidth() && finger.y < this.getDisplayHeight()) {
+          this.beginLocalPointerGesture();
+          this.requestRemoteInputFocus();
+          const remote = this.updatePointerFromLocal(finger.x, finger.y);
+          this.sendLeftClick(remote.x, remote.y);
+          this.endLocalPointerGesture();
+        }
+      }
+      return;
+    }
     if (event.touches.length <= 0) {
       this.finishViewportPan();
       return;
@@ -11402,11 +11463,23 @@ struct RemotePage {
       this.discardViewportPanFrame();
       this.viewportPanLastX = touch.x;
       this.viewportPanLastY = touch.y;
+      this.viewportPanTap = this.canTapDuringViewportPan() ?
+        { id: event.touches[0].id, x: touch.x, y: touch.y, time: Date.now() } : undefined;
       RustDeskNapi.appendDiagnosticLog('gesture',
         `viewport_pan_begin zoom=${this.zoomScale.toFixed(2)} gain=${VIEWPORT_PAN_SPEED} distance_space=window_vp`);
       return;
     }
     if (event.type === TouchType.Move && this.viewportPanActive) {
+      if (this.viewportPanTap) {
+        if (event.touches[0].id !== this.viewportPanTap.id) {
+          this.finishViewportPan();
+          return;
+        }
+        if (Math.hypot(touch.x - this.viewportPanTap.x, touch.y - this.viewportPanTap.y) < TOUCH_TAP_SLOP) return;
+        // Once a stroke pans the canvas, it can never become a click on Up.
+        // The first pan frame uses all the motion since Down.
+        this.viewportPanTap = undefined;
+      }
       let deltaX: number = (touch.x - this.viewportPanLastX) * VIEWPORT_PAN_SPEED;
       let deltaY: number = (touch.y - this.viewportPanLastY) * VIEWPORT_PAN_SPEED;
       this.viewportPanLastX = touch.x;
@@ -11414,15 +11487,22 @@ struct RemotePage {
       this.queueViewportPanFrame(deltaX, deltaY);
       return;
     }
-    if (event.type === TouchType.Up || event.type === TouchType.Cancel) {
+    if (event.type === TouchType.Cancel) {
       this.finishViewportPan();
     }
+  }
+
+  canTapDuringViewportPan(): boolean {
+    return this.isPanMode && this.inputMode === INPUT_MODE_TOUCH && !this.showVirtualMouse &&
+      !this.relativeMouseEnabled && this.remotePageVisible && this.connectionStatus === ConnectionStatus.CONNECTED &&
+      this.remoteWidth > 0 && this.remoteHeight > 0;
   }
 
   finishViewportPan(): void {
     const wasActive: boolean = this.viewportPanActive;
     this.flushViewportPanFrame();
     this.viewportPanActive = false;
+    this.viewportPanTap = undefined;
     this.viewportPanLastX = 0;
     this.viewportPanLastY = 0;
     this.clampViewportOffset();

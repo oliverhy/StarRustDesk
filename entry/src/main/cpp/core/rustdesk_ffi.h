@@ -30,6 +30,7 @@ int rust_get_game_mode(void);
 int rust_set_prefer_h265(int enable, int apply_live);
 int rust_set_codec_preference(int codec);
 int rust_get_peer_codec_caps(void);
+int rust_get_peer_gamepad_passthrough(void);
 int rust_get_prefer_h265(void);
 int rust_set_stream_quality(int percent, int apply_live);
 int rust_set_audio_sample_rate(int rate);

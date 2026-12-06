@@ -57,14 +57,17 @@ impl PerformanceConfig {
     // The existing public-relay and background policies always remain in force.
     pub fn for_session_with_priority(self, game: bool, game_fps: i32, priority: bool,
         background: bool, public_relay: bool) -> Self {
+        // 游戏模式下“游戏菜单选中的帧率”永远优先于已保存的自定义帧率；
+        // 高性能优先只提升画质目标，不能把手动选的 20 FPS 又拉回 90。
         let selected = if priority && self.custom_quality > 0 {
-            self
+            if game && game_fps > 0 { Self { fps: game_fps.clamp(5, 200), ..self } } else { self }
         } else if priority {
             // 游戏模式下由游戏菜单的帧率说了算，优先级只做兜底提升
-            Self { fps: if game { game_fps.clamp(5, 200) } else { self.fps.max(60) },
+            Self { fps: if game && game_fps > 0 { game_fps.clamp(5, 200) } else if game { self.fps } else { self.fps.max(60) },
                 quality: ImageQuality::NotSet, custom_quality: 100 }
         } else if game {
-            Self { fps: game_fps.clamp(5, 200), quality: ImageQuality::Low, custom_quality: 0 }
+            let fps = if game_fps > 0 { game_fps.clamp(5, 200) } else { self.fps };
+            Self { fps, quality: ImageQuality::Low, custom_quality: 0 }
         } else {
             self
         };
@@ -139,6 +142,11 @@ mod tests {
         assert_eq!((relay.fps, relay.custom_quality), (30, 50));
         let background = custom.for_session_with_priority(true, 20, true, true, false);
         assert_eq!((background.fps, background.custom_quality), (2, 0));
+        let no_custom = PerformanceConfig::from_preset("smooth");
+        let game_selected = no_custom.for_session_with_priority(true, 20, true, false, false);
+        assert_eq!(game_selected.fps, 20);
+        let auto_fps = custom.for_session_with_priority(true, 0, true, false, false);
+        assert_eq!(auto_fps.fps, 90);
         let standard = PerformanceConfig::from_preset("smooth");
         let requested = standard.for_session_with_priority(false, 60, true, false, false);
         assert_eq!((requested.fps, requested.custom_quality), (60, 100));

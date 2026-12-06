@@ -48,6 +48,9 @@ class PadState {
   rightY: number = 0;
   leftTrigger: number = 0;
   rightTrigger: number = 0;
+  // 每个手柄的扳机静置基准，用来识别“松开但仍上报 128/255”的机型
+  leftRest: number = Number.NaN;
+  rightRest: number = Number.NaN;
 
   reset(): void {
     this.buttons = 0;
@@ -66,17 +69,27 @@ function toWire(value: number): number {
 }
 
 function toTrigger(value: number): number {
-  // GameControllerKit reports trigger travel as -1 released .. 1 pressed.
-  const normalized: number = (value + 1) / 2;
-  const scaled: number = Math.round(normalized * 255);
-  return scaled > 255 ? 255 : (scaled < 0 ? 0 : scaled);
+  // 扳机静置值各机型不一致：有的给 -1、有的给 0，还有的直接给 0..255 原始值。
+  // 统一按“0 = 松开、255 = 按到底”归一化，静置时必须回到 0，
+  // 不能出现松开还在 128（中点）或 255（满值）的情况。
+  if (!Number.isFinite(value)) return 0;
+  if (value <= 0) return 0;
+  if (value <= 1) return Math.round(value * 255);
+  const raw: number = Math.round(value);
+  return raw >= 255 ? 255 : raw;
 }
+
+const TRIGGER_REST_TOLERANCE: number = 6;
 
 export class DirectGamepad {
   private pads: Map<number, PadState> = new Map<number, PadState>();
   // 自定义键位：按键码 -> XInput 位（来自虚拟手柄布局）
   private overrides: Map<number, number> = new Map<number, number>();
   private sent: Map<number, string> = new Map<number, string>();
+  // 实体手柄按接入顺序分配独立槽位，避免两只手柄抢同一个 pad
+  private slots: Map<number, number> = new Map<number, number>();
+  private static readonly PHYSICAL_SLOTS: number = 3;
+  private static readonly VIRTUAL_SLOT: number = 3;
   private faceSwap: boolean = false;
 
   setBitOverrides(overrides: Map<number, number>): void {
@@ -135,9 +148,13 @@ export class DirectGamepad {
     } else if (control === AXIS_RIGHT_STICK) {
       state.rightX = toWire(x); state.rightY = toWire(y);
     } else if (control === AXIS_LEFT_TRIGGER) {
-      state.leftTrigger = toTrigger(Math.max(0, x));
+      if (Number.isNaN(state.leftRest)) state.leftRest = x;
+      const value: number = Math.abs(x - state.leftRest) <= TRIGGER_REST_TOLERANCE ? 0 : toTrigger(x);
+      state.leftTrigger = value;
     } else if (control === AXIS_RIGHT_TRIGGER) {
-      state.rightTrigger = toTrigger(Math.max(0, x));
+      if (Number.isNaN(state.rightRest)) state.rightRest = x;
+      const value: number = Math.abs(x - state.rightRest) <= TRIGGER_REST_TOLERANCE ? 0 : toTrigger(x);
+      state.rightTrigger = value;
     } else if (control === AXIS_DPAD) {
       let buttons: number = state.buttons & ~(GP_DPAD_UP | GP_DPAD_DOWN | GP_DPAD_LEFT | GP_DPAD_RIGHT);
       if (y < -DPAD_THRESHOLD) buttons |= GP_DPAD_UP;
@@ -151,14 +168,28 @@ export class DirectGamepad {
     this.flushDevice(device);
   }
 
+  private slotFor(device: number): number {
+    if (device < 0) return DirectGamepad.VIRTUAL_SLOT;
+    let slot: number | undefined = this.slots.get(device);
+    if (slot === undefined) {
+      const used: Set<number> = new Set<number>();
+      this.slots.forEach((value: number) => { used.add(value); });
+      let candidate: number = 0;
+      while (candidate < DirectGamepad.PHYSICAL_SLOTS && used.has(candidate)) candidate++;
+      slot = candidate < DirectGamepad.PHYSICAL_SLOTS ? candidate : 2;
+      this.slots.set(device, slot);
+    }
+    return slot;
+  }
+
   private flushDevice(device: number): void {
     const state: PadState | undefined = this.pads.get(device);
     if (state === undefined) return;
     const key: string = state.key();
     if (this.sent.get(device) === key) return;
     this.sent.set(device, key);
-    // 物理手柄占用 pad 0，屏幕虚拟手柄占用 pad 1
-    const padIndex: number = device >= 0 ? 0 : 1;
+    // 实体手柄各占一个独立槽位（0..2），屏幕虚拟手柄固定用 3 号槽
+    const padIndex: number = this.slotFor(device);
     RustDeskNapi.sendGamepadEvent(padIndex, state.buttons, state.leftX, state.leftY,
       state.rightX, state.rightY, state.leftTrigger, state.rightTrigger, 1);
   }
@@ -169,14 +200,18 @@ export class DirectGamepad {
     state.reset();
     this.pads.delete(device);
     this.sent.delete(device);
-    RustDeskNapi.sendGamepadEvent(device >= 0 ? 0 : 1, 0, 0, 0, 0, 0, 0, 0, 0);
+    const padIndex: number = this.slotFor(device);
+    this.slots.delete(device);
+    RustDeskNapi.sendGamepadEvent(padIndex, 0, 0, 0, 0, 0, 0, 0, 0);
   }
 
   releaseAll(): void {
     if (this.pads.size === 0) return;
     this.pads.clear();
     this.sent.clear();
-    RustDeskNapi.sendGamepadEvent(0, 0, 0, 0, 0, 0, 0, 0, 0);
-    RustDeskNapi.sendGamepadEvent(1, 0, 0, 0, 0, 0, 0, 0, 0);
+    this.slots.clear();
+    for (let slot: number = 0; slot <= DirectGamepad.VIRTUAL_SLOT; slot++) {
+      RustDeskNapi.sendGamepadEvent(slot, 0, 0, 0, 0, 0, 0, 0, 0);
+    }
   }
 }
