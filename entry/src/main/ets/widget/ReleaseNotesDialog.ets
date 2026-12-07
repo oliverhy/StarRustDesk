@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.15'
-export const RELEASE_NOTES_BUILD: string = '2000015'
+export const RELEASE_NOTES_VERSION: string = '2.0.16'
+export const RELEASE_NOTES_BUILD: string = '2000016'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,12 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.0.16（2000016）· 剪贴板与文件复制粘贴', [
+            '鸿蒙 PC 粘贴文字前先同步本机剪贴板，减少粘贴到旧内容。',
+            '新增文件剪贴板，可复制文件和文件夹，兼容新旧版本的 Windows RustDesk。',
+            '文件按块传输，不再固定限制为 512 MiB；取回前检查剩余空间，支持查看进度和取消。',
+            '远端文件复制到鸿蒙 PC 时，先在「控 → 输入」中选择「取回远端剪贴板文件」。'
+          ])
           this.buildSection('2.0.15（2000015）· 分屏与触摸修复', [
             '下方触控板右上角新增关闭按钮，一键退出分屏并恢复原画面，无需断开远控。',
             '修复触摸模式开启「移动画面」后无法点击的问题。轻点可点击远端，拖动只移动画面，不误触。'

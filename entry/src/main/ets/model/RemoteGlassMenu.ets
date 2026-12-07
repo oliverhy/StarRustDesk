@@ -19,6 +19,11 @@ export class RemoteGlassMenuState {
   inputMode: string = 'mouse';
   virtualMouse: boolean = false;
   clipboard: boolean = false;
+  fileClipboardSupported: boolean = false;
+  fileClipboardEnabled: boolean = false;
+  fileClipboardOffer: boolean = false;
+  fileClipboardPhase: string = 'idle';
+  fileClipboardPercent: number = 0;
   pan: boolean = false;
   edgePan: boolean = false;
   splitKeyboard: boolean = false;

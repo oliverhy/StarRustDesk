@@ -17,6 +17,11 @@
 退出分屏	Exit split view
 ‹ 触控板	‹ Trackpad
 上画面下键盘	Picture above keyboard
+2.0.16（2000016）· 剪贴板与文件复制粘贴	2.0.16 (2000016) · Clipboard and file copy/paste
+鸿蒙 PC 粘贴文字前先同步本机剪贴板，减少粘贴到旧内容。	On HarmonyOS PC, the local clipboard syncs before a text paste to reduce stale pastes.
+新增文件剪贴板，可复制文件和文件夹，兼容新旧版本的 Windows RustDesk。	Added a file clipboard for files and folders, with support for current and older Windows RustDesk versions.
+文件按块传输，不再固定限制为 512 MiB；取回前检查剩余空间，支持查看进度和取消。	Files transfer in chunks without a fixed 512 MiB limit. Retrieval checks free space and supports progress and cancellation.
+远端文件复制到鸿蒙 PC 时，先在「控 → 输入」中选择「取回远端剪贴板文件」。	To copy remote files to HarmonyOS PC, first select Retrieve Remote Clipboard Files under Control → Input.
 2.0.15（2000015）· 分屏与触摸修复	2.0.15 (2000015) · Split view and touch fixes
 下方触控板右上角新增关闭按钮，一键退出分屏并恢复原画面，无需断开远控。	The lower trackpad has a close button in its top-right corner. It exits split view and restores the remote picture without disconnecting.
 修复触摸模式开启「移动画面」后无法点击的问题。轻点可点击远端，拖动只移动画面，不误触。	Fixed taps not reaching the remote device while Move view was enabled in Touch mode. Tap to click; drag to move the picture without clicking.

@@ -352,6 +352,9 @@ export struct RemoteGlassMenu {
           })
       }.width('100%').padding({ top: 4, bottom: 4 })
     }
+    if (this.state.desktop && this.state.clipboard && !this.state.explicitActions) {
+      this.fileClipboardSection()
+    }
     if (!this.state.explicitActions) {
       this.divider()
       this.action('gestureHelp')
@@ -362,6 +365,55 @@ export struct RemoteGlassMenu {
       this.divider()
       ForEach(this.state.inputTools, (key: string) => { this.action(key) }, (key: string) => key)
     }
+  }
+
+  @Builder
+  fileClipboardSection() {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        Text(translate('文件剪贴板', this.language)).fontFamily(Style.FONT).fontSize(13)
+          .fontColor(this.textColor()).layoutWeight(1)
+        Toggle({ type: ToggleType.Switch, isOn: this.state.fileClipboardEnabled })
+          .enabled(this.state.fileClipboardSupported || this.state.fileClipboardEnabled)
+          .selectedColor(this.blue()).onChange(() => this.onAction('file-clipboard-toggle'))
+      }.width('100%')
+      if (this.state.fileClipboardEnabled) {
+        Text(translate('本机复制文件或文件夹后，在远端粘贴。系统限制读取时在下方授权。', this.language))
+          .fontFamily(Style.FONT).fontSize(12).fontColor(this.textColor()).width('100%')
+        PasteButton({ text: PasteDescription.PASTE, buttonType: ButtonType.Capsule })
+          .fontSize(13).fontColor(this.blue()).backgroundColor(this.keyColor()).borderRadius(7)
+          .width('100%').constraintSize({ minHeight: Math.max(40, this.metrics.rowHeight) })
+          .id('glass-file-clipboard-paste')
+          .onClick((_event: ClickEvent, result: PasteButtonOnClickResult) => {
+            this.onAction(result === PasteButtonOnClickResult.SUCCESS ?
+              'file-clipboard-paste-authorized' : 'file-clipboard-paste-denied')
+          })
+        if (this.state.fileClipboardPhase === 'preparing') {
+          this.fileClipboardButton('file-clipboard-cancel', '正在核对文件 · 点击取消')
+        } else if (this.state.fileClipboardPhase === 'receiving') {
+          this.fileClipboardButton('file-clipboard-cancel', '取消取回 · ' + this.state.fileClipboardPercent + '%')
+        } else if (this.state.fileClipboardPhase === 'ready') {
+          this.fileClipboardButton('file-clipboard-copy', '复制取回的文件到本机')
+          if (this.state.fileClipboardOffer) this.fileClipboardButton('file-clipboard-receive', '取回远端剪贴板文件')
+        } else if (this.state.fileClipboardOffer) {
+          this.fileClipboardButton('file-clipboard-receive', '取回远端剪贴板文件')
+        } else {
+          Text(translate('在远端文件管理器复制文件后，可在这里取回。', this.language))
+            .fontFamily(Style.FONT).fontSize(12).fontColor(this.textColor()).width('100%')
+        }
+      } else if (!this.state.fileClipboardSupported) {
+        Text(translate('当前连接不支持，请使用「更多」里的文件传输。', this.language))
+          .fontFamily(Style.FONT).fontSize(12).fontColor(this.textColor()).width('100%')
+      }
+    }.width('100%').padding({ top: 4, bottom: 6 })
+  }
+
+  @Builder
+  fileClipboardButton(action: string, label: string) {
+    Button(translate(label, this.language))
+      .fontFamily(Style.FONT).fontSize(13).fontColor(this.blue()).backgroundColor(this.keyColor()).borderRadius(7)
+      .width('100%').constraintSize({ minHeight: Math.max(36, this.metrics.rowHeight) })
+      .onClick(() => this.onAction(action))
   }
 
   @Builder

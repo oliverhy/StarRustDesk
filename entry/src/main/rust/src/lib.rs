@@ -9,6 +9,7 @@ mod input_compat;
 mod input_diagnostics;
 mod session_health;
 mod file_transfer_state;
+mod file_clipboard;
 mod session_recovery;
 mod multi_display_routing;
 mod trusted_device;
@@ -124,6 +125,7 @@ static REMOTE_CURSOR_IMAGE_ID: AtomicU64 = AtomicU64::new(0);
 static REMOTE_CURSOR_IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static REMOTE_CURSOR_IMAGE_VALID: AtomicBool = AtomicBool::new(false);
 static REMOTE_CLIPBOARD_TEXT: Mutex<Option<String>> = Mutex::new(None);
+static FILE_CLIPBOARD: OnceLock<Mutex<file_clipboard::State>> = OnceLock::new();
 static REMOTE_DIRECTORY_RESULT: Mutex<String> = Mutex::new(String::new());
 static FILE_TRANSFER_STATUS: Mutex<String> = Mutex::new(String::new());
 static PEER_ONLINE_RESULT: Mutex<String> = Mutex::new(String::new());
@@ -3112,6 +3114,114 @@ pub extern "C" fn rust_take_remote_clipboard_text() -> *mut c_char {
     CString::new(text)
         .unwrap_or_else(|_| CString::new("").unwrap())
         .into_raw()
+}
+
+fn file_clipboard_state() -> &'static Mutex<file_clipboard::State> {
+    FILE_CLIPBOARD.get_or_init(|| Mutex::new(file_clipboard::State::default()))
+}
+
+fn can_exchange_file_clipboard(session: u64) -> bool {
+    SESSION_ID.load(Ordering::SeqCst) == session &&
+        CONNECTION_ACTIVE.load(Ordering::SeqCst) &&
+        PEER_E2EE.load(Ordering::SeqCst) &&
+        !FILE_ONLY_SESSION.load(Ordering::SeqCst)
+}
+
+fn queue_file_clipboard(session: u64, clip: hbb_common::message_proto::Cliprdr) -> bool {
+    if !can_exchange_file_clipboard(session) { return false; }
+    let mut msg = PeerMessage::new();
+    msg.set_cliprdr(clip);
+    enqueue_peer_message_for_session(session, msg).is_ok()
+}
+
+#[no_mangle]
+pub extern "C" fn rust_file_clipboard_status() -> *mut c_char {
+    let session = SESSION_ID.load(Ordering::SeqCst);
+    let mut state = file_clipboard_state().lock().unwrap_or_else(|e| e.into_inner());
+    state.scope(session);
+    let status = if can_exchange_file_clipboard(session) {
+        state.status()
+    } else {
+        let mut inactive = file_clipboard::State::default();
+        inactive.scope(session);
+        inactive.status()
+    };
+    CString::new(serde_json::to_string(&status).unwrap_or_default())
+        .map(CString::into_raw).unwrap_or(std::ptr::null_mut())
+}
+
+#[cfg(unix)]
+fn authorized_clipboard_sources(json: &str) -> Option<Vec<file_clipboard::Source>> {
+    use std::os::fd::FromRawFd;
+    #[derive(serde::Deserialize)]
+    struct AuthorizedFd { fd: i32, name: String }
+    let sources: Vec<AuthorizedFd> = serde_json::from_str(json).ok()?;
+    if sources.is_empty() || sources.len() > file_clipboard::MAX_ROOTS { return None; }
+    sources.into_iter().map(|source| {
+        if source.fd <= 2 { return None; }
+        // ArkTS retains each read-only handle returned by fileIo.open(uri)
+        // until this synchronous FFI call returns. No path from the peer is opened.
+        let fd = unsafe { libc::fcntl(source.fd, libc::F_DUPFD_CLOEXEC, 3) };
+        if fd < 0 { return None; }
+        Some(file_clipboard::Source { file: unsafe { std::fs::File::from_raw_fd(fd) }, name: source.name })
+    }).collect()
+}
+
+#[cfg(not(unix))]
+fn authorized_clipboard_sources(_: &str) -> Option<Vec<file_clipboard::Source>> { None }
+
+#[no_mangle]
+pub extern "C" fn rust_file_clipboard_command(command: i32, session: u64, payload: *const c_char) -> i32 {
+    let mut state = file_clipboard_state().lock().unwrap_or_else(|e| e.into_inner());
+    if session == 0 || SESSION_ID.load(Ordering::SeqCst) != session { return -1; }
+    state.scope(session);
+    match command {
+        0 => { state.disable(); return 0; }
+        4 => { state.cancel(); return 0; }
+        5 => { state.revoke_offer(); return 0; }
+        _ => {}
+    }
+    if !can_exchange_file_clipboard(session) { return -1; }
+    let input_limit = if command == 2 { 1024 * 1024 } else { 16384 };
+    let input = if payload.is_null() { "" } else {
+        match unsafe { CStr::from_ptr(payload) }.to_str() {
+            Ok(input) if input.len() <= input_limit => input,
+            _ => return -2,
+        }
+    };
+    if command == 2 {
+        let Some(sources) = authorized_clipboard_sources(input) else { return -2 };
+        let Some(token) = state.begin_prepare_offer() else { return -3 };
+        // Snapshot the authorized descriptors now while ArkTS still holds them.
+        // Enumerating a large tree is filesystem work, never a UI-thread task.
+        let worker = std::thread::Builder::new().name("clipboard-manifest".into()).spawn(move || {
+            let prepared = file_clipboard::prepare_sources(sources, &token);
+            let Ok(mut state) = file_clipboard_state().lock() else { return };
+            if !can_exchange_file_clipboard(session) { return; }
+            state.scope(session);
+            if let Some(message) = state.finish_prepare_offer(&token, prepared) {
+                if !queue_file_clipboard(session, message) { state.revoke_offer(); }
+            }
+        });
+        if worker.is_err() {
+            state.revoke_offer();
+            return -4;
+        }
+        emit_event("file-clipboard: operation=2 stage=preparing");
+        return 0;
+    }
+    let message = match command {
+        1 => state.enable(),
+        3 if !input.is_empty() => state.begin(std::path::Path::new(input)),
+        _ => return -2,
+    };
+    let Some(message) = message else { return -3; };
+    if !queue_file_clipboard(session, message) {
+        state.disable();
+        return -4;
+    }
+    emit_event(&format!("file-clipboard: operation={command} stage=queued"));
+    0
 }
 
 #[no_mangle]
@@ -6546,6 +6656,14 @@ async fn handle_peer_bytes(
                     }
                 }
                 Some(login_response::Union::PeerInfo(info)) => {
+                    let file_clipboard_capable = serde_json::from_str::<serde_json::Value>(&info.platform_additions)
+                        .ok().and_then(|v| v.get("has_file_clipboard").and_then(|v| v.as_bool()))
+                        == Some(true);
+                    if let Ok(mut state) = file_clipboard_state().lock() {
+                        if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                            state.peer(session_id, file_clipboard_capable, info.platform.eq_ignore_ascii_case("windows"));
+                        }
+                    }
                     let advertised_impls = serde_json::from_str::<serde_json::Value>(&info.platform_additions).ok()
                         .and_then(|additions| additions.get("supported_privacy_mode_impl").cloned());
                     let privacy_impl = advertised_impls.as_ref().and_then(|value| value.as_array())
@@ -6642,7 +6760,19 @@ async fn handle_peer_bytes(
             handle_remote_clipboards(multi_clipboards.clipboards);
             "multi_clipboards"
         }
-        Some(message::Union::Misc(misc_msg)) => handle_misc_message(misc_msg),
+        Some(message::Union::Cliprdr(clip)) => {
+            if can_exchange_file_clipboard(session_id) {
+                let response = tokio::task::spawn_blocking(move || {
+                    let mut state = file_clipboard_state().lock().ok()?;
+                    if !can_exchange_file_clipboard(session_id) { return None; }
+                    state.scope(session_id);
+                    state.incoming(clip)
+                }).await.ok().flatten();
+                if let Some(response) = response { queue_file_clipboard(session_id, response); }
+            }
+            "file_clipboard"
+        }
+        Some(message::Union::Misc(misc_msg)) => handle_misc_message(misc_msg, session_id),
         Some(message::Union::AudioFrame(frame)) => {
             handle_audio_frame(&frame.data);
             "audio_frame"
@@ -7061,9 +7191,17 @@ fn set_file_transfer_status_detail(
     }
 }
 
-fn handle_misc_message(misc_msg: Misc) -> &'static str {
+fn handle_misc_message(misc_msg: Misc, session_id: u64) -> &'static str {
     match misc_msg.union {
         Some(misc::Union::PermissionInfo(permission)) => {
+            let kind = permission.permission.value();
+            if matches!(kind, 2 | 4) && SESSION_ID.load(Ordering::SeqCst) == session_id {
+                if let Ok(mut state) = file_clipboard_state().lock() {
+                    if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                        state.permission(session_id, kind, permission.enabled);
+                    }
+                }
+            }
             if permission.permission.value() == 8 && !permission.enabled {
                 PRIVACY_REQUESTED.store(false, Ordering::SeqCst);
                 PEER_PRIVACY_SUPPORTED.store(false, Ordering::SeqCst);
@@ -7221,6 +7359,9 @@ fn handle_remote_clipboards(clipboards: Vec<Clipboard>) {
 fn clear_clipboard_state() {
     if let Ok(mut guard) = REMOTE_CLIPBOARD_TEXT.try_lock() {
         *guard = None;
+    }
+    if let Ok(mut state) = file_clipboard_state().lock() {
+        state.scope(SESSION_ID.load(Ordering::SeqCst));
     }
 }
 
@@ -7860,6 +8001,9 @@ fn mark_connection_lost(session_id: u64, reason: &str) {
     reset_display_state();
     clear_peer_message_sender_for_session(session_id);
     PEER_E2EE.store(false, Ordering::SeqCst);
+    if let Ok(mut state) = file_clipboard_state().lock() {
+        state.scope(SESSION_ID.load(Ordering::SeqCst));
+    }
     if let Ok(mut config) = CURRENT_CONNECTION_CONFIG.lock() { *config = None; }
     if let Ok(mut guard) = CONNECTION.try_lock() {
         *guard = None;

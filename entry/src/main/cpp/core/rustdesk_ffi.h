@@ -113,6 +113,8 @@ void rust_set_audio_callbacks(rust_audio_start_callback_t start_callback,
                               rust_audio_frame_callback_t frame_callback);
 char* rust_get_device_id(void);
 void rust_free_string(char* s);
+int rust_file_clipboard_command(int command, uint64_t session, const char* payload);
+char* rust_file_clipboard_status();
 
 #ifdef __cplusplus
 }

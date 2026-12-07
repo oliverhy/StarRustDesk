@@ -1194,6 +1194,13 @@ export class ConnectionService {
     return modifierMask
   }
 
+  static getClipboardShortcutModifiers(eventModifierMask?: number): number {
+    const mask: number = ConnectionService.getEffectiveKeyModifierMask(eventModifierMask) &
+      (ConnectionService.MODIFIER_CONTROL | ConnectionService.MODIFIER_ALT |
+        ConnectionService.MODIFIER_SHIFT | ConnectionService.MODIFIER_META)
+    return mask === ConnectionService.MODIFIER_CONTROL || mask === ConnectionService.MODIFIER_META ? mask : 0
+  }
+
   private static resetTransientInputState(): void {
     ConnectionService.hardwareKeyboardLayoutSwap = false
     ConnectionService.hardwareKeyboardBindings = []

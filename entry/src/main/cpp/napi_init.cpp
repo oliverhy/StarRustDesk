@@ -2096,6 +2096,37 @@ static napi_value TakeRemoteClipboardText(napi_env env, napi_callback_info info)
     return ret;
 }
 
+static napi_value FileClipboardCommand(napi_env env, napi_callback_info info) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr, nullptr, nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t command = -1;
+    int64_t session = 0;
+    int result = -2;
+    size_t length = 0;
+    if (argc == 3 && napi_get_value_int32(env, args[0], &command) == napi_ok &&
+        napi_get_value_int64(env, args[1], &session) == napi_ok && session > 0 &&
+        napi_get_value_string_utf8(env, args[2], nullptr, 0, &length) == napi_ok &&
+        length <= (command == 2 ? 1024U * 1024U : 16384U)) {
+        std::vector<char> payload(length + 1, 0);
+        if (napi_get_value_string_utf8(env, args[2], payload.data(), payload.size(), &length) == napi_ok &&
+            std::strlen(payload.data()) == length) {
+            result = rust_file_clipboard_command(command, static_cast<uint64_t>(session), payload.data());
+        }
+    }
+    napi_value value;
+    napi_create_int32(env, result, &value);
+    return value;
+}
+
+static napi_value FileClipboardStatus(napi_env env, napi_callback_info info) {
+    char* status = rust_file_clipboard_status();
+    napi_value value;
+    napi_create_string_utf8(env, status ? status : "{}", NAPI_AUTO_LENGTH, &value);
+    if (status) rust_free_string(status);
+    return value;
+}
+
 // ===== Options (Config Persistence) =====
 
 // Account token is kept only by the Rust session, never by Config::save().
@@ -3055,6 +3086,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getFileTransferStatus", nullptr, GetFileTransferStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cancelFileTransfer", nullptr, CancelFileTransfer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeRemoteClipboardText", nullptr, TakeRemoteClipboardText, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"fileClipboardCommand", nullptr, FileClipboardCommand, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"fileClipboardStatus", nullptr, FileClipboardStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setApiAccountContext", nullptr, SetApiAccountContext, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setOption", nullptr, SetOption, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setServerConfig", nullptr, SetServerConfig, nullptr, nullptr, nullptr, napi_default, nullptr},

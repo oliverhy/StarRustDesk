@@ -15,31 +15,40 @@ function method(name) {
 }
 const names = ['startClipboardSync', 'stopClipboardSync', 'pauseClipboardSync', 'ensureClipboardSyncRunning',
   'clipboardCanAccess', 'recordClipboardDiagnostic', 'requestClipboardPoll', 'scheduleClipboardPoll',
-  'syncClipboardFromUserPaste', 'pollClipboardSync'];
-let text, remote, results, sent, writes, logs, toasts, listener, timers, nextTimer, background, pendingRead, pendingWrite;
+  'syncClipboardFromUserPaste', 'pollClipboardSync', 'handlePcClipboardPasteKey', 'desktopPasteContextValid',
+  'readBeforeDesktopPaste', 'syncBeforeDesktopPaste', 'isCurrentFileClipboardOfferReady'];
+let text, remote, results, sent, writes, logs, toasts, listener, timers, nextTimer, background,
+  pendingRead, pendingWrite, sequence, wire, modifierMask, fileStatus, fileUris;
 const napi = {
   observeClipboardChanges(cb) { listener = cb; return true; },
   stopObservingClipboardChanges(cb) { assert.equal(cb, listener); listener = undefined; },
   takeRemoteClipboardText() { const value = remote; remote = ''; return value; },
   getInputCapabilities() { return 0; },
+  getClipboardChangeCount() { return sequence; },
+  getFileClipboardStatus() { return fileStatus; },
   getClipboardTextForSyncAsync() {
     if (pendingRead) return pendingRead.promise;
     if (results.length) return Promise.resolve(results.shift());
-    return Promise.resolve({ text, failed: false, code: 0 });
+    return Promise.resolve({ text, failed: false, code: 0, containsFiles: fileUris.length > 0, fileUris });
   },
   async setClipboardTextAsync(value) {
     writes.push(value);
     if (pendingWrite) { const result = await pendingWrite.promise; if (result !== 0) return result; }
     text = value;
+    fileUris = [];
+    sequence++;
     if (listener) listener();
     return 0;
   },
-  sendClipboardText(value) { sent.push(value); return napi.sendResults.length ? napi.sendResults.shift() : 0; },
+  sendClipboardText(value) { sent.push(value); wire.push(['text', value]);
+    return napi.sendResults.length ? napi.sendResults.shift() : 0; },
+  sendPhysicalKeyEvent(...args) { wire.push(['key', ...args]); return 0; },
   sendResults: [],
   appendDiagnosticLog(category, state) { logs.push([category, state]); },
 };
 const context = vm.createContext({
   ConnectionStatus: { CONNECTED: 2 }, RustDeskNapi: napi,
+  ConnectionService: { getClipboardShortcutModifiers: mask => mask ?? modifierMask },
   RemoteSessionBackgroundTask: { isAppBackground: () => background },
   setTimeout: (fn, delay) => { const id = ++nextTimer; timers.set(id, { fn, delay }); return id; },
   clearTimeout: id => timers.delete(id),
@@ -53,11 +62,19 @@ function deferred() {
 function create() {
   text = ''; remote = ''; results = []; sent = []; writes = []; logs = []; toasts = []; listener = undefined;
   timers = new Map(); nextTimer = 0; background = false; pendingRead = undefined; pendingWrite = undefined;
+  sequence = 0; wire = []; modifierMask = 1; fileStatus = { session: 1, enabled: false, outgoing: 'idle' }; fileUris = [];
   napi.sendResults = [];
   const p = Object.assign(new context.Page(), {
     remotePageVisible: true, isLeavingAfterDisconnect: false, clipboardSyncEnabled: true,
     connectionStatus: 2, desktopWindowActive: true, clipboardTimer: -1, clipboardPolling: false,
     clipboardGeneration: 0, clipboardChangeRevision: 0, clipboardPollRequested: false,
+    clipboardLastLocalSequence: -1, clipboardLastLocalWasFile: false, clipboardFileOfferSequence: -1,
+    clipboardPasteBusy: false, clipboardPasteKeyHeld: false, clipboardPasteReleaseAt: 0,
+    clipboardPasteReleaseSource: '', clipboardWriteInFlight: false, fileClipboardStatus: fileStatus,
+    offerLocalClipboardFiles: async (uris, _sequence, current) => {
+      if (!fileStatus.enabled || !current()) return false;
+      wire.push(['files', ...uris]); return true;
+    },
     clipboardPendingRemoteText: '', lastLocalClipboardText: '', clipboardBaselineInitialized: false,
     clipboardReadDiagnostic: '', clipboardWriteDiagnostic: '', clipboardSendDiagnostic: '',
     clipboardListener: undefined, clipboardObserverAttempted: false, waylandTextAllowed: true,
@@ -70,8 +87,52 @@ async function poll(p) {
   if (p.clipboardTimer !== -1) { timers.delete(p.clipboardTimer); p.clipboardTimer = -1; }
   await p.pollClipboardSync();
 }
-function copy(value) { text = value; if (listener) listener(); }
+function copy(value) { text = value; fileUris = []; sequence++; if (listener) listener(); }
 async function test(name, body) { await body(); console.log('PASS ' + name); }
+
+function clipboardApiHarness() {
+  const apiSource = read('entry/src/main/ets/service/RustDeskNapi.ets');
+  const methods = ['getClipboardTextForSyncAsync', 'isFileClipboardType', 'hasTypedFileClipboard',
+    'readUnifiedFileClipboard', 'setLocalFileClipboard', 'getPlainTextFromRecord', 'htmlToText'];
+  function staticMethod(name) {
+    const line = new RegExp('\\n  (?:private )?static (?:async )?' + name + '\\(').exec(apiSource);
+    assert(line, name);
+    return apiSource.slice(line.index, apiSource.indexOf('\n  }', line.index) + 4);
+  }
+  class ClipFile {
+    getType() { return 'general.file'; }
+  }
+  class ClipFolder extends ClipFile {
+    getType() { return 'general.folder'; }
+  }
+  class UnifiedData {
+    records = [];
+    properties = {};
+    addRecord(record) { this.records.push(record); }
+    getRecords() { return this.records; }
+  }
+  const state = { types: [], reads: 0, unifiedReads: 0, pasted: [], unified: [], writes: [] };
+  const systemPasteboard = {
+    hasDataType: type => state.types.includes(type),
+    async getData() {
+      state.reads++;
+      return { getRecordCount: () => state.pasted.length, getRecord: i => state.pasted[i] };
+    },
+    async getUnifiedData() {
+      state.unifiedReads++;
+      return { getRecords: () => state.unified };
+    },
+    async setUnifiedData(data) { state.writes.push(data); },
+  };
+  const ctx = vm.createContext({
+    systemPasteboard, MAX_FILE_CLIPBOARD_ROOTS: 512,
+    unifiedDataChannel: { File: ClipFile, Folder: ClipFolder, UnifiedData, ShareOptions: { CROSS_APP: 1 } },
+    fileUri: { getUriFromPath: path => 'file://app' + path },
+  });
+  vm.runInContext(ts.transpile('class RustDeskNapi {' +
+    methods.map(staticMethod).join('\n') + '} globalThis.Api = RustDeskNapi;'), ctx);
+  return { api: ctx.Api, state, ClipFile, ClipFolder };
+}
 
 (async () => {
   await test('same local value can be sent again after a remote copy', async () => {
@@ -167,5 +228,94 @@ async function test(name, body) { await body(); console.log('PASS ' + name); }
     assert(handler.includes("case 'clipboard-paste-authorized': this.syncClipboardFromUserPaste()"));
     assert(handler.includes("case 'clipboard-paste-denied': this.showFileToast"));
   });
-  console.log('14 clipboard regression groups passed');
+  await test('paste immediately after refocus queues the new text before exactly one key', async () => {
+    const p = create(); copy('old'); await poll(p); wire = [];
+    p.desktopWindowActive = false; copy('copied_in_other_app'); p.desktopWindowActive = true;
+    await p.syncBeforeDesktopPaste(8);
+    assert.deepEqual(wire, [['text', 'copied_in_other_app'], ['key', 25, 2, 8]]);
+    assert(!JSON.stringify(logs).includes('copied_in_other_app'));
+  });
+  await test('native and Ark paths consume duplicate paste down and up without reissuing the chord', async () => {
+    const p = create(); copy('new');
+    assert.equal(p.handlePcClipboardPasteKey(25, 0, 'native', 1), true);
+    assert.equal(p.handlePcClipboardPasteKey(25, 0, 'ark', 1), true);
+    assert.equal(p.handlePcClipboardPasteKey(25, 1, 'native', 0), true);
+    assert.equal(p.handlePcClipboardPasteKey(25, 1, 'ark', 0), true);
+    assert.equal(p.handlePcClipboardPasteKey(6, 0, 'ark', 1), false);
+    await new Promise(setImmediate);
+    assert.deepEqual(wire, [['text', 'new'], ['key', 25, 2, 1]]);
+  });
+  await test('changed clipboard, focus loss, suspension and read failures never paste stale text', async () => {
+    for (const reason of ['changed', 'focus', 'disconnect', 'native_session_replaced', 'denied']) {
+      const p = create(); copy('seed'); pendingRead = deferred();
+      const active = p.syncBeforeDesktopPaste(1);
+      if (reason === 'changed') copy('newer');
+      if (reason === 'focus') { p.desktopWindowActive = false; p.clipboardChangeRevision++; }
+      if (reason === 'disconnect') p.pauseClipboardSync();
+      if (reason === 'native_session_replaced') fileStatus.session++;
+      pendingRead.resolve({ text: 'stale', failed: reason === 'denied', code: 201 });
+      await active;
+      assert.deepEqual(wire, [], reason);
+      if (reason === 'denied') assert(toasts.some(s => s.includes('手动同步')));
+    }
+  });
+  await test('failed text enqueue does not send the paste hotkey and keeps retry possible', async () => {
+    const p = create(); copy('new'); napi.sendResults = [-2, 0];
+    await p.syncBeforeDesktopPaste(1);
+    assert.deepEqual(wire, [['text', 'new']]);
+    await p.syncBeforeDesktopPaste(1);
+    assert.deepEqual(wire, [['text', 'new'], ['text', 'new'], ['key', 25, 2, 1]]);
+  });
+  await test('unchanged synchronized text does not require another OS read', async () => {
+    const p = create(); copy('same'); await poll(p); wire = [];
+    results.push({ text: '', failed: true, code: 201 });
+    await p.syncBeforeDesktopPaste(1);
+    assert.deepEqual(wire, [['key', 25, 2, 1]]);
+    assert.equal(results.length, 1);
+  });
+  await test('file URI is not sent as text and only an explicit authorized paste offers it', async () => {
+    const p = create(); fileUris = ['file://docs/example']; sequence++;
+    await poll(p); assert.deepEqual(wire, []);
+    await p.syncBeforeDesktopPaste(1); assert.deepEqual(wire, []);
+    fileStatus.enabled = true;
+    await p.syncBeforeDesktopPaste(1);
+    assert.deepEqual(wire, [['files', 'file://docs/example'], ['key', 25, 2, 1]]);
+    assert(!JSON.stringify(logs).includes('file://docs/'));
+  });
+  await test('typed folder detection does not read payloads while polling', async () => {
+    const { api, state } = clipboardApiHarness();
+    state.types = ['general.folder'];
+    const result = await api.getClipboardTextForSyncAsync();
+    assert.equal(result.containsFiles, true);
+    assert.equal(result.fileUris.length, 0);
+    assert.equal(state.reads, 0);
+    assert.equal(state.unifiedReads, 0);
+  });
+  await test('authorized folder reads resolve complete local URI selections only', async () => {
+    const { api, state, ClipFolder, ClipFile } = clipboardApiHarness();
+    state.pasted = [{ uri: '', mimeType: 'general.folder' }];
+    const file = Object.assign(new ClipFile(), { uri: 'file://docs/safe.txt' });
+    const folder = Object.assign(new ClipFolder(), { folderUri: 'file://docs/folder' });
+    const unifiedUri = { getType: () => 'general.file-uri',
+      getValue: () => ({ oriUri: 'file://docs/typed' }) };
+    state.unified = [folder, file, unifiedUri];
+    const result = await api.getClipboardTextForSyncAsync(true);
+    assert.deepEqual(Array.from(result.fileUris), ['file://docs/folder', 'file://docs/safe.txt', 'file://docs/typed']);
+    assert.equal(state.unifiedReads, 1);
+    file.uri = 'content://unusable/item';
+    assert.equal((await api.getClipboardTextForSyncAsync(true)).fileUris.length, 0);
+  });
+  await test('received folders are published as one typed entry and stay on the local device', async () => {
+    const { api, state, ClipFolder, ClipFile } = clipboardApiHarness();
+    assert.deepEqual(Array.from(await api.setLocalFileClipboard(['/cache/a', '/cache/b'], ['/cache/a'])),
+      ['file://app/cache/a', 'file://app/cache/b']);
+    const [published] = state.writes;
+    assert(published.records[0] instanceof ClipFolder);
+    assert(published.records[1] instanceof ClipFile && !(published.records[1] instanceof ClipFolder));
+    assert.equal(published.properties.shareOptions, 1);
+    const oversized = Array.from({ length: 513 }, (_, i) => '/cache/item_' + i);
+    assert.equal((await api.setLocalFileClipboard(oversized, ['/cache/item_0'])).length, 0);
+    assert.equal(state.writes.length, 1);
+  });
+  console.log('23 clipboard regression groups passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

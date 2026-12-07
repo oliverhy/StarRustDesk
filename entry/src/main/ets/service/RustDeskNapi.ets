@@ -1,5 +1,7 @@
 import rustdeskNapi from 'libentry.so'
 import { pasteboard, deviceInfo, BusinessError } from '@kit.BasicServicesKit';
+import { fileUri } from '@kit.CoreFileKit';
+import { unifiedDataChannel, uniformDataStruct } from '@kit.ArkData';
 import { RELEASE_NOTES_VERSION, RELEASE_NOTES_BUILD } from '../widget/ReleaseNotesDialog'
 import type { AddressBookCredential } from './RustDeskApiService'
 
@@ -13,6 +15,40 @@ export interface ClipboardImportReadResult {
   text: string
   failed: boolean
   code: number
+}
+
+export interface ClipboardPasteReadResult extends ClipboardImportReadResult {
+  fileUris: string[];
+  containsFiles: boolean;
+}
+
+export const MAX_FILE_CLIPBOARD_ROOTS: number = pasteboard.MAX_RECORD_NUM;
+
+export class FileClipboardStatus {
+  session: number = 0;
+  supported: boolean = false;
+  enabled: boolean = false;
+  remoteOffer: boolean = false;
+  outgoing: string = 'idle';
+  phase: string = 'idle';
+  received: number = 0;
+  total: number = 0;
+  paths: string[] = [];
+  folders: string[] = [];
+}
+
+export enum FileClipboardCommand {
+  DISABLE = 0,
+  ENABLE = 1,
+  OFFER = 2,
+  RECEIVE = 3,
+  CANCEL = 4,
+  REVOKE_OFFER = 5
+}
+
+export interface FileClipboardHandle {
+  fd: number;
+  name: string;
 }
 
 const systemPasteboard: pasteboard.SystemPasteboard = pasteboard.getSystemPasteboard()
@@ -460,8 +496,155 @@ export class RustDeskNapi {
 
   // The remote synchronizer must distinguish an empty clipboard from a
   // permission/read failure, without logging or persisting clipboard contents.
-  static async getClipboardTextForSyncAsync(): Promise<ClipboardImportReadResult> {
-    return await RustDeskNapi.getClipboardTextForImportAsync()
+  static async getClipboardTextForSyncAsync(explicitFileRead: boolean = false): Promise<ClipboardPasteReadResult> {
+    try {
+      // A type-only check on ordinary focus/poll avoids invoking a deferred
+      // file provider when the platform exposes the file type directly.
+      const typedFiles: boolean = RustDeskNapi.hasTypedFileClipboard()
+      if (!explicitFileRead && typedFiles) {
+        return { text: '', fileUris: [], containsFiles: true, failed: false, code: 0 }
+      }
+      const data: pasteboard.PasteData = await systemPasteboard.getData()
+      const uris: string[] = []
+      let containsFiles: boolean = false
+      let unresolved: boolean = false
+      let text: string = ''
+      const count: number = data.getRecordCount()
+      for (let index = 0; index < count; index++) {
+        try {
+          const record: pasteboard.PasteDataRecord = data.getRecord(index)
+          const uri: string = record.uri ?? ''
+          if (uri.startsWith('file://') || RustDeskNapi.isFileClipboardType(record.mimeType)) {
+            containsFiles = true
+            if (uri.startsWith('file://')) {
+              if (!uris.includes(uri)) uris.push(uri)
+            } else {
+              unresolved = true
+            }
+          } else if (text.length === 0) {
+            text = RustDeskNapi.getPlainTextFromRecord(record)
+          }
+        } catch (_e) {}
+      }
+      const selected: string[] = explicitFileRead && (unresolved || (typedFiles && uris.length === 0)) ?
+        await RustDeskNapi.readUnifiedFileClipboard() : uris
+      return { text: containsFiles || typedFiles ? '' : text,
+        fileUris: selected.length <= MAX_FILE_CLIPBOARD_ROOTS ? selected : [],
+        containsFiles: containsFiles || typedFiles, failed: false, code: 0 }
+    } catch (error) {
+      const code = (error as BusinessError)?.code
+      return { text: '', fileUris: [], containsFiles: false, failed: true,
+        code: typeof code === 'number' && Number.isFinite(code) ? code : 0 }
+    }
+  }
+
+  private static isFileClipboardType(type: string): boolean {
+    return type === 'general.file-uri' || type === 'general.file' || type === 'general.folder'
+  }
+
+  private static hasTypedFileClipboard(): boolean {
+    try {
+      return systemPasteboard.hasDataType('general.file-uri') ||
+        systemPasteboard.hasDataType('general.file') || systemPasteboard.hasDataType('general.folder')
+    } catch (_e) {
+      return false
+    }
+  }
+
+  private static async readUnifiedFileClipboard(): Promise<string[]> {
+    try {
+      const data: unifiedDataChannel.UnifiedData = await systemPasteboard.getUnifiedData()
+      const result: string[] = []
+      for (const record of data.getRecords()) {
+        let uri: string = ''
+        const type: string = record.getType()
+        if (type === 'general.folder') {
+          const folder: unifiedDataChannel.Folder = record as unifiedDataChannel.Folder
+          uri = folder.folderUri || folder.uri || ''
+        } else if (type === 'general.file-uri') {
+          const value: unifiedDataChannel.ValueType = record.getValue()
+          if (typeof value === 'string') {
+            uri = value
+          } else if (value && typeof value === 'object') {
+            const data: uniformDataStruct.FileUri = value as uniformDataStruct.FileUri
+            if (typeof data.oriUri === 'string') uri = data.oriUri
+          }
+        } else if (record instanceof unifiedDataChannel.File) {
+          uri = (record as unifiedDataChannel.File).uri || ''
+        } else if (RustDeskNapi.isFileClipboardType(type)) {
+          return [] // Do not silently send only a subset of the selection.
+        } else {
+          continue
+        }
+        if (!uri.startsWith('file://')) return []
+        if (!result.includes(uri)) result.push(uri)
+      }
+      return result
+    } catch (_e) {
+      return []
+    }
+  }
+
+  static getClipboardChangeCount(): number {
+    try {
+      const count: number = systemPasteboard.getChangeCount()
+      return Number.isSafeInteger(count) && count >= 0 ? count : -1
+    } catch (_e) {
+      return -1
+    }
+  }
+
+  static fileClipboardCommand(command: FileClipboardCommand, data: string = '', session?: number): number {
+    const expected: number = session ?? RustDeskNapi.getFileClipboardStatus().session
+    if (!Number.isSafeInteger(expected) || expected <= 0) return -1
+    return rustdeskNapi.fileClipboardCommand(command, expected, data)
+  }
+
+  static getFileClipboardStatus(): FileClipboardStatus {
+    try {
+      const raw: string = rustdeskNapi.fileClipboardStatus()
+      return JSON.parse(raw) as FileClipboardStatus
+    } catch (_e) {
+      return new FileClipboardStatus()
+    }
+  }
+
+  static async setLocalFileClipboard(paths: string[], folders: string[] = []): Promise<string[]> {
+    if (paths.length === 0 || paths.length > MAX_FILE_CLIPBOARD_ROOTS) return []
+    try {
+      const uris: string[] = paths.map((path: string) => fileUri.getUriFromPath(path))
+      if (uris.some((uri: string) => !uri.startsWith('file://'))) return []
+      if (folders.length > 0) {
+        const data: unifiedDataChannel.UnifiedData = new unifiedDataChannel.UnifiedData()
+        for (let i: number = 0; i < paths.length; i++) {
+          if (folders.includes(paths[i])) {
+            const folder: unifiedDataChannel.Folder = new unifiedDataChannel.Folder()
+            folder.folderUri = uris[i]
+            data.addRecord(folder)
+          } else {
+            const file: unifiedDataChannel.File = new unifiedDataChannel.File()
+            file.uri = uris[i]
+            data.addRecord(file)
+          }
+        }
+        const property: unifiedDataChannel.UnifiedDataProperties = data.properties
+        property.shareOptions = unifiedDataChannel.ShareOptions.CROSS_APP
+        data.properties = property
+        await systemPasteboard.setUnifiedData(data)
+        return uris
+      }
+      const data: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_URI, uris[0])
+      for (let i: number = 1; i < uris.length; i++) {
+        data.addRecord(pasteboard.MIMETYPE_TEXT_URI, uris[i])
+      }
+      const property: pasteboard.PasteDataProperty = data.getProperty()
+      property.shareOption = pasteboard.ShareOption.LOCALDEVICE
+      data.setProperty(property)
+      await systemPasteboard.setData(data)
+      return uris
+    } catch (_e) {
+      return []
+    }
   }
 
   static observeClipboardChanges(callback: () => void): boolean {
