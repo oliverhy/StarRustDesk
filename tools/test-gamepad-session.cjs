@@ -18,7 +18,7 @@ const method = name => {
   return page.slice(start, page.indexOf('\n  }', start) + 4);
 };
 const names = ['loadGamepadPreferences', 'syncGameScreenKeys', 'gamepadCanForward', 'setGamepadEnabled', 'startGamepadPolling',
-  'stopGamepadPolling', 'gamepadVirtualButton', 'gameScreenButton', 'gamepadVirtualAxis', 'sendGamepadTarget', 'moveGamepadPointer'];
+  'stopGamepadPolling', 'reloadVirtualGamepadLayout', 'gamepadPassthroughSupported', 'syncGamepadPreferences', 'gamepadVirtualButton', 'gameScreenButton', 'gamepadVirtualAxis', 'sendGamepadTarget', 'moveGamepadPointer'];
 const timers = new Map(), calls = [], values = new Map(), logs = [], toasts = [];
 let nextTimer = 0, now = 1000, background = false, startResult = 0, pending = [];
 Object.assign(context, {
@@ -26,7 +26,9 @@ Object.assign(context, {
   RemoteSessionBackgroundTask: { isAppBackground: () => background },
   setTimeout: fn => { const id = ++nextTimer; timers.set(id, fn); return id; },
   clearTimeout: id => timers.delete(id),
-  RustDeskNapi: { startGamepadMonitor: () => { calls.push(['start']); return startResult; },
+  VirtualGamepadLayout: { load: () => ({ bits: {}, overrides: {} }), bitOverrides: () => ({}) },
+  RustDeskNapi: { getOption: () => '', getPeerGamepadPassthrough: () => 0, getGamepadInputStats: () => '',
+    startGamepadMonitor: () => { calls.push(['start']); return startResult; },
     stopGamepadMonitor: () => { calls.push(['stop']); }, takeGamepadEvents: () => { const out = pending; pending = []; return out; },
     appendDiagnosticLog: (...args) => logs.push(args) },
   ConnectionService: { sendPhysicalKeyEvent: (key, action) => calls.push(['key', key, action]),
@@ -34,7 +36,10 @@ Object.assign(context, {
     sendMouseEvent: (x, y, action) => calls.push(['mouse', x, y, action]) }
 });
 vm.runInNewContext(ts.transpile('class Page {' + names.map(method).join('\n') + '} exports.Page = Page;'), context);
-const pageObj = Object.assign(new context.exports.Page(), { remotePageVisible: true, fileOnly: false, connectionStatus: 2,
+const pageObj = Object.assign(new context.exports.Page(), {
+  directGamepad: { setBitOverrides() {}, setFaceSwap() {}, button() {}, axis() {}, releaseDevice() {}, releaseAll() {} },
+  gamepadKnownDevices: [], gamepadMonitorUnsupported: false, gamepadPassthroughFallbackLogged: false, gamepadPrefSyncAt: 0, gamepadStatsAt: 0, motionAssistActive: false, stopMotionAssist() {}, startMotionAssist() {},
+  remotePageVisible: true, fileOnly: false, connectionStatus: 2,
   desktopWindowActive: true, pipSurfaceOwned: false, controlMenu: '', displaySwitchActive: false, showKeyboardPanel: false,
   showGestureHelp: false, showRemoteFileBrowser: false, showCommunicationPanel: false, showToolbarOrderEditor: false,
   showMobileActions: false, disconnectConfirmationVisible: false, showGamepadMappingDialog: false, showKeyboardMappingDialog: false,
@@ -47,14 +52,16 @@ const pageObj = Object.assign(new context.exports.Page(), { remotePageVisible: t
 });
 const fire = () => { const [id, fn] = timers.entries().next().value; timers.delete(id); now += 16; fn(); };
 pageObj.loadGamepadPreferences();
-assert.equal(pageObj.physicalGamepadEnabled, false); assert.equal(pageObj.virtualGamepadEnabled, false);
-assert.equal(timers.size, 0, 'nothing monitors input by default');
+assert.equal(pageObj.physicalGamepadEnabled, true, 'physical gamepad forwards by default');
+assert.equal(pageObj.virtualGamepadEnabled, false);
+assert.equal(timers.size, 1, 'the physical monitor starts with the session');
 pageObj.setGamepadEnabled('physical', true);
 pending = [{ kind: 0, device: 1, control: 2301, action: 0, x: 0, y: 0 }];
 fire();
 assert.deepEqual(calls.slice(-2), [['start'], ['key', 44, 0]]);
 background = true; fire();
-assert.deepEqual(calls.slice(-2), [['key', 44, 1], ['stop']], 'background releases before stopping monitor');
+assert.deepEqual(calls.slice(-1), [['key', 44, 1]], 'background releases held keys');
+assert(!calls.some(call => call[0] === 'stop'), 'the monitor stays loaded while backgrounded');
 pending = [{ kind: 0, device: 1, control: 2302, action: 0, x: 0, y: 0 }];
 fire();
 assert(!calls.some(call => call[0] === 'key' && call[1] === 6 && call[2] === 0), 'no background forwarding');

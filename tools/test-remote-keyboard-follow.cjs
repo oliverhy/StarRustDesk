@@ -55,6 +55,7 @@ const context = vm.createContext({ exports: {},
   RemoteDisplayPolicy: { getMainWindow: () => windows.get('main') },
   RustDeskNapi: { appendDiagnosticLog: (category, message) => logs.push([category, message]) },
   TextInput: () => attributes, Date: { now: () => now },
+  KEYBOARD_CAPTURE_SENTINEL: '1111111111111111111111111111111111111111111111111111111111111111',
   setTimeout: schedule, clearTimeout: id => timers.delete(id),
 });
 vm.runInContext(ts.transpile(fs.readFileSync(path.join(root, 'entry/src/main/ets/utils/TouchMouseFollow.ets'), 'utf8')), context);
@@ -64,7 +65,7 @@ const names = ['isHandheldDevice', 'shouldFollowTouchMouse', 'touchMouseFollowBl
   'handleRemoteKeyboardHeightChange', 'handleRemoteKeyboardEditingChange',
   'scheduleRemoteKeyboardClose', 'cancelRemoteKeyboardClose', 'traceRemoteKeyboardState',
   'canKeepRemoteKeyboardForPointer', 'keepRemoteKeyboardForPointer', 'refocusRemoteKeyboard',
-  'cancelRemoteKeyboardRefocus', 'requestRemoteInputFocus',
+  'cancelRemoteKeyboardRefocus', 'requestRemoteInputFocus', 'flushPendingKeyboardDelta',
   'toggleRemoteKeyboard', 'openRemoteKeyboard', 'closeRemoteKeyboard',
   'isCurrentKeyboardCapture', 'handleRemoteKeyboardSubmit', 'finishRemoteKeyboardSubmit',
   'snapshotRemoteKeyboardViewport', 'getKeyboardCanvasShiftY', 'getKeyboardViewportMaxHeight',
@@ -82,6 +83,7 @@ function page({ queryFails = false } = {}) {
   };
   const p = Object.assign(new context.Page(), {
     remotePageVisible: true, connectionStatus: 2, showKeyboardPanel: false, pendingKeyboardText: '',
+    keyboardInput: '', directKeyboardCommittedText: '', pendingKeyboardDelta: '',
     remoteKeyboardVisible: false, remoteKeyboardEditing: false, remoteKeyboardVisibilityKnown: false,
     remoteKeyboardFocusGeneration: 0, remoteKeyboardCloseTimer: -1,
     remoteKeyboardRefocusTimer: -1, remoteKeyboardPointerHandoffUntil: 0,
@@ -96,7 +98,7 @@ function page({ queryFails = false } = {}) {
     flushPendingTap() {},
     stopEdgeAutoPan() { this.panStops = (this.panStops || 0) + 1; },
     markLocalPointerInput() {}, ensurePointerInitialized() {}, updateCursorOverlayFromPosition() {},
-    sendControlKey: key => sent.push(key),
+    sendControlKey: key => sent.push(key), sendKeyboardText: text => sent.push(text),
   });
   const open = p.openRemoteKeyboard.bind(p);
   p.openRemoteKeyboard = () => {

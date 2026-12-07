@@ -6708,7 +6708,8 @@ struct RemotePage {
   }
 
   gameConsoleUseTwoColumns(): boolean {
-    return this.gameConsoleWidth() >= 220 && this.uiFontScale <= 1.35;
+    // 220vp 已是最窄面板，两列会把动作文字挤到换行，窄屏保持单列
+    return this.gameConsoleWidth() > 220 && this.uiFontScale <= 1.35;
   }
 
   toggleGameConsole(): void {

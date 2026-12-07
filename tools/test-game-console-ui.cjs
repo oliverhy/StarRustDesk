@@ -11,7 +11,7 @@ const method = name => {
 const names = ['gameConsoleWidth', 'gameConsoleMaxY', 'gameConsoleUseTwoColumns', 'toggleGameConsole',
   'gameConsoleActionLabel', 'gameConsoleActionAccessibility', 'gameConsoleActionIcon',
   'gameConsoleActionSelected', 'handleGameConsoleAction'];
-const context = { exports: {}, Date, Math, Curve: { EaseOut: 1 }, $r: value => value };
+const context = { exports: {}, Date, Math, Curve: { EaseOut: 1 }, $r: value => value, FLOATING_LAUNCHER_HEIGHT: 46 };
 vm.runInNewContext(ts.transpile('class Page {' + names.map(method).join('\n') + '} exports.Page=Page;'), context);
 const calls = [];
 const page = Object.assign(new context.exports.Page(), {
@@ -22,13 +22,14 @@ const page = Object.assign(new context.exports.Page(), {
   toggleGameScreenControls: value => { calls.push(['screen', value]); page.gameScreenEnabled = value; },
   beginGameScreenEdit: () => calls.push(['edit']),
   setRelativeMouse: value => { calls.push(['relative', value]); page.relativeMouseEnabled = value; },
-  getUIContext: () => ({ animateTo: (_options, update) => update() })
+  getUIContext: () => ({ animateTo: (_options, update) => update() }),
+  gameLauncherHidden: false, scheduleGameLauncherAutoHide() {}, cancelGameLauncherAutoHide() {},
 });
-assert.equal(page.gameConsoleWidth(), 248);
-assert.equal(page.gameConsoleMaxY(), 390);
+assert.equal(page.gameConsoleWidth(), 276);
+assert(Math.abs(page.gameConsoleMaxY() - 192) < 0.01, 'panel height is capped at 68% of the viewport');
 assert.equal(page.gameConsoleUseTwoColumns(), true);
 page.qualityViewportWidth = 200;
-assert.equal(page.gameConsoleWidth(), 200);
+assert.equal(page.gameConsoleWidth(), 220, 'narrow screens keep the 220vp minimum width');
 assert.equal(page.gameConsoleUseTwoColumns(), false, 'small screens use readable single-column actions');
 page.qualityViewportWidth = 1000;
 page.uiFontScale = 1.5;
@@ -53,13 +54,13 @@ assert.deepEqual(calls, [['virtual', true], ['screen', true], ['edit'], ['relati
   'all actions retain their handlers; unsupported relative mouse cannot be toggled');
 page.toggleGameConsole();
 assert.equal(page.gameConsoleExpanded, false);
-assert.equal(page.gameConsoleWidth(), 146, 'collapsed header has enough room for the full game label');
-assert.equal(page.gameConsoleMaxY(), 556);
+assert.equal(page.gameConsoleWidth(), 276, 'collapsing returns to the floating launcher, so the panel keeps its expanded width');
 page.gameScreenEditing = true;
 page.toggleGameConsole();
 assert.equal(page.gameConsoleExpanded, false, 'editing cannot accidentally collapse the panel');
 assert(source.includes(".id('game-console')") && source.includes(".id('game-console-collapse')"));
-assert(source.includes(".id('game-console-mapping')") && source.includes(".backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN"));
+assert(source.includes("case 'gamepadSettings': this.openGamepadMappingDialog()"), 'mapping dialog moved to the control menu');
+assert(source.includes(".backgroundBlurStyle(BlurStyle.COMPONENT_ULTRA_THIN"));
 assert(source.includes("this.isDarkMode ? '#A61B2638' : '#A6FFFFFF'"), 'console shares the toolbar glass palette');
 assert(source.includes("this.gameScreenConfig.profiles[this.gameScreenConfig.active].keys.length === 0"));
 console.log('PASS game console layout, readable sizing, glass theme, action wiring and safe editing');

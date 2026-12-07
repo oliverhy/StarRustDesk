@@ -27,8 +27,8 @@ function subject(methods, mocks) {
 let now = 1000, raw = '', refresh = 0, fallback = 0, restart = 0, background = false;
 const napi = { takePeerOnlineStates: () => { const result = raw; raw = ''; return result; },
   refreshVideo: () => { refresh++; return 0; }, fallbackVideoToVp9: () => { fallback++; return 0; },
-  restartVideoDecoder: () => { restart++; return 0; },
-  appendDiagnosticLog: () => {} };
+  restartVideoDecoder: () => { restart++; return 0; }, getPeerCodecCaps: () => 0,
+  appendDiagnosticLog: () => {}, getOption: () => '' };
 const clock = { now: () => now };
 const Online = subject(slice('entry/src/main/ets/pages/ConnectionPage.ets',
   '  pollPeerOnlineStates():', '  peerOnlineStateColor('), {
@@ -71,37 +71,41 @@ const Video = subject(slice('entry/src/main/ets/pages/RemotePage.ets',
 const video = Object.assign(new Video(), {connectionStatus:2, hasVideo:false,
   firstVideoWaitStartedAt:0, firstVideoRecoveryStage:0, videoFallbackRequested:false,
   decoderHealthInitialized:false, decoderStallStartedAt:0, videoRecoveryRefreshRequested:false,
-  videoCodecName:()=> 'H265'});
+  videoCodecName:()=> 'H265', gameCodecKey: () => 'h264'});
 const empty = {hasFrame:false,totalFrames:0,decodedFrames:0,codec:0};
 test('no first frame requests refresh then bounded VP9 recovery', () => {
   now=1000; video.checkFirstVideoHealth(empty);
   now=5100; video.checkFirstVideoHealth(empty); assert.equal(refresh,1);
   now=11100; video.checkFirstVideoHealth(empty); assert.equal(fallback,1);
   now=21100; video.checkFirstVideoHealth(empty); assert.match(video.videoWaitingHint,/未发送/);
-  now=41100; video.checkFirstVideoHealth(empty); assert.equal(fallback,1); assert.equal(refresh,1);
+  now=41100; video.checkFirstVideoHealth(empty); assert.equal(fallback,1); assert.equal(refresh,2, 'stage two retries the keyframe instead of dropping the session');
 });
 test('background and already rendered video never trigger first-frame fallback', () => {
+  const refreshBefore = refresh;
   video.firstVideoRecoveryStage=0; video.firstVideoWaitStartedAt=1000;
   background=true; video.checkFirstVideoHealth(empty); assert.equal(video.firstVideoWaitStartedAt,0);
   background=false; video.hasVideo=true; video.checkFirstVideoHealth(empty);
-  assert.equal(video.firstVideoWaitStartedAt,0); assert.equal(refresh,1);
+  assert.equal(video.firstVideoWaitStartedAt,0); assert.equal(refresh,refreshBefore);
 });
 test('single encoded frame with zero decoded output triggers recovery', () => {
   video.hasVideo=false; video.videoFallbackRequested=false;
+  refresh=0; restart=0; fallback=0;
   const stalled={hasFrame:false,totalFrames:1,decodedFrames:0,codec:5};
   now=1000; video.checkDecoderHealth(stalled);
-  now=2400; video.checkDecoderHealth(stalled); assert.equal(refresh,2);
-  now=5000; video.checkDecoderHealth(stalled); assert.equal(restart,1); assert.equal(fallback,1);
-  now=8200; video.checkDecoderHealth(stalled); assert.equal(fallback,2);
-  now=15000; video.checkDecoderHealth(stalled); assert.equal(restart,1); assert.equal(fallback,2);
+  now=2400; video.checkDecoderHealth(stalled); assert.equal(refresh,1);
+  now=5000; video.checkDecoderHealth(stalled); assert.equal(restart,1); assert.equal(fallback,0, 'VP9 waits for the 7s stall window');
+  now=8200; video.checkDecoderHealth(stalled); assert.equal(fallback,1);
+  now=15000; video.checkDecoderHealth(stalled); assert.equal(restart,1); assert.equal(fallback,1, 'fallback stays bounded until new frames arrive');
 });
 test('decoded but unpresented frames also trigger decoder recovery', () => {
   video.decoderHealthInitialized=false; video.videoFallbackRequested=false;
   video.videoDecoderRestartRequested=false; video.decoderStallStartedAt=0;
+  restart=0; fallback=0;
   const stalled={hasFrame:false,totalFrames:5,decodedFrames:5,renderedFrames:0,codec:2};
   now=20000; video.checkDecoderHealth(stalled);
-  now=24000; video.checkDecoderHealth(stalled); assert.equal(restart,2);
-  now=30000; video.checkDecoderHealth(stalled); assert.equal(restart,2); assert.equal(fallback,2);
+  now=24000; video.checkDecoderHealth(stalled); assert.equal(restart,1);
+  now=30000; video.checkDecoderHealth(stalled); assert.equal(restart,1);
+  assert.equal(fallback,0, 'H.264 recovery never forces a VP9 fallback');
 });
 test('successful rendering re-arms bounded recovery for later resize stalls', () => {
   const progress={hasFrame:true,totalFrames:9,decodedFrames:9,renderedFrames:9,codec:2};
@@ -128,7 +132,7 @@ let lastConnectionError='';
 let serviceBackground=false;
 const serviceNapi={getConnectionStatus:()=>status,getConnectionRoute:()=>route,
   getLastConnectionError:()=>lastConnectionError,
-  disconnect:()=>{disconnects++;}, appendDiagnosticLog:()=>{},
+  disconnect:()=>{disconnects++;}, appendDiagnosticLog:()=>{}, getOption:()=>'',
   connectWithServer:(id,pw,rv,relay,forced,insecure=false,fileOnly,security,osPassword,reason=0)=>{
     if(insecure){assert.equal(forced,false);insecureConnections++;approvedReason=reason;}
     else if(forced){forcedConnections++;}
@@ -380,7 +384,7 @@ const Poller = subject(slice('entry/src/main/ets/pages/RemotePage.ets',
   '  startFramePolling():', '  onAppForegroundEpochChanged():') +
   slice('entry/src/main/ets/pages/RemotePage.ets',
   '  resetRemoteViewportForSession():', '  checkFirstVideoHealth('), {
-  RustDeskNapi:{getVideoFrame:()=>polledFrame,appendDiagnosticLog:()=>{}},
+  RustDeskNapi:{getVideoFrame:()=>polledFrame,appendDiagnosticLog:()=>{},getOption:()=>''},
   ConnectionService:{isRememberedInsecureSession:()=>false},
   setTimeout:fn=>{scheduled=fn;return 1;},ConnectionStatus:{CONNECTED:2},
 });
