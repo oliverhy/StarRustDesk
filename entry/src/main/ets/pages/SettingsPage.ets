@@ -29,6 +29,8 @@ import { CloudBackupHistoryDialog } from '../widget/CloudBackupHistoryDialog'
 import { PeerOnlinePreference } from '../service/PeerOnlinePreference'
 import { ThemePreference } from '../service/ThemePreference'
 import { InsecureConsentStore } from '../service/InsecureConsentStore'
+import { FrameRateDialog } from '../widget/FrameRateDialog'
+import { GamepadLayoutDialog } from '../widget/GamepadLayoutDialog'
 
 const QQ_GROUP_NUMBER: string = '221568948'
 const LANGUAGE_OPTIONS: SettingsChoice[] = [
@@ -41,12 +43,25 @@ const BUTTON_OPTIONS: SettingsChoice[] = [
 const THEME_OPTIONS: SettingsChoice[] = [
   { key: 'system', label: '跟随系统' }, { key: 'light', label: '浅色' }, { key: 'dark', label: '深色' }
 ]
+const SUPER_RESOLUTION_OPTIONS: SettingsChoice[] = [
+  { key: '关闭', label: '关闭' }, { key: '系统超分', label: 'XEngine 硬件超分' }
+]
+const AUDIO_RATE_OPTIONS: SettingsChoice[] = [
+  { key: 'auto', label: '自动' }, { key: '48000', label: '48 kHz' }, { key: '96000', label: '96 kHz' }
+]
 const RESOLUTION_OPTIONS: SettingsChoice[] = [
-  { key: 'Auto', label: 'Auto' }, { key: '720p', label: '720p' },
-  { key: '1080p', label: '1080p' }, { key: '4K', label: '4K' }
+  { key: 'Auto', label: '自适应' }, { key: '1080p', label: '1080p' },
+  { key: '2K', label: '2K' }, { key: '4K', label: '4K' }
+]
+// 解码方式 = 指定接收的编码格式；自动时由被控端按双方能力协商
+const DECODER_OPTIONS: SettingsChoice[] = [
+  { key: 'auto', label: '自动' }, { key: 'vp8', label: 'VP8' }, { key: 'vp9', label: 'VP9' },
+  { key: 'av1', label: 'AV1' }, { key: 'hevc', label: 'HEVC' }
 ]
 const FRAME_RATE_OPTIONS: SettingsChoice[] = [
-  { key: '15', label: '15 FPS' }, { key: '30', label: '30 FPS' }, { key: '60', label: '60 FPS' }
+  { key: '30', label: '30 FPS' }, { key: '60', label: '60 FPS' },
+  { key: '90', label: '90 FPS' }, { key: '120', label: '120 FPS' },
+  { key: 'custom', label: '自定义' }
 ]
 const SETTINGS_IN = curves.cubicBezierCurve(0.19, 0.76, 0.28, 1)
 const SETTINGS_OUT = curves.cubicBezierCurve(0.26, 0.57, 0.41, 1)
@@ -110,8 +125,13 @@ export struct SettingsPage {
   @StorageLink('peerOnlineQueryEnabled') peerOnlineQueryEnabled: boolean = true
   @State resolution: string = 'Auto'
   @State frameRate: number = 30
+  @State decoderMode: string = 'auto'
   @State showLocalCursor: boolean = true
   @State remoteAudioEnabled: boolean = true
+  @State audioSampleRate: string = 'auto'
+  @State superResolution: string = '关闭'
+  @State motionAssistEnabled: boolean = false
+  @State swapFaceButtons: boolean = false
   @State diagnosticLogEnabled: boolean = false
   @State diagnosticLogBusy: boolean = false
   @State cloudSyncEnabled: boolean = false
@@ -166,6 +186,19 @@ export struct SettingsPage {
     customStyle: true,
     openAnimation: SETTINGS_DIALOG_OPEN, closeAnimation: SETTINGS_DIALOG_CLOSE,
   })
+  private gamepadLayoutDialogController: CustomDialogController = new CustomDialogController({
+    builder: GamepadLayoutDialog({}),
+    autoCancel: true,
+    customStyle: true,
+  })
+  private frameRateDialogController: CustomDialogController = new CustomDialogController({
+    builder: FrameRateDialog({
+      initial: this.frameRate,
+      onSubmit: (fps: number) => { this.selectFrameRate(fps) }
+    }),
+    autoCancel: true,
+    customStyle: true,
+  })
   private releaseNotesDialogController: CustomDialogController = new CustomDialogController({
     builder: ReleaseNotesDialog({
       settingsStyle: true,
@@ -213,8 +246,17 @@ export struct SettingsPage {
     if (savedFps.length > 0) {
       this.frameRate = parseInt(savedFps)
     }
+    const savedCodec: string = RustDeskNapi.getOption('codec-preference')
+    if (savedCodec === 'vp8' || savedCodec === 'vp9' || savedCodec === 'av1' || savedCodec === 'hevc') {
+      this.decoderMode = savedCodec
+    }
     this.showLocalCursor = RustDeskNapi.getOption('show-local-cursor') !== '0'
     this.remoteAudioEnabled = RustDeskNapi.getOption('remote-audio-enabled') !== '0'
+    this.superResolution = RustDeskNapi.getOption('super-resolution') === 'on' ? '系统超分' : '关闭'
+    this.motionAssistEnabled = RustDeskNapi.getOption('gamepad-motion-assist') === '1'
+    this.swapFaceButtons = RustDeskNapi.getOption('gamepad-swap-face') === '1'
+    const savedRate: string = RustDeskNapi.getOption('audio-sample-rate')
+    this.audioSampleRate = savedRate === '96000' || savedRate === '48000' ? savedRate : 'auto'
     RustDeskNapi.setRemoteAudioEnabled(this.remoteAudioEnabled)
     this.diagnosticLogEnabled = RustDeskNapi.getOption('diagnostic-log-enabled') === '1'
     RustDeskNapi.setDiagnosticLogEnabled(this.diagnosticLogEnabled)
@@ -542,8 +584,68 @@ export struct SettingsPage {
         SettingsAction({
           controlId: 'settings-frame-rate', label: this.frameRate.toString() + ' FPS',
           accessibleLabel: translate('Frame Rate', this.uiLanguage) + ': ' + this.frameRate.toString() + ' FPS',
-          items: FRAME_RATE_OPTIONS, selected: this.frameRate.toString(), maxWidth: this.actionWidth(),
-          menuMaxHeight: this.menuHeight(), onSelect: (value: string) => { this.selectFrameRate(parseInt(value)) }
+          items: FRAME_RATE_OPTIONS, selected: this.customFpsSelected() ? 'custom' : this.frameRate.toString(),
+          maxWidth: this.actionWidth(), menuMaxHeight: this.menuHeight(),
+          onSelect: (value: string) => {
+            if (value === 'custom') { this.frameRateDialogController.open(); return }
+            this.selectFrameRate(parseInt(value))
+          }
+        })
+      }
+      .width('100%').padding({ top: 9 })
+      this.rowDivider()
+      Row({ space: 8 }) {
+        this.rowCopy({ title: translate('解码方式', this.uiLanguage) })
+        SettingsAction({
+          controlId: 'settings-decoder', label: translate(this.decoderMode === 'auto' ? '自动' :
+            this.decoderMode.toUpperCase(), this.uiLanguage),
+          accessibleLabel: translate('Decoder', this.uiLanguage) + ': ' + translate(this.decoderMode, this.uiLanguage),
+          items: DECODER_OPTIONS, selected: this.decoderMode, maxWidth: this.actionWidth(), menuMaxHeight: this.menuHeight(),
+          onSelect: (value: string) => { this.selectDecoder(value) }
+        })
+      }
+      .width('100%').padding({ top: 9 })
+      this.rowDivider()
+      Row({ space: 8 }) {
+        this.rowCopy({
+          title: translate('超分辨率', this.uiLanguage),
+          detail: translate('来自系统图形后处理的能力；实际效果取决于设备 GPU 与系统版本', this.uiLanguage)
+        })
+        SettingsAction({
+          controlId: 'settings-super-resolution', label: translate(this.superResolution, this.uiLanguage),
+          accessibleLabel: translate('超分辨率', this.uiLanguage) + ': ' + translate(this.superResolution, this.uiLanguage),
+          items: SUPER_RESOLUTION_OPTIONS, selected: this.superResolution, maxWidth: this.actionWidth(),
+          menuMaxHeight: this.menuHeight(), onSelect: (value: string) => { this.selectSuperResolution(value) }
+        })
+      }
+      .width('100%').padding({ top: 9 })
+      this.rowDivider()
+      Row({ space: 8 }) {
+        this.rowCopy({
+          title: translate('体感助手', this.uiLanguage),
+          detail: translate('用手机陀螺仪模拟右摇杆微调，适合支持体感的游戏；手柄自带陀螺仪当前系统未开放读取', this.uiLanguage)
+        })
+        this.buildSwitch({
+          label: translate('体感助手', this.uiLanguage),
+          checked: this.motionAssistEnabled,
+          enabled: true,
+          controlId: 'settings-motion-assist',
+          onChange: (isOn: boolean) => { this.selectMotionAssist(isOn) }
+        })
+      }
+      .width('100%').padding({ top: 9 })
+      this.rowDivider()
+      Row({ space: 8 }) {
+        this.rowCopy({
+          title: translate('翻转 A/B、X/Y', this.uiLanguage),
+          detail: translate('交换确认与取消键、X 与 Y 键的位置，抵消不同手柄的键位差异', this.uiLanguage)
+        })
+        this.buildSwitch({
+          label: translate('翻转 A/B、X/Y', this.uiLanguage),
+          checked: this.swapFaceButtons,
+          enabled: true,
+          controlId: 'settings-swap-face',
+          onChange: (isOn: boolean) => { this.selectSwapFaceButtons(isOn) }
         })
       }
       .width('100%').padding({ top: 9 })
@@ -551,14 +653,41 @@ export struct SettingsPage {
     .settingsCard(this.isDarkMode, this.compact())
   }
 
+  private static resolutionSize(res: string): number[] {
+    if (res === '1080p') return [1920, 1080]
+    if (res === '2K') return [2560, 1440]
+    if (res === '4K') return [3840, 2160]
+    // 自适应：0x0 表示由被控端按当前屏幕自动选择
+    return [0, 0]
+  }
+
   selectResolution(res: string): void {
     this.resolution = res
     RustDeskNapi.setOption('resolution', res)
+    const size: number[] = SettingsPage.resolutionSize(res)
+    RustDeskNapi.requestDisplayResolution(size[0], size[1])
+  }
+
+  customFpsSelected(): boolean {
+    return this.frameRate !== 30 && this.frameRate !== 60 && this.frameRate !== 90 && this.frameRate !== 120
+  }
+
+  selectDecoder(mode: string): void {
+    this.decoderMode = mode
+    RustDeskNapi.setOption('codec-preference', mode === 'auto' ? '' : mode)
+    const code: number = mode === 'vp8' ? 1 : mode === 'vp9' ? 2 : mode === 'av1' ? 3 : mode === 'hevc' ? 4 : 0
+    const result: number = RustDeskNapi.setCodecPreference(code)
+    RustDeskNapi.appendDiagnosticLog('video', `decoder_codec_select mode=${mode} code=${code} result=${result}`)
+    promptAction.showToast({
+      message: translate(result === 0 ? `解码方式：${mode === 'auto' ? '自动' : mode.toUpperCase()}（重连后生效）` :
+        '解码方式切换失败，请重试', this.uiLanguage)
+    })
   }
 
   selectFrameRate(fps: number): void {
-    this.frameRate = fps
-    RustDeskNapi.setOption('frame-rate', fps.toString())
+    const normalized: number = Number.isFinite(fps) ? Math.round(Math.max(5, Math.min(200, fps))) : 60
+    this.frameRate = normalized
+    RustDeskNapi.setOption('frame-rate', normalized.toString())
   }
 
   @Builder
@@ -627,8 +756,60 @@ export struct SettingsPage {
         })
       }
       .width('100%')
+      Divider().strokeWidth(1).color(settingsPalette(this.isDarkMode).hair).margin({ top: 8 })
+      Row({ space: 8 }) {
+        this.rowCopy({
+          title: translate('音频采样率', this.uiLanguage),
+          detail: translate('向被控端请求更高采样率；实际生效取决于被控端音频设备与系统支持', this.uiLanguage)
+        })
+        SettingsAction({
+          controlId: 'settings-audio-rate', label: this.audioSampleRateLabel(),
+          accessibleLabel: translate('音频采样率', this.uiLanguage) + ': ' + this.audioSampleRateLabel(),
+          items: AUDIO_RATE_OPTIONS, selected: this.audioSampleRate, maxWidth: this.actionWidth(),
+          menuMaxHeight: this.menuHeight(), onSelect: (value: string) => { this.selectAudioSampleRate(value) }
+        })
+      }
+      .width('100%')
     }
     .settingsCard(this.isDarkMode, this.compact())
+  }
+
+  selectSuperResolution(value: string): void {
+    this.superResolution = value
+    const enabled: boolean = value === '系统超分'
+    RustDeskNapi.setOption('super-resolution', enabled ? 'on' : 'off')
+    // 客户端没有华为空间超分的开放接口：开启时请求 4K 解码，由系统 GPU 合成阶段做空间缩放
+    let result: number = 0
+    if (enabled) result = RustDeskNapi.requestDisplayResolution(3840, 2160)
+    RustDeskNapi.appendDiagnosticLog('video',
+      `super_resolution enabled=${enabled ? 1 : 0} path=window_scaling request_4k=${result}`)
+    promptAction.showToast({
+      message: translate(enabled ? '已开启超分辨率，并要求远端按 4K 输出' : '已关闭超分辨率', this.uiLanguage)
+    })
+  }
+
+  selectMotionAssist(enabled: boolean): void {
+    this.motionAssistEnabled = enabled
+    RustDeskNapi.setOption('gamepad-motion-assist', enabled ? '1' : '0')
+  }
+
+  selectSwapFaceButtons(enabled: boolean): void {
+    this.swapFaceButtons = enabled
+    RustDeskNapi.setOption('gamepad-swap-face', enabled ? '1' : '0')
+  }
+
+  audioSampleRateLabel(): string {
+    if (this.audioSampleRate === '96000') return '96 kHz'
+    if (this.audioSampleRate === '48000') return '48 kHz'
+    return translate('自动', this.uiLanguage)
+  }
+
+  selectAudioSampleRate(value: string): void {
+    this.audioSampleRate = value === '96000' || value === '48000' ? value : 'auto'
+    RustDeskNapi.setOption('audio-sample-rate', this.audioSampleRate)
+    const rate: number = this.audioSampleRate === 'auto' ? 0 : Number(this.audioSampleRate)
+    const result: number = RustDeskNapi.setAudioSampleRate(rate)
+    RustDeskNapi.appendDiagnosticLog('audio', `sample_rate_option value=${this.audioSampleRate} result=${result}`)
   }
 
   @Builder

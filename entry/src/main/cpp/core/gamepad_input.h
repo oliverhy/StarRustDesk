@@ -19,3 +19,7 @@ struct GamepadInputEvent {
 int StartGamepadInput();
 void StopGamepadInput();
 std::vector<GamepadInputEvent> TakeGamepadInput();
+int32_t GamepadInputButtonEvents();
+int32_t GamepadInputAxisEvents();
+int32_t GamepadInputDroppedEvents();
+int32_t GamepadInputDeviceCount();

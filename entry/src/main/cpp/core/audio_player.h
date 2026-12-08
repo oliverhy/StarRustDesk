@@ -41,6 +41,8 @@ private:
     OpusDecoder* decoder_ = nullptr;
     std::deque<int16_t> queue_;
     std::vector<int16_t> decodeBuffer_;
+    std::vector<int16_t> resamplePrev_;
+    int decodeRate_ = 0;
     int sampleRate_ = 0;
     int channels_ = 0;
     bool running_ = false;

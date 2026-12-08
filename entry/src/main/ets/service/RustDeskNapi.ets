@@ -276,11 +276,60 @@ export class RustDeskNapi {
   }
 
   static startGamepadMonitor(): number { return rustdeskNapi.startGamepadMonitor() }
+  static getGamepadInputStats(): string {
+    return rustdeskNapi.getGamepadInputStats()
+  }
+
   static stopGamepadMonitor(): number { return rustdeskNapi.stopGamepadMonitor() }
   static takeGamepadEvents(): GamepadInputEvent[] { return rustdeskNapi.takeGamepadEvents() }
+  static setDecoderPreference(mode: number): number {
+    return rustdeskNapi.setDecoderPreference(mode)
+  }
+
+  static requestDisplayResolution(width: number, height: number): number {
+    return rustdeskNapi.requestDisplayResolution(width, height)
+  }
+
+  static sendGamepadEvent(pad: number, buttons: number, leftX: number, leftY: number,
+    rightX: number, rightY: number, leftTrigger: number, rightTrigger: number,
+    connected: number): number {
+    return rustdeskNapi.sendGamepadEvent(pad, buttons, leftX, leftY, rightX, rightY,
+      leftTrigger, rightTrigger, connected)
+  }
 
   static setGameFps(fps: number): number {
     return rustdeskNapi.setGameFps(fps)
+  }
+
+  // 0=自动 1=VP8 2=VP9 3=AV1 4=H.265
+  static setCodecPreference(codec: number): number {
+    return rustdeskNapi.setCodecPreference(codec)
+  }
+
+  // 1=h264 2=h265 4=vp8 8=vp9 16=av1
+  static getPeerCodecCaps(): number {
+    return rustdeskNapi.getPeerCodecCaps()
+  }
+
+  // 对端是否声明支持自定义手柄直通；官方 1.5.x 未声明，需退回键鼠映射。
+  static getPeerGamepadPassthrough(): number {
+    return rustdeskNapi.getPeerGamepadPassthrough()
+  }
+
+  static setPreferH265(enabled: boolean): number {
+    return rustdeskNapi.setPreferH265(enabled ? 1 : 0)
+  }
+
+  static getPreferH265(): number {
+    return rustdeskNapi.getPreferH265()
+  }
+
+  static setStreamQuality(percent: number): number {
+    return rustdeskNapi.setStreamQuality(percent)
+  }
+
+  static setAudioSampleRate(rate: number): number {
+    return rustdeskNapi.setAudioSampleRate(rate)
   }
 
   static disconnect(): number {
