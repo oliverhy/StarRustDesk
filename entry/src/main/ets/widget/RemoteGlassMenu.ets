@@ -1,4 +1,5 @@
 import { RemoteGlassMenuMetrics, RemoteGlassMenuState, glassOrientationDescription } from '../model/RemoteGlassMenu';
+import type { RemoteResolutionMode } from '../model/RemoteDisplayResolution';
 import { RemoteGlassStyle as Style } from '../theme/RemoteGlassStyle';
 import { translate } from '../utils/I18n';
 
@@ -434,19 +435,58 @@ export struct RemoteGlassMenu {
             .backgroundColor(display === this.state.currentDisplay ? this.selected() : this.keyColor())
             .border({ width: 1, color: display === this.state.currentDisplay ? Style.SELECTED_BORDER : Style.DIVIDER })
             .borderRadius(7).id(`glass-display-${display}`)
+            .enabled(!this.state.displayControlsBusy)
             .gesture(LongPressGesture({ duration: 550 }).onAction(() => { this.onOrderEdit('displays'); }))
             .onClick(() => { this.onAction(`display-${display}`); })
             if (this.state.canExtendDisplay && display !== this.state.currentDisplay) {
               Button(this.state.extendedDisplay === display ? '关闭扩展' : '扩展显示')
                 .fontSize(10).fontColor(this.blue()).width(this.metrics.displayWidth).height(25)
                 .padding(0).backgroundColor(this.keyColor()).borderRadius(6).focusable(false)
+                .enabled(!this.state.displayControlsBusy)
                 .id(`glass-extend-${display}`).onClick(() => { this.onAction(`extend-${display}`); })
             }
           }.alignItems(HorizontalAlign.Center)
         }, (display: number) => `display-${display}`)
       }.alignItems(VerticalAlign.Top)
     }.width('100%').height(this.metrics.screenHeight + 8).scrollable(ScrollDirection.Horizontal).scrollBar(BarState.Off)
+    if (this.state.remoteResolutionLabel) { this.remoteResolution() }
+    if (this.state.canAddVirtualDisplay || this.state.addingVirtualDisplay) {
+      Button(translate(this.state.addingVirtualDisplay ? '正在添加虚拟显示器…' : '添加虚拟显示器', this.language))
+        .fontFamily(Style.FONT).fontSize(12).fontColor(this.blue()).backgroundColor(this.keyColor()).borderRadius(7)
+        .width('100%').constraintSize({ minHeight: this.metrics.rowHeight })
+        .margin({ top: 5 }).enabled(!this.state.displayControlsBusy).id('glass-virtual-display-add')
+        .onClick(() => this.onAction('addVirtualDisplay'))
+    }
     if (!this.state.explicitActions || this.state.items.includes('displaySwipe')) { this.action('displaySwipe') }
+  }
+
+  @Builder
+  remoteResolution() {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 5 }) {
+        Text(translate('远端分辨率', this.language)).fontFamily(Style.FONT).fontSize(12)
+          .fontColor(this.textColor()).layoutWeight(1)
+        Text(this.state.changingResolution ? translate('切换中…', this.language) : this.state.remoteResolutionLabel)
+          .fontFamily(Style.FONT).fontSize(12).fontColor(this.state.remoteResolutionModes.length > 0 ? this.blue() : Style.SECONDARY)
+        if (this.state.remoteResolutionModes.length > 0) {
+          Text(this.state.resolutionMenuExpanded ? '▴' : '▾').fontSize(10).fontColor(this.blue())
+        }
+      }.width('100%')
+    }.width('100%').padding({ left: 8, right: 8 }).constraintSize({ minHeight: this.metrics.rowHeight })
+      .backgroundColor(this.keyColor()).borderRadius(7).margin({ top: 5 }).id('glass-remote-resolution')
+      .enabled(this.state.remoteResolutionModes.length > 0 && !this.state.displayControlsBusy)
+      .onClick(() => this.onAction('resolutionMenu'))
+    if (this.state.resolutionMenuExpanded && !this.state.displayControlsBusy) {
+      ForEach(this.state.remoteResolutionModes, (mode: RemoteResolutionMode) => {
+        Button(`${mode.width} × ${mode.height}`)
+          .fontFamily(Style.FONT).fontSize(12).fontColor(this.textColor())
+          .width('100%').constraintSize({ minHeight: this.metrics.rowHeight }).margin({ top: 3 })
+          .backgroundColor(mode.width === this.state.remoteActiveMode.width && mode.height === this.state.remoteActiveMode.height ?
+            this.selected() : this.keyColor()).borderRadius(7)
+          .id(`glass-resolution-${mode.width}x${mode.height}`)
+          .onClick(() => this.onAction(`resolution-${mode.width}x${mode.height}`))
+      }, (mode: RemoteResolutionMode) => `${mode.width}x${mode.height}`)
+    }
   }
 
   @Builder

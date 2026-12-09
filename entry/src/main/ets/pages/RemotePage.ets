@@ -53,6 +53,8 @@ import { RemoteDisplayPolicy, RemoteOrientationMode } from '../service/RemoteDis
 import { RemoteMultiDisplayMonitor } from '../service/RemoteMultiDisplayMonitor';
 import { RemoteMultiDisplayCapability } from '../model/RemoteMultiDisplayCapability';
 import { RemoteGlassMenu } from '../widget/RemoteGlassMenu';
+import { RemoteDisplayControlInfo, RemoteResolutionMode, RemoteResolutionSwitch,
+  RemoteVirtualDisplayRequest } from '../model/RemoteDisplayResolution';
 import { RemoteGlassMenuState, RemoteGlassMenuMetrics, glassMenuMetrics, glassOrientationDescription, placeGlassMenu,
   RemoteGlassMenuPlacement } from '../model/RemoteGlassMenu';
 import { RemoteGlassStyle } from '../theme/RemoteGlassStyle';
@@ -504,6 +506,10 @@ struct RemotePage {
   @State showRemoteSurface: boolean = true;
   @State displayCount: number = 1;
   @State currentDisplay: number = 0;
+  @State remoteDisplayControls: RemoteDisplayControlInfo = new RemoteDisplayControlInfo();
+  @State resolutionMenuExpanded: boolean = false;
+  @State remoteResolutionSwitch: RemoteResolutionSwitch | undefined = undefined;
+  @State virtualDisplayRequest: RemoteVirtualDisplayRequest | undefined = undefined;
   @State displaySwipeEnabled: boolean = true;
   @State displaySwitchHint: string = '';
   @State displaySwitchActive: boolean = false;
@@ -1260,11 +1266,16 @@ struct RemotePage {
         this.privacyModeState = nextPrivacyState;
       }
       if (status === ConnectionStatus.CONNECTED) {
+        if (!this.fileOnly && (this.controlMenu === 'screens' || this.virtualDisplayRequest !== undefined)) {
+          this.refreshDisplayControls();
+        }
         if (!this.fileOnly) this.ensureClipboardSyncRunning();
         if (!this.fileOnly && this.isPcDevice()) this.refreshFileClipboardStatus();
         this.pollFileTransferStatus();
       }
       if (status !== ConnectionStatus.CONNECTED) {
+        this.remoteResolutionSwitch = undefined;
+        this.virtualDisplayRequest = undefined;
         if (this.showKeyboardPanel) this.closeRemoteKeyboard();
         this.navigationKeys.reset();
         this.keyboardComposing = false;
@@ -1357,6 +1368,7 @@ struct RemotePage {
           let previousHeight: number = this.remoteHeight;
           this.remoteWidth = frame.width;
           this.remoteHeight = frame.height;
+          if (this.remoteResolutionSwitch !== undefined) this.resetPointerAfterResolutionChange();
           this.pointerDelivery?.invalidateQueuedMove();
           this.clearKeyboardInputAnchor('remote_size_changed');
           this.pictureInPicture?.updateContentSize(frame.width, frame.height);
@@ -1370,6 +1382,7 @@ struct RemotePage {
           }, 0);
         }
       }
+      this.pollDisplayResolution(frame);
       if (generation === this.framePollGeneration) {
         this.frameTimer = setTimeout(poll, 250);
       }
@@ -1428,6 +1441,10 @@ struct RemotePage {
   }
 
   resetRemoteViewportForSession(): void {
+    this.remoteDisplayControls = new RemoteDisplayControlInfo();
+    this.resolutionMenuExpanded = false;
+    this.remoteResolutionSwitch = undefined;
+    this.virtualDisplayRequest = undefined;
     this.displayRestoreRetryPending = false;
     this.remoteToolbarHoverCursorSuppressed = false;
     this.clearKeyboardInputAnchor('session_reset');
@@ -3674,6 +3691,8 @@ struct RemotePage {
     this.handleNonRemoteHover(true);
     this.releaseVirtualMouseButtons();
     this.cancelActiveTouchGesture();
+    if (category !== 'screens' || this.controlMenu !== 'screens') this.resolutionMenuExpanded = false;
+    if (category === 'screens') this.refreshDisplayControls();
     const epoch = ++this.controlMenuAnimationEpoch;
     if (category.length === 0) {
       if (this.controlMenu.length === 0 || this.controlMenuProgress === 0) {
@@ -3935,6 +3954,21 @@ struct RemotePage {
     state.keyboardItems = this.keyboardMoreOrder.join('|') === KEYBOARD_MORE_DEFAULT_ORDER.join('|') ? prototypeKeys :
       this.keyboardMoreOrder.includes('Enter') ? this.keyboardMoreOrder.slice() : this.keyboardMoreOrder.concat(['Enter']);
     state.displayCount = this.displayCount; state.currentDisplay = this.currentDisplay;
+    const controls = this.remoteDisplayControls;
+    state.displayControlsBusy = this.remoteResolutionSwitch !== undefined || this.virtualDisplayRequest !== undefined ||
+      controls.resizing || this.displaySwitchRequest !== undefined;
+    if (this.controlMenu === 'screens' && !this.fileOnly) {
+      state.remoteResolutionLabel = this.hasVideo && this.remoteWidth > 0 && this.remoteHeight > 0 ?
+        `${this.remoteWidth} × ${this.remoteHeight}` : '';
+      if (controls.display === this.currentDisplay) {
+        state.remoteResolutionModes = controls.modes;
+        state.remoteActiveMode = controls.activeMode;
+        state.resolutionMenuExpanded = this.resolutionMenuExpanded;
+      }
+      state.canAddVirtualDisplay = controls.virtualAvailable;
+      state.addingVirtualDisplay = this.virtualDisplayRequest !== undefined;
+      state.changingResolution = this.remoteResolutionSwitch !== undefined;
+    }
     state.canExtendDisplay = this.isPcDevice() && this.externalMonitorId >= 0 && this.displayCount > 1;
     state.extendedDisplay = this.extendedRemoteDisplay;
     state.displaySwipe = this.displaySwipeEnabled;
@@ -4005,7 +4039,7 @@ struct RemotePage {
   private openExtendedDisplay(remoteDisplay: number): void {
     if (!this.isPcDevice() || this.externalMonitorId < 0 || !Number.isInteger(remoteDisplay) ||
       remoteDisplay < 0 || remoteDisplay >= this.displayCount || remoteDisplay === this.currentDisplay ||
-      this.extendedOpening) return;
+      this.extendedOpening || this.remoteResolutionSwitch !== undefined) return;
     if (this.extendedRemoteDisplay === remoteDisplay) {
       RustDeskNapi.stopSecondaryDisplay();
       this.extendedRemoteDisplay = -1;
@@ -4028,6 +4062,22 @@ struct RemotePage {
     if (!this.remotePageVisible || this.connectionStatus !== ConnectionStatus.CONNECTED ||
       this.controlMenuClosing || !this.controlMenu) return;
     RustDeskNapi.appendDiagnosticLog('remote-ui', `glass_menu_action category=${this.controlMenu} action=${action}`);
+    if (this.controlMenu === 'screens') {
+      if (action === 'resolutionMenu') {
+        this.refreshDisplayControls();
+        this.resolutionMenuExpanded = !this.resolutionMenuExpanded;
+        return;
+      }
+      if (action.startsWith('resolution-')) {
+        const values = action.substring('resolution-'.length).split('x');
+        if (values.length === 2) this.requestDisplayResolution(Number(values[0]), Number(values[1]));
+        return;
+      }
+      if (action === 'addVirtualDisplay') {
+        this.confirmVirtualDisplay();
+        return;
+      }
+    }
     if (action.startsWith('extend-')) {
       this.openExtendedDisplay(Number(action.substring('extend-'.length)));
       return;
@@ -8217,6 +8267,7 @@ struct RemotePage {
   }
 
   async requestDisplaySwitch(display: number, direction: string = ''): Promise<void> {
+    if (this.remoteResolutionSwitch !== undefined || this.virtualDisplayRequest !== undefined) return;
     if (this.displaySwitchActive || !this.remotePageVisible ||
       this.connectionStatus !== ConnectionStatus.CONNECTED || this.pipSurfaceOwned ||
       !Number.isInteger(display) || display < 0 || display >= this.displayCount || display === this.currentDisplay) return;
@@ -14011,6 +14062,120 @@ struct RemotePage {
     return displays;
   }
 
+  private refreshDisplayControls(): RemoteDisplayControlInfo {
+    if (this.connectionStatus !== ConnectionStatus.CONNECTED || this.fileOnly) return new RemoteDisplayControlInfo();
+    const info = RustDeskNapi.getDisplayControls();
+    if (JSON.stringify(this.remoteDisplayControls) !== JSON.stringify(info)) this.remoteDisplayControls = info;
+    const request = this.virtualDisplayRequest;
+    if (request !== undefined) {
+      if (request.generation !== this.videoSessionGeneration) {
+        this.virtualDisplayRequest = undefined;
+      } else if (request.added(info)) {
+        this.virtualDisplayRequest = undefined;
+        this.displayCount = Math.max(1, info.displayCount);
+        this.multiDisplayMonitor?.setRemoteCount(this.displayCount);
+        RustDeskNapi.appendDiagnosticLog('remote-display', 'virtual_display result=added');
+        this.showFileToast('虚拟显示器已添加，请在屏幕菜单中选择');
+      } else if (request.failed(info) || Date.now() >= request.deadline) {
+        this.virtualDisplayRequest = undefined;
+        RustDeskNapi.appendDiagnosticLog('remote-display',
+          request.failed(info) ? 'virtual_display result=peer_rejected' : 'virtual_display result=unconfirmed');
+        this.showFileToast('未确认添加成功，请检查被控端的虚拟显示驱动');
+      }
+    }
+    return info;
+  }
+
+  private requestDisplayResolution(width: number, height: number): void {
+    if (this.connectionStatus !== ConnectionStatus.CONNECTED || this.fileOnly || !this.hasVideo ||
+      this.displaySwitchRequest !== undefined || this.remoteResolutionSwitch !== undefined ||
+      this.virtualDisplayRequest !== undefined) return;
+    const info = this.refreshDisplayControls();
+    const supported = info.display === this.currentDisplay && info.modes.some((mode: RemoteResolutionMode) =>
+      mode.width === width && mode.height === height);
+    if (!supported) {
+      this.showFileToast('被控端未提供此分辨率');
+      return;
+    }
+    const frame = RustDeskNapi.getVideoFrame();
+    if (!frame.hasFrame || frame.generation === undefined || frame.generation !== this.videoSessionGeneration) return;
+    if ((frame.width === width && frame.height === height) ||
+      (info.activeMode.width === width && info.activeMode.height === height)) return;
+    this.cancelActiveTouchGesture();
+    this.releaseVirtualMouseButtons();
+    this.pointerDelivery?.invalidateQueuedMove();
+    const request = new RemoteResolutionSwitch(this.currentDisplay, { width, height }, frame, Date.now());
+    const result = RustDeskNapi.requestDisplayResolution(request.display, width, height);
+    RustDeskNapi.appendDiagnosticLog('remote-display',
+      `resolution stage=request display=${request.display} size=${width}x${height} result=${result}`);
+    if (result !== 0) {
+      this.showFileToast('未能发送分辨率请求');
+      return;
+    }
+    this.remoteResolutionSwitch = request;
+    this.resolutionMenuExpanded = false;
+  }
+
+  private pollDisplayResolution(frame: VideoFrameInfo): void {
+    const request = this.remoteResolutionSwitch;
+    if (!request || frame.generation !== request.generation || this.currentDisplay !== request.display ||
+      this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+    // Frame polling has already updated the viewport dimensions above.
+    if (request.canConfirm(this.currentDisplay, frame) &&
+      RustDeskNapi.confirmDisplayResolution(request.display, frame.width, frame.height)) {
+      this.remoteResolutionSwitch = undefined;
+      this.refreshDisplayControls();
+      RustDeskNapi.appendDiagnosticLog('remote-display',
+        `resolution stage=confirmed display=${request.display} frame=${frame.width}x${frame.height}`);
+      this.showFileToast('远端分辨率已更新');
+    } else if (Date.now() >= request.deadline) {
+      this.resetPointerAfterResolutionChange();
+      this.remoteResolutionSwitch = undefined;
+      this.refreshDisplayControls();
+      RustDeskNapi.appendDiagnosticLog('remote-display', 'resolution stage=unconfirmed');
+      this.showFileToast('被控端未确认分辨率切换');
+    }
+  }
+
+  private resetPointerAfterResolutionChange(): void {
+    this.cancelActiveTouchGesture();
+    this.touchSequenceDraining = true;
+    this.ignoreTouchUntilNextDown = true;
+    this.clearKeyboardInputAnchor('remote_resolution_changed');
+    this.pointerDelivery?.resetTarget();
+    this.physicalMouseDeduplicator.clear();
+    this.relativePointerSampleValid = false;
+    this.pointerInitialized = false;
+    this.virtualMouseInitialized = false;
+    this.hasAuthoritativeRemoteCursor = false;
+    this.lastRemoteCursorSequence = RustDeskNapi.getRemoteCursorPosition().sequence;
+    this.deferredRemoteCursorSequence = -1;
+    this.showCursor = false;
+  }
+
+  private confirmVirtualDisplay(): void {
+    const info = this.refreshDisplayControls();
+    if (!info.virtualAvailable || this.videoSessionGeneration < 0 || this.virtualDisplayRequest !== undefined ||
+      this.remoteResolutionSwitch !== undefined || this.displaySwitchRequest !== undefined) return;
+    const generation = this.videoSessionGeneration;
+    AlertDialog.show({
+      title: translate('添加虚拟显示器', this.uiLanguage),
+      message: translate('将在 Windows 被控端添加一个虚拟显示器。可能需要在被控端确认显示驱动安装；不会自动切换当前屏幕。', this.uiLanguage),
+      primaryButton: { value: translate('取消', this.uiLanguage), action: () => {} },
+      secondaryButton: { value: translate('确定', this.uiLanguage), action: () => {
+        if (!this.remotePageVisible || this.connectionStatus !== ConnectionStatus.CONNECTED ||
+          generation !== this.videoSessionGeneration || this.virtualDisplayRequest !== undefined ||
+          this.remoteResolutionSwitch !== undefined || this.displaySwitchRequest !== undefined) return;
+        const latest = this.refreshDisplayControls();
+        if (!latest.virtualAvailable) return;
+        const result = RustDeskNapi.addVirtualDisplay();
+        RustDeskNapi.appendDiagnosticLog('remote-display', `virtual_display stage=request result=${result}`);
+        if (result === 0) this.virtualDisplayRequest = new RemoteVirtualDisplayRequest(generation, latest, Date.now());
+        else this.showFileToast('未能发送虚拟显示器请求');
+      } }
+    });
+  }
+
   switchDisplay(display: number): boolean {
     this.relativePointerSampleValid = false;
     this.physicalMouseDeduplicator.clear();
@@ -14050,6 +14215,7 @@ struct RemotePage {
     }
     this.pointerDelivery?.resetTarget();
     this.currentDisplay = display;
+    this.resolutionMenuExpanded = false;
     this.showDisplaySwitchHint(display);
     // The cached position belongs to the previous display until a fresh peer
     // position or display acknowledgement advances the sequence.

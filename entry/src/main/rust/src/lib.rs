@@ -12,6 +12,7 @@ mod file_transfer_state;
 mod file_clipboard;
 mod session_recovery;
 mod multi_display_routing;
+mod display_controls;
 mod trusted_device;
 use file_transfer_state::{TransferWatchdog, UploadTransferState, TRANSFER_IDLE_TIMEOUT};
 use performance::PerformanceConfig;
@@ -95,6 +96,10 @@ static CURRENT_CLIENT_ID: Mutex<String> = Mutex::new(String::new());
 static DISPLAY_COUNT: Mutex<i32> = Mutex::new(1);
 static CURRENT_DISPLAY: Mutex<i32> = Mutex::new(0);
 static DISPLAY_INFOS: Mutex<Vec<(i32, i32, i32, i32, bool)>> = Mutex::new(Vec::new());
+static DISPLAY_CONTROLS: std::sync::LazyLock<Mutex<display_controls::DisplayControls>> =
+    std::sync::LazyLock::new(|| Mutex::new(display_controls::DisplayControls::default()));
+// The common pointer path must not take an extra mutex on every move.
+static DISPLAY_RESIZE_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 static PEER_SUPPORTS_MULTI_DISPLAY_FRAMES: AtomicBool = AtomicBool::new(false);
 static LAST_DROPPED_DISPLAY_FRAME_LOG_MS: AtomicU64 = AtomicU64::new(0);
 static PEER_IS_ANDROID: AtomicBool = AtomicBool::new(false);
@@ -496,6 +501,10 @@ fn reset_display_state() {
     }
     if let Ok(mut guard) = DISPLAY_INFOS.lock() {
         guard.clear();
+    }
+    if let Ok(mut controls) = DISPLAY_CONTROLS.lock() {
+        *controls = display_controls::DisplayControls::default();
+        DISPLAY_RESIZE_IN_FLIGHT.store(false, Ordering::SeqCst);
     }
     PEER_SUPPORTS_MULTI_DISPLAY_FRAMES.store(false, Ordering::SeqCst);
     LAST_DROPPED_DISPLAY_FRAME_LOG_MS.store(0, Ordering::Relaxed);
@@ -1687,6 +1696,7 @@ pub extern "C" fn rust_send_secondary_mouse_event(display: i32, x: f64, y: f64,
 pub extern "C" fn rust_send_secondary_wheel(display: i32, x: f64, y: f64,
                                              delta_x: f64, delta_y: f64, modifier_mask: i32) -> i32 {
     let Ok(_guard) = DISPLAY_SUBSCRIPTION_LOCK.lock() else { return -1; };
+    if display_resize_pending() { return -3; }
     if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) ||
         display < 0 || SECONDARY_DISPLAY.load(Ordering::SeqCst) != display ||
         !x.is_finite() || !y.is_finite() || !delta_x.is_finite() || !delta_y.is_finite() { return -1; }
@@ -3238,6 +3248,77 @@ pub extern "C" fn rust_get_current_display() -> i32 {
     CURRENT_DISPLAY.try_lock().map(|guard| *guard).unwrap_or(0)
 }
 
+fn display_resize_pending() -> bool {
+    if !DISPLAY_RESIZE_IN_FLIGHT.load(Ordering::SeqCst) { return false; }
+    let Ok(controls) = DISPLAY_CONTROLS.lock() else { return true; };
+    let pending = controls.resizing(SESSION_ID.load(Ordering::SeqCst), std::time::Instant::now());
+    if !pending { DISPLAY_RESIZE_IN_FLIGHT.store(false, Ordering::SeqCst); }
+    pending
+}
+
+#[no_mangle]
+pub extern "C" fn rust_get_display_controls() -> *mut c_char {
+    let display = CURRENT_DISPLAY.lock().map(|d| *d).unwrap_or(-1);
+    let (_, _, width, height) = session_health::display_rect_for_index(display, &DISPLAY_INFOS)
+        .unwrap_or((0, 0, 0, 0));
+    let controls = DISPLAY_CONTROLS.lock().ok();
+    let session = if CONNECTION_ACTIVE.load(Ordering::SeqCst) && !FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        SESSION_ID.load(Ordering::SeqCst)
+    } else { 0 };
+    let json = controls.and_then(|c| serde_json::to_string(&c.snapshot(session, display,
+        display_controls::Mode { width, height }, std::time::Instant::now())).ok())
+        .unwrap_or_else(|| "{}".into());
+    CString::new(json).unwrap_or_default().into_raw()
+}
+
+#[no_mangle]
+pub extern "C" fn rust_request_display_resolution(display: i32, width: i32, height: i32) -> i32 {
+    let Ok(_route) = DISPLAY_SUBSCRIPTION_LOCK.lock() else { return -1; };
+    let session = SESSION_ID.load(Ordering::SeqCst);
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) ||
+        display < 0 || CURRENT_DISPLAY.lock().ok().map(|d| *d) != Some(display) { return -1; }
+    let target = display_controls::Mode { width, height };
+    let Ok(mut controls) = DISPLAY_CONTROLS.lock() else { return -1; };
+    if !controls.begin_resize(session, display, target, std::time::Instant::now()) { return -2; }
+    DISPLAY_RESIZE_IN_FLIGHT.store(true, Ordering::SeqCst);
+    let addressed = PEER_SUPPORTS_MULTI_DISPLAY_FRAMES.load(Ordering::SeqCst);
+    if enqueue_peer_message_for_session(session, display_controls::resize_message(display, target, addressed)).is_err() {
+        controls.cancel_resize();
+        DISPLAY_RESIZE_IN_FLIGHT.store(false, Ordering::SeqCst);
+        return -3;
+    }
+    0
+}
+
+#[no_mangle]
+pub extern "C" fn rust_confirm_display_resolution(display: i32, width: i32, height: i32) -> i32 {
+    let Ok(_route) = DISPLAY_SUBSCRIPTION_LOCK.lock() else { return 0; };
+    if CURRENT_DISPLAY.lock().ok().map(|d| *d) != Some(display) { return 0; }
+    let Some((_, _, reported_width, reported_height)) = session_health::display_rect_for_index(display, &DISPLAY_INFOS)
+        else { return 0; };
+    let Ok(mut controls) = DISPLAY_CONTROLS.lock() else { return 0; };
+    if !controls.confirm_resize(SESSION_ID.load(Ordering::SeqCst), display,
+        display_controls::Mode { width: reported_width, height: reported_height },
+        display_controls::Mode { width, height }, std::time::Instant::now()) { return 0; }
+    DISPLAY_RESIZE_IN_FLIGHT.store(false, Ordering::SeqCst);
+    1
+}
+
+#[no_mangle]
+pub extern "C" fn rust_add_virtual_display() -> i32 {
+    let Ok(_route) = DISPLAY_SUBSCRIPTION_LOCK.lock() else { return -1; };
+    let session = SESSION_ID.load(Ordering::SeqCst);
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) || display_resize_pending() {
+        return -1;
+    }
+    let index = DISPLAY_CONTROLS.lock().ok().and_then(|c| c.add_index(session));
+    let Some(index) = index else { return -2; };
+    if enqueue_peer_message_for_session(session, display_controls::add_virtual_display_message(index)).is_err() {
+        return -3;
+    }
+    0
+}
+
 #[no_mangle]
 pub extern "C" fn rust_get_remote_cursor_position(
     x: *mut i32,
@@ -3320,6 +3401,7 @@ pub extern "C" fn rust_switch_display(display: i32) -> i32 {
         return -1;
     }
     let Ok(_guard) = DISPLAY_SUBSCRIPTION_LOCK.lock() else { return -1; };
+    if display_resize_pending() { return -4; }
     if let Ok(mut guard) = CURRENT_DISPLAY.lock() {
         *guard = display;
     }
@@ -3384,6 +3466,7 @@ pub extern "C" fn rust_set_secondary_display(display: i32) -> i32 {
         return send_capture_display_set(vec![primary]);
     }
     if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) { return -1; }
+    if display_resize_pending() { return -4; }
     if rust_is_secondary_display_supported() == 0 {
         return -2;
     }
@@ -6704,10 +6787,11 @@ async fn handle_peer_bytes(
                             && version_at_least(&info.version, [1, 2, 4]),
                         Ordering::SeqCst,
                     );
-                    let display_count = info.displays.len().max(1) as i32;
+                    let display_count = info.displays.len().min(display_controls::MAX_DISPLAYS).max(1) as i32;
                     let displays: Vec<(i32, i32, i32, i32, bool)> = info
                         .displays
                         .iter()
+                        .take(display_controls::MAX_DISPLAYS)
                         .map(|display| {
                             (
                                 display.x,
@@ -6726,6 +6810,12 @@ async fn handle_peer_bytes(
                     }
                     if let Ok(mut guard) = DISPLAY_INFOS.lock() {
                         *guard = displays;
+                    }
+                    if let Ok(mut controls) = DISPLAY_CONTROLS.lock() {
+                        if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                            controls.authenticate(session_id, info.platform.eq_ignore_ascii_case("windows"),
+                                &info.displays, info.current_display, info.resolutions.as_ref(), &info.platform_additions);
+                        }
                     }
                     emit_event(&format!(
                         "login response: ok/peer info platform={} version={} displays={} current={}",
@@ -6773,6 +6863,19 @@ async fn handle_peer_bytes(
             "file_clipboard"
         }
         Some(message::Union::Misc(misc_msg)) => handle_misc_message(misc_msg, session_id),
+        Some(message::Union::PeerInfo(info)) => {
+            apply_display_topology(info, session_id);
+            "peer_display_topology"
+        }
+        Some(message::Union::MessageBox(message_box)) if message_box.title == "Virtual display" => {
+            if let Ok(mut controls) = DISPLAY_CONTROLS.lock() {
+                if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                    controls.note_virtual_error(session_id);
+                }
+            }
+            // The peer message can contain arbitrary text. Expose only the failure counter.
+            "virtual_display_notice"
+        }
         Some(message::Union::AudioFrame(frame)) => {
             handle_audio_frame(&frame.data);
             "audio_frame"
@@ -7191,10 +7294,38 @@ fn set_file_transfer_status_detail(
     }
 }
 
+fn apply_display_topology(info: hbb_common::message_proto::PeerInfo, session_id: u64) {
+    let Ok(_route) = DISPLAY_SUBSCRIPTION_LOCK.lock() else { return; };
+    let Ok(mut controls) = DISPLAY_CONTROLS.lock() else { return; };
+    if SESSION_ID.load(Ordering::SeqCst) != session_id || !controls.is_authenticated(session_id) { return; }
+    let displays: Vec<_> = info.displays.iter().take(display_controls::MAX_DISPLAYS)
+        .map(|d| (d.x, d.y, d.width, d.height, d.cursor_embedded)).collect();
+    let count = displays.len();
+    if let Ok(mut current) = DISPLAY_INFOS.lock() { *current = displays; }
+    if let Ok(mut current) = DISPLAY_COUNT.lock() { *current = count.max(1) as i32; }
+    controls.update_topology(session_id, &info.displays, &info.platform_additions);
+    // The stock update puts zero in current_display, even if another screen is selected.
+    let active = CURRENT_DISPLAY.lock().map(|d| *d).unwrap_or(-1);
+    let request_modes = PEER_SUPPORTS_MULTI_DISPLAY_FRAMES.load(Ordering::SeqCst) &&
+        controls.take_mode_query(session_id, active);
+    drop(controls);
+    if request_modes {
+        let _ = enqueue_peer_message_for_session(session_id, display_controls::mode_query_message(active));
+    }
+    REMOTE_CURSOR_SEQUENCE.fetch_add(1, Ordering::SeqCst);
+}
+
 fn handle_misc_message(misc_msg: Misc, session_id: u64) -> &'static str {
     match misc_msg.union {
         Some(misc::Union::PermissionInfo(permission)) => {
             let kind = permission.permission.value();
+            if kind == 0 {
+                if let Ok(mut controls) = DISPLAY_CONTROLS.lock() {
+                    if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                        controls.permission(session_id, permission.enabled);
+                    }
+                }
+            }
             if matches!(kind, 2 | 4) && SESSION_ID.load(Ordering::SeqCst) == session_id {
                 if let Ok(mut state) = file_clipboard_state().lock() {
                     if SESSION_ID.load(Ordering::SeqCst) == session_id {
@@ -7229,7 +7360,9 @@ fn handle_misc_message(misc_msg: Misc, session_id: u64) -> &'static str {
             "misc_audio_format"
         }
         Some(misc::Union::SwitchDisplay(display)) => {
-            let index = display.display.max(0) as usize;
+            if display.display < 0 || display.display as usize >= display_controls::MAX_DISPLAYS ||
+                SESSION_ID.load(Ordering::SeqCst) != session_id { return "misc_switch_display_ignored"; }
+            let index = display.display as usize;
             // The HarmonyOS client owns a single selected surface. Keep the
             // local selection as the source of truth because an acknowledgement
             // from an old subscription can still be queued ahead of the new
@@ -7255,6 +7388,11 @@ fn handle_misc_message(misc_msg: Misc, session_id: u64) -> &'static str {
                     },
                     display.cursor_embedded,
                 );
+            }
+            if let Ok(mut controls) = DISPLAY_CONTROLS.lock() {
+                if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                    controls.update_modes(session_id, display.display, display.resolutions.as_ref());
+                }
             }
             REMOTE_CURSOR_SEQUENCE.fetch_add(1, Ordering::SeqCst);
             emit_event(&format!(
@@ -7913,6 +8051,9 @@ fn current_display_origin() -> (i32, i32) {
 }
 
 fn queue_peer_message(msg: PeerMessage) -> i32 {
+    if let Some(message::Union::MouseEvent(mouse)) = &msg.union {
+        if !display_controls::is_button_release(mouse.mask) && display_resize_pending() { return -3; }
+    }
     trace_input_message("queue", &msg);
     if !CONNECTION_ACTIVE.load(Ordering::SeqCst) {
         emit_event("peer message send failed: not connected");

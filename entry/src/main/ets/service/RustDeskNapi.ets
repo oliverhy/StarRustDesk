@@ -4,6 +4,7 @@ import { fileUri } from '@kit.CoreFileKit';
 import { unifiedDataChannel, uniformDataStruct } from '@kit.ArkData';
 import { RELEASE_NOTES_VERSION, RELEASE_NOTES_BUILD } from '../widget/ReleaseNotesDialog'
 import type { AddressBookCredential } from './RustDeskApiService'
+import { RemoteDisplayControlInfo, RemoteDisplayFrame } from '../model/RemoteDisplayResolution'
 
 export interface RemoteSecurityOptions {
   lockAfterDisconnect: boolean
@@ -60,7 +61,7 @@ export interface PeerInfo {
   online: boolean
 }
 
-export interface VideoFrameInfo {
+export interface VideoFrameInfo extends RemoteDisplayFrame {
   hasFrame: boolean
   width: number
   height: number
@@ -386,6 +387,26 @@ export class RustDeskNapi {
 
   static getCurrentDisplay(): number {
     return (rustdeskNapi as ESObject).getCurrentDisplay()
+  }
+
+  static getDisplayControls(): RemoteDisplayControlInfo {
+    try {
+      const raw = JSON.parse(rustdeskNapi.getDisplayControls()) as RemoteDisplayControlInfo;
+      if (Array.isArray(raw.modes) && raw.activeMode !== undefined && typeof raw.display === 'number') return raw;
+    } catch (_error) {}
+    return new RemoteDisplayControlInfo();
+  }
+
+  static requestDisplayResolution(display: number, width: number, height: number): number {
+    return rustdeskNapi.requestDisplayResolution(display, width, height);
+  }
+
+  static confirmDisplayResolution(display: number, width: number, height: number): boolean {
+    return rustdeskNapi.confirmDisplayResolution(display, width, height) === 1;
+  }
+
+  static addVirtualDisplay(): number {
+    return rustdeskNapi.addVirtualDisplay();
   }
 
   static getRemoteCursorPosition(): RemoteCursorPosition {

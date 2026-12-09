@@ -1,3 +1,5 @@
+import type { RemoteResolutionMode } from './RemoteDisplayResolution';
+
 // Visual contract extracted from the approved 2026-10-13 six-menu prototype.
 // Dimensions are logical vp. Only large fonts/small windows override the baseline.
 export class RemoteGlassMenuState {
@@ -13,6 +15,14 @@ export class RemoteGlassMenuState {
   keyboardItems: string[] = [];
   displayCount: number = 1;
   currentDisplay: number = 0;
+  remoteResolutionLabel: string = '';
+  remoteResolutionModes: RemoteResolutionMode[] = [];
+  remoteActiveMode: RemoteResolutionMode = { width: 0, height: 0 };
+  resolutionMenuExpanded: boolean = false;
+  displayControlsBusy: boolean = false;
+  changingResolution: boolean = false;
+  canAddVirtualDisplay: boolean = false;
+  addingVirtualDisplay: boolean = false;
   canExtendDisplay: boolean = false;
   extendedDisplay: number = -1;
   displaySwipe: boolean = true;
@@ -138,6 +148,11 @@ export function glassMenuMetrics(state: RemoteGlassMenuState, width: number, hei
       (state.inputTools.length > 0 ? 9 + state.inputTools.length * rowHeight : 0);
     if (state.category === 'more') content = headerHeight + state.items.length * rowHeight;
     if (state.note) content += Math.ceil(32 * scale) + 4;
+  }
+  if (state.category === 'screens') {
+    if (state.remoteResolutionLabel) content += rowHeight + 5;
+    if (state.resolutionMenuExpanded && !state.displayControlsBusy) content += state.remoteResolutionModes.length * (rowHeight + 3);
+    if (state.canAddVirtualDisplay || state.addingVirtualDisplay) content += rowHeight + 5;
   }
   const contentHeight = content;
   const maxHeight = Math.max(1, vh - margin * 2 - 8);

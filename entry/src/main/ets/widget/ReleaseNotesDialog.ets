@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.16'
-export const RELEASE_NOTES_BUILD: string = '2000016'
+export const RELEASE_NOTES_VERSION: string = '2.0.17'
+export const RELEASE_NOTES_BUILD: string = '2000017'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,11 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.0.17（2000017）· 远端分辨率与虚拟显示器', [
+            '新增远端分辨率设置。在「控 → 屏幕」中可切换远端实际支持的分辨率。',
+            '分辨率切换后自动重新对齐鼠标与画面，减少点击偏移。',
+            'Windows 被控端支持时，可在「控 → 屏幕」手动添加 RustDesk 虚拟显示器，方便无显示器时远控。'
+          ])
           this.buildSection('2.0.16（2000016）· 剪贴板与文件复制粘贴', [
             '鸿蒙 PC 粘贴文字前先同步本机剪贴板，减少粘贴到旧内容。',
             '新增文件剪贴板，可复制文件和文件夹，兼容新旧版本的 Windows RustDesk。',

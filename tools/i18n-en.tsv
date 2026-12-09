@@ -1902,6 +1902,17 @@ ID / 中继服务器、在线查询与地址簿	ID / relay, online status and ad
 ID / 中继服务器	ID / relay server
 配置自建服务器地址和密钥	Set the self-hosted server address and key
 配置	Configure
+远端分辨率	Remote resolution
+添加虚拟显示器	Add virtual display
+正在添加虚拟显示器…	Adding virtual display…
+虚拟显示器已添加，请在屏幕菜单中选择	Virtual display added. Select it in the Screens menu.
+未确认添加成功，请检查被控端的虚拟显示驱动	The remote device did not confirm the addition. Check its virtual display driver.
+被控端未提供此分辨率	The remote device does not offer this resolution.
+未能发送分辨率请求	Could not send the resolution request.
+远端分辨率已更新	Remote resolution updated.
+被控端未确认分辨率切换	The remote device did not confirm the resolution change.
+将在 Windows 被控端添加一个虚拟显示器。可能需要在被控端确认显示驱动安装；不会自动切换当前屏幕。	This adds a virtual display to the remote Windows PC. The remote PC may ask you to approve the display driver. The current screen will not switch automatically.
+未能发送虚拟显示器请求	Could not send the virtual display request.
 备份密码	Backup password
 查看	View
 加入	Join

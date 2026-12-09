@@ -1491,6 +1491,47 @@ static napi_value GetCurrentDisplay(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+static napi_value GetDisplayControls(napi_env env, napi_callback_info info) {
+    const bool connected = g_connectionStatus.load() == 2;
+    char* controls = connected ? rust_get_display_controls() : nullptr;
+    napi_value ret;
+    napi_create_string_utf8(env, controls ? controls : "{}", NAPI_AUTO_LENGTH, &ret);
+    if (controls) rust_free_string(controls);
+    return ret;
+}
+
+static napi_value ChangeDisplayResolution(napi_env env, napi_callback_info info, bool confirm) {
+    size_t argc = 3;
+    napi_value args[3] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t display = -1, width = 0, height = 0;
+    int result = confirm ? 0 : -1;
+    if (argc == 3 && g_connectionStatus.load() == 2 &&
+        napi_get_value_int32(env, args[0], &display) == napi_ok &&
+        napi_get_value_int32(env, args[1], &width) == napi_ok &&
+        napi_get_value_int32(env, args[2], &height) == napi_ok) {
+        result = confirm ? rust_confirm_display_resolution(display, width, height) :
+            rust_request_display_resolution(display, width, height);
+    }
+    napi_value ret;
+    napi_create_int32(env, result, &ret);
+    return ret;
+}
+
+static napi_value RequestDisplayResolution(napi_env env, napi_callback_info info) {
+    return ChangeDisplayResolution(env, info, false);
+}
+
+static napi_value ConfirmDisplayResolution(napi_env env, napi_callback_info info) {
+    return ChangeDisplayResolution(env, info, true);
+}
+
+static napi_value AddVirtualDisplay(napi_env env, napi_callback_info info) {
+    napi_value ret;
+    napi_create_int32(env, g_connectionStatus.load() == 2 ? rust_add_virtual_display() : -1, &ret);
+    return ret;
+}
+
 static napi_value SwitchDisplay(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
@@ -3046,6 +3087,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"isPeerAndroid", nullptr, IsPeerAndroid, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDisplayCount", nullptr, GetDisplayCount, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getCurrentDisplay", nullptr, GetCurrentDisplay, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getDisplayControls", nullptr, GetDisplayControls, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"requestDisplayResolution", nullptr, RequestDisplayResolution, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"confirmDisplayResolution", nullptr, ConfirmDisplayResolution, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"addVirtualDisplay", nullptr, AddVirtualDisplay, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getRemoteCursorPosition", nullptr, GetRemoteCursorPosition, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getRemoteCursorData", nullptr, GetRemoteCursorData, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"switchDisplay", nullptr, SwitchDisplay, nullptr, nullptr, nullptr, napi_default, nullptr},

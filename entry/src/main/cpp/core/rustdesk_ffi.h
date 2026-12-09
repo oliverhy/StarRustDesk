@@ -82,6 +82,10 @@ int rust_cancel_file_transfer(void);
 char* rust_take_remote_clipboard_text(void);
 int rust_get_display_count(void);
 int rust_get_current_display(void);
+char* rust_get_display_controls(void);
+int rust_request_display_resolution(int display, int width, int height);
+int rust_confirm_display_resolution(int display, int width, int height);
+int rust_add_virtual_display(void);
 int rust_get_remote_cursor_position(int32_t* x, int32_t* y, uint64_t* sequence);
 int rust_get_remote_cursor_data(uint64_t* id, int32_t* hotx, int32_t* hoty,
                                 int32_t* width, int32_t* height, uint64_t* sequence,
