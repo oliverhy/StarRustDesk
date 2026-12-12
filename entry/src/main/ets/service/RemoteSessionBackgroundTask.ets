@@ -88,7 +88,8 @@ export class RemoteSessionBackgroundTask {
 
   static syncForConnectionStatus(status: ConnectionStatus): void {
     const desired: boolean = status === ConnectionStatus.CONNECTING ||
-      status === ConnectionStatus.CONNECTED || status === ConnectionStatus.WAITING_2FA
+      status === ConnectionStatus.CONNECTED || status === ConnectionStatus.WAITING_2FA ||
+      status === ConnectionStatus.WAITING_PASSWORD || status === ConnectionStatus.WAITING_PEER_APPROVAL
     if (desired && !RemoteSessionBackgroundTask.sessionDesired) {
       RemoteSessionBackgroundTask.userSuppressed = false
       RemoteSessionBackgroundTask.clearRetry()

@@ -203,12 +203,19 @@ async function login(api, provider = 'official') {
   assert.equal(options.get('saved-connections'), 'invalid');
   // Account transport is opt-in and only restored for the same API/network.
   const pro = new Api(); pro.configure('https://pro.test', 'official', false);
+  assert.equal(pro.connectionAuthorizationHint(), '');
   await assert.rejects(pro.login('alice', 'password', false, true), /公钥/);
+  options.set('api-server', 'https://pro.test');
   options.set('custom-rendezvous-server', 'id.pro.test'); options.set('key', 'public-key');
+  respond({ type: 'access_token', access_token: 'address-book-only-token' });
+  await pro.login('alice', 'password', false, false);
+  assert.match(pro.connectionAuthorizationHint(), /仅|未启用连接认证/);
+  assert.equal(transportContext, '', 'a login hint must not silently bind or send a token');
   respond({ type: 'access_token', access_token: 'pro-token' });
   await pro.login('alice', 'password', true, true);
   assert.equal(JSON.parse(transportContext).token, 'pro-token');
   assert.equal(JSON.parse(transportContext).rendezvous, 'id.pro.test');
+  assert.match(pro.connectionAuthorizationHint(), /未通过当前账号的连接校验/);
   assert.equal(stored.boundRendezvous, 'id.pro.test');
   const restored = new Api(); respond({ name: 'alice' });
   assert.equal(await restored.restore(), true);
@@ -216,6 +223,7 @@ async function login(api, provider = 'official') {
   assert.equal(await new Api().restore(), false);
   options.set('api-server', 'https://pro.test');
   options.set('custom-rendezvous-server', 'other-id.test');
+  assert.match(pro.connectionAuthorizationHint(), /配置不匹配/);
   const changedNetwork = new Api(); respond({ name: 'alice' });
   assert.equal(await changedNetwork.restore(), true);
   assert.equal(transportContext, ''); assert.match(changedNetwork.warning, /配置已改变/);

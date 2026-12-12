@@ -6,11 +6,11 @@ const read=p=>fs.readFileSync(path.join(root,p),'utf8').replace(/\r/g,'');
 const source=read('entry/src/main/ets/pages/ConnectionPage.ets');
 const editor=read('entry/src/main/ets/widget/SavedConnectionEditorDialog.ets');
 const model=read('entry/src/main/ets/model/SavedConnectionEditing.ets').replace(/export /g,'');
-function method(s,name){const start=s.search(new RegExp(`\\n  (?:async )?${name}\\(`));assert(start>=0,name);return s.slice(start,s.indexOf('\n  }',start)+4);}
+function method(s,name){const start=s.search(new RegExp(`\\n  (?:private )?(?:async )?${name}\\(`));assert(start>=0,name);return s.slice(start,s.indexOf('\n  }',start)+4);}
 const names=['saveCurrentConnection','currentConnectionScope','findDuplicateConnection','showDuplicateConnection',
   'requestForCurrentForm','requestForSavedConnection','saveConnectionDraft','cloneSavedConnections','persistSavedConnections',
   'savedConnectionForPassword','hasSavedConnectionPassword','connectionPasswordForUse','connectSavedConnection',
-  'clearConnectionForm','normalizeRemoteId','confirmConnectionPassword','closeConnectionPasswordDialog','restorePasswordDialogKeyboardAvoidMode','saveEditedConnection','readEditorGameMode','onRemoteIdChanged','closeConnectionEditor','openNewSavedConnection','connectionFormSignature','loadSavedConnections'];
+  'clearConnectionForm','normalizeRemoteId','rememberVerifiedConnectionPassword','saveEditedConnection','readEditorGameMode','onRemoteIdChanged','closeConnectionEditor','openNewSavedConnection','connectionFormSignature','loadSavedConnections'];
 function compile(s,ctx){const out=ts.transpileModule(s,{compilerOptions:{target:ts.ScriptTarget.ES2021},reportDiagnostics:true});assert.equal(out.diagnostics.length,0);vm.runInContext(out.outputText,ctx);}
 const row=(id,remoteId,name='Office',password='old-secret')=>({id,remoteId,name,password,performancePreset:'smooth',groupId:'work'});
 function fixture(rows=[]){
@@ -51,7 +51,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
 (async()=>{
  await test('control and file-only dispatch only the linked ID with mandatory verification; malformed links do not dial',async()=>{
    const f=fixture([{...row('a','192.0.2.1'),linkedDeviceId:'VerifiedID'}]), calls=[];
-   Object.assign(f.context,{AppStorage:{setOrCreate(){}},router:{pushUrl(){}},ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1},
+   Object.assign(f.context,{AppStorage:{setOrCreate(){}},router:{pushUrl(){}},ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
      RustDeskTheme:{ERROR:0,WARNING:1},ConnectionService:{connect:async(...args)=>{calls.push(args);return 1;}}});
    compile('class RealPage {'+method(source,'onConnect')+'} globalThis.dial=RealPage.prototype.onConnect;',f.context);
    f.p.syncConnectionState=()=>0;
@@ -210,11 +210,11 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
  });
  await test('remember password updates only the pending peer, leaving form and other rows untouched',async()=>{
    const a=row('a','123456','Office',''),b=row('b','654321','Home','other-secret');const f=fixture([a,b]);
-   Object.assign(f.p,{remoteId:b.remoteId,connectionName:'User draft',password:'form-secret',pendingConnectionRequest:f.p.requestForSavedConnection(a),
-     connectionPasswordDraft:'entered-secret',rememberConnectionPassword:true,pendingFileOnly:false});
-   await f.p.confirmConnectionPassword();assert.equal(f.secrets.get('a'),'entered-secret');assert.equal(f.secrets.get('b'),'other-secret');
+   Object.assign(f.p,{remoteId:b.remoteId,connectionName:'User draft',password:'form-secret'});
+   await f.p.rememberVerifiedConnectionPassword(f.p.requestForSavedConnection(a),{...a},'entered-secret');
+   assert.equal(f.secrets.get('a'),'entered-secret');assert.equal(f.secrets.get('b'),'other-secret');
    assert.equal(f.p.connectionName,'User draft');assert.equal(f.p.password,'form-secret');assert.equal(f.p.remoteId,b.remoteId);
-   assert.equal(f.p.connectionRequest.draft.remoteId,a.remoteId);assert.equal(f.p.connectionRequest.draft.password,'entered-secret');
+   assert.equal(f.p.connectionRequest,undefined,'remembering must not redial the connection');
  });
  await test('save completion cannot erase a newer homepage draft typed while credential writes wait',async()=>{
    const f=fixture();Object.assign(f.p,{remoteId:'123456',connectionName:'Original draft',password:'typed-secret',passwordEditMode:'replace'});
@@ -223,10 +223,11 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    assert.equal(f.p.savedConnections[0].name,'Original draft');assert.equal(f.p.connectionName,'New unsaved name');
    assert.equal(f.p.osPasswordDraft,'new-unsaved-os-secret');assert.equal(f.p.password,'typed-secret');
  });
- await test('remember password rejects a pending record whose ID was replaced while dialog was open',async()=>{
-   const a=row('a','123456','Office','');const f=fixture([a]);f.p.pendingConnectionRequest=f.p.requestForSavedConnection(a);
-   Object.assign(f.p,{connectionPasswordDraft:'entered-secret',rememberConnectionPassword:true});f.p.savedConnections[0].remoteId='654321';
-   await f.p.confirmConnectionPassword();assert.match(f.p.connectionPasswordError,/已改变/);assert.equal(f.secrets.has('a'),false);assert.equal(f.dirty,0);
+ await test('remember password rejects a record whose ID was replaced during login',async()=>{
+   const a=row('a','123456','Office','');const f=fixture([a]);const request=f.p.requestForSavedConnection(a);
+   f.p.savedConnections[0].remoteId='654321';
+   await assert.rejects(f.p.rememberVerifiedConnectionPassword(request,{...a},'entered-secret'),/could not be saved/);
+   assert.equal(f.secrets.has('a'),false);assert.equal(f.dirty,0);
  });
  await test('official-style editor keeps existing device IDs fixed; new device changes reset sensitive choices',()=>{
    const f=fixture();compile(`class Editor {${['identityChanged','changeRemoteId','cancelPasswordReplacement'].map(n=>method(editor,n)).join('\n')}} globalThis.Editor=Editor;`,f.context);

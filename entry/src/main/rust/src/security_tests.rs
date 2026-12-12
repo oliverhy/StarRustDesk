@@ -281,7 +281,7 @@ fn login_challenge_reaches_the_network_and_diagnostics_never_include_secrets() {
     // a loopback peer. Receiving LoginRequest proves this is not just queue success.
     let previous_callback = EVENT_CALLBACK.lock().unwrap().replace(collect_login_event);
     LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().clear();
-    let session_id = SESSION_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    let session_id = advance_session();
     FILE_ONLY_SESSION.store(false, Ordering::SeqCst);
     CURRENT_PEER_ID.lock().unwrap().clone_from(&"case-Sensitive-peer".to_string());
     *PASSWORD_HASH.lock().unwrap() = b"private-login-password".to_vec();
@@ -321,6 +321,99 @@ fn login_challenge_reaches_the_network_and_diagnostics_never_include_secrets() {
     }
     *EVENT_CALLBACK.lock().unwrap() = previous_callback;
     PASSWORD_HASH.lock().unwrap().clear();
+}
+
+#[test]
+fn peer_password_uses_the_existing_socket_and_keeps_second_factor_separate() {
+    use hbb_common::message_proto::LoginResponse;
+
+    async fn read_login(peer: &mut Stream) -> LoginRequest {
+        let bytes = peer.next_timeout(1500).await.expect("missing login request").unwrap();
+        match PeerMessage::parse_from_bytes(&bytes).unwrap().union {
+            Some(message::Union::LoginRequest(login)) => login,
+            _ => panic!("expected login request"),
+        }
+    }
+    async fn error(peer: &mut Stream, reason: &str, event: &str) {
+        LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().clear();
+        let mut response = PeerMessage::new();
+        response.set_login_response(LoginResponse {
+            union: Some(login_response::Union::Error(reason.into())), ..Default::default()
+        });
+        peer.send(&response).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().iter().any(|line| line.starts_with(event)) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+    }
+
+    let old_callback = EVENT_CALLBACK.lock().unwrap().replace(collect_login_event);
+    let id = advance_session();
+    FILE_ONLY_SESSION.store(false, Ordering::SeqCst);
+    CONNECTION_ACTIVE.store(true, Ordering::SeqCst);
+    *CURRENT_PEER_ID.lock().unwrap() = "fixture".into();
+    PASSWORD_HASH.lock().unwrap().clear();
+    *CURRENT_CONNECTION_CONFIG.lock().unwrap() = Some(ConnectionConfig {
+        public_server: false, peer: "fixture".into(), password: String::new(),
+        rendezvous_addr: String::new(), relay_override: String::new(), key: String::new(),
+        client_hwid: Vec::new(), client_id: String::new(), os_password: String::new(),
+    });
+    runtime().block_on(async {
+        let (client, mut peer) = stream_pair().await;
+        let trust = Arc::new(Mutex::new(trusted_device::Session::unavailable(id, false)));
+        assert!(install_trusted_session(id, &trust));
+        spawn_receive_loop(id, client, None, trust, None);
+        let hash = Hash { salt: "fixture-salt".into(), challenge: "fixture-challenge".into(), ..Default::default() };
+        let wrong = CString::new("fixture-rejected-secret").unwrap();
+        let right = CString::new("fixture-approved-secret").unwrap();
+        assert_ne!(rust_submit_peer_password(wrong.as_ptr()), 0);
+        let mut challenge = PeerMessage::new();
+        challenge.set_hash(hash.clone());
+        peer.send(&challenge).await.unwrap();
+        assert!(read_login(&mut peer).await.password.is_empty());
+        error(&mut peer, "No Password Access", "peer-login: awaiting_remote_approval").await;
+        assert_ne!(rust_submit_peer_password(wrong.as_ptr()), 0);
+        error(&mut peer, "Empty Password", "peer-login: password_required").await;
+        assert_eq!(rust_submit_peer_password(wrong.as_ptr()), 0);
+        assert_ne!(rust_submit_peer_password(wrong.as_ptr()), 0);
+        let login = read_login(&mut peer).await;
+        assert_eq!(login.password.as_ref(), login_challenge_response(wrong.as_bytes(), false, &hash).as_slice());
+        error(&mut peer, "Wrong Password", "peer-login: password_wrong").await;
+        assert!(CURRENT_CONNECTION_CONFIG.lock().unwrap().as_ref().unwrap().password.is_empty());
+        assert!(peer.next_timeout(25).await.is_none(), "a rejected password must not be replayed");
+        assert_eq!(rust_submit_peer_password(right.as_ptr()), 0);
+        let login = read_login(&mut peer).await;
+        assert_eq!(login.password.as_ref(), login_challenge_response(right.as_bytes(), false, &hash).as_slice());
+        let log = LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().join("\n");
+        assert!(!log.contains("fixture-approved-secret") && !log.contains("fixture-rejected-secret"));
+        error(&mut peer, "2FA Required", "login response: 2fa-required").await;
+        assert_ne!(rust_submit_peer_password(right.as_ptr()), 0);
+        assert!(CURRENT_CONNECTION_CONFIG.lock().unwrap().as_ref().unwrap().password.is_empty());
+        let auth = CString::new("900123").unwrap();
+        let blank = CString::new("").unwrap();
+        assert_eq!(rust_send_2fa(auth.as_ptr(), blank.as_ptr(), 0), 0);
+        let bytes = peer.next_timeout(1500).await.unwrap().unwrap();
+        assert!(matches!(PeerMessage::parse_from_bytes(&bytes).unwrap().union, Some(message::Union::Auth2fa(_))));
+        let mut accepted = PeerMessage::new();
+        accepted.set_login_response(LoginResponse {
+            union: Some(login_response::Union::PeerInfo(Default::default())), ..Default::default()
+        });
+        peer.send(&accepted).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if CURRENT_CONNECTION_CONFIG.lock().unwrap().as_ref().unwrap().password.as_bytes() == right.as_bytes() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+    });
+    finish_peer_task(id, false);
+    advance_session();
+    *CURRENT_CONNECTION_CONFIG.lock().unwrap() = None;
+    CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
+    *EVENT_CALLBACK.lock().unwrap() = old_callback;
 }
 
 #[test]
@@ -1254,7 +1347,7 @@ fn unsigned_file_only_session_reports_specific_error_without_sending_login() {
     impl Drop for Restore { fn drop(&mut self) { *EVENT_CALLBACK.lock().unwrap() = self.0; } }
     let _restore = Restore(EVENT_CALLBACK.lock().unwrap().replace(capture));
     EVENTS.lock().unwrap().clear();
-    let session_id = SESSION_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    let session_id = advance_session();
     FILE_ONLY_SESSION.store(true, Ordering::SeqCst);
     INSECURE_SESSION_REASON.store(INSECURE_NONE, Ordering::SeqCst);
     runtime().block_on(async {

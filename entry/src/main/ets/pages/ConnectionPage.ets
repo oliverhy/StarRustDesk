@@ -2,7 +2,7 @@ import { readableInputHeight } from '../theme/ReadableLayout'
 import { ReadableButtonModifier } from '../theme/ReadableButtonModifier'
 import { ButtonShapeModifier } from '../theme/ButtonShapeModifier'
 import { common } from '@kit.AbilityKit'
-import { KeyboardAvoidMode, promptAction, router } from '@kit.ArkUI'
+import { promptAction, router } from '@kit.ArkUI'
 import { fileIo, picker } from '@kit.CoreFileKit'
 import { util } from '@kit.ArkTS'
 import { deviceInfo } from '@kit.BasicServicesKit'
@@ -123,12 +123,8 @@ export struct ConnectionPage {
   @State connectionStatusValue: number = 0
   @State performancePreset: string = 'smooth'
   @State hasOpenedRemotePage: boolean = false
-  private pendingFileOnly: boolean = false
   @State pageWidth: number = 0
   @State pageFullHeight: number = 0
-  @State pageVisibleHeight: number = 0
-  private passwordDialogPreviousAvoidMode: KeyboardAvoidMode = KeyboardAvoidMode.OFFSET
-  private passwordDialogAvoidModeChanged: boolean = false
   @State tabletEditorVisible: boolean = false
   @State savingConnection: boolean = false
   @State saveTipVisible: boolean = false
@@ -151,7 +147,6 @@ export struct ConnectionPage {
   private editingConnectionGeneration: number = 0
   private editingConnectionOriginal: SavedConnectionInfo | undefined = undefined
   private editingConnectionScope: string = ''
-  private pendingConnectionRequest: SavedConnectionRequest | undefined = undefined
   @State lanExpanded: boolean = true
   @State lanScanning: boolean = false
   @State lanPeers: LanDiscoveryPeer[] = []
@@ -226,10 +221,6 @@ export struct ConnectionPage {
   @State groupPickerConnectionId: string = ''
   @State groupPickerForForm: boolean = false
   @State showBackupPasswordDialog: boolean = false
-  @Link showConnectionPasswordDialog: boolean
-  @State connectionPasswordDraft: string = ''
-  @State rememberConnectionPassword: boolean = false
-  @State connectionPasswordError: string = ''
   @State backupPasswordMode: string = ''
   @State backupPasswordDraft: string = ''
   @State backupPasswordConfirm: string = ''
@@ -265,7 +256,6 @@ export struct ConnectionPage {
   aboutToDisappear(): void {
     this.savePageActive = false
     this.stopLanDiscovery()
-    this.restorePasswordDialogKeyboardAvoidMode()
     this.clearSaveTip()
     this.fullTextController?.close()
     this.closeConnectionEditor()
@@ -296,7 +286,6 @@ export struct ConnectionPage {
 
   onServerConfigVersionChanged(): void {
     this.closeConnectionEditor()
-    this.pendingConnectionRequest = undefined
     this.selectedConnectionId = ''
     this.checkServerConfig()
     this.markAllPeerStatesUnknown()
@@ -333,7 +322,8 @@ export struct ConnectionPage {
         this.refreshSavedConnectionOnlineStates()
       }
       let status: ConnectionStatus = this.syncConnectionState()
-      if (status === ConnectionStatus.CONNECTED || status === ConnectionStatus.WAITING_2FA) {
+      if (status === ConnectionStatus.CONNECTED || status === ConnectionStatus.WAITING_2FA ||
+        status === ConnectionStatus.WAITING_PASSWORD || status === ConnectionStatus.WAITING_PEER_APPROVAL) {
         if (!this.hasOpenedRemotePage) {
           this.hasOpenedRemotePage = true
           router.pushUrl({ url: 'pages/RemotePage' })
@@ -362,6 +352,10 @@ export struct ConnectionPage {
       this.connectionStatusText = '需要二次验证'
       this.connectionStatusColor = RustDeskTheme.WARNING
       this.isConnecting = false
+    } else if (status === ConnectionStatus.WAITING_PASSWORD || status === ConnectionStatus.WAITING_PEER_APPROVAL) {
+      this.connectionStatusText = status === ConnectionStatus.WAITING_PASSWORD ? '需要设备密码' : '等待被控端确认连接'
+      this.connectionStatusColor = RustDeskTheme.WARNING
+      this.isConnecting = true
     } else if (status === ConnectionStatus.FAILED) {
       let error: string = ConnectionService.getLastConnectionError()
       this.connectionStatusText = error.length > 0 ? error : translate('Connection failed', this.uiLanguage)
@@ -537,7 +531,7 @@ export struct ConnectionPage {
           .accessibilityText(translate('连接已保存', this.uiLanguage))
       }
 
-      if (this.showRenameConnectionDialog || this.showGroupNameDialog || this.showGroupPicker || this.showConnectionPasswordDialog ||
+      if (this.showRenameConnectionDialog || this.showGroupNameDialog || this.showGroupPicker ||
         this.showBackupPasswordDialog || this.showImportPreviewDialog) {
         Column()
           .width('100%')
@@ -554,8 +548,6 @@ export struct ConnectionPage {
           this.buildGroupNameDialog()
         } else if (this.showGroupPicker) {
           this.buildGroupPickerDialog()
-        } else if (this.showConnectionPasswordDialog) {
-          this.buildConnectionPasswordDialog()
         } else if (this.showBackupPasswordDialog) {
           this.buildBackupPasswordDialog()
         } else if (this.showImportPreviewDialog) {
@@ -569,7 +561,6 @@ export struct ConnectionPage {
       // IME resizing must not turn a portrait tablet into the landscape layout.
       const nextWidth: number = newValue.width as number
       const nextHeight: number = newValue.height as number
-      this.pageVisibleHeight = nextHeight
       this.pageFullHeight = Math.abs(nextWidth - this.pageWidth) > 32 ?
         nextHeight : Math.max(this.pageFullHeight, nextHeight)
       this.pageWidth = newValue.width as number
@@ -1001,7 +992,6 @@ export struct ConnectionPage {
   stopLanDiscovery(): void {
     this.lanScanEpoch++
     this.lanDiscovery.cancel()
-    if (this.pendingConnectionRequest?.lanDiscovery === true) this.closeConnectionPasswordDialog()
     this.lanScanning = false
     this.lanPeers = []
     this.lanStatus = 'ready'
@@ -2027,122 +2017,6 @@ export struct ConnectionPage {
     .zIndex(11)
   }
 
-  connectionPasswordDialogHeight(): number {
-    // pageFullHeight intentionally ignores IME resizing for tablet layout; the
-    // password dialog must instead fit in the currently visible area.
-    const scale: number = Number.isFinite(this.uiFontScale) ? Math.max(1, this.uiFontScale) : 1
-    const preferred: number = Math.ceil(280 + (scale - 1) * 180)
-    return this.pageVisibleHeight > 0 ? Math.max(0, Math.min(preferred, this.pageVisibleHeight - 16)) : preferred
-  }
-
-  @Builder
-  buildConnectionPasswordDialog() {
-    Column({ space: 12 }) {
-      Scroll() {
-        Column({ space: 12 }) {
-      Text(translate('输入连接密码', this.uiLanguage))
-        .fontSize(19)
-        .fontWeight(RustDeskTheme.FONT_WEIGHT_SEMI_BOLD)
-        .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
-        .width('100%')
-
-      Text(translate(`请输入远端设备 ${this.pendingConnectionRequest?.draft.remoteId ?? this.remoteId} 的连接密码`, this.uiLanguage))
-        .fontSize(13)
-        .fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
-        .width('100%')
-
-      TextInput({ placeholder: translate('连接密码', this.uiLanguage), text: this.connectionPasswordDraft })
-        .type(InputType.Password)
-        .width('100%')
-        .height(readableInputHeight(48, this.uiFontScale, 18))
-        .fontSize(15)
-        .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
-        .placeholderColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
-        .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE)
-        .border({ width: 1, color: this.connectionPasswordError.length > 0 ? RustDeskTheme.ERROR :
-          (this.isDarkMode ? RustDeskTheme.HOME_BORDER_DARK : RustDeskTheme.HOME_BORDER) })
-        .borderRadius(12)
-        .padding({ left: 12, right: 12 })
-        .onChange((value: string) => {
-          this.connectionPasswordDraft = value
-          this.connectionPasswordError = ''
-        })
-        .onSubmit(() => {
-          this.confirmConnectionPassword()
-        })
-
-      Row({ space: 10 }) {
-        Toggle({ type: ToggleType.Checkbox, isOn: this.rememberConnectionPassword })
-          .selectedColor(RustDeskTheme.ACCENT)
-          .onChange((isOn: boolean) => {
-            this.rememberConnectionPassword = isOn
-          })
-        Column({ space: 2 }) {
-          Text(translate((this.pendingConnectionRequest?.savedId.length ?? 0) > 0 ? '保存密码到此连接' : '保存密码并保存此连接', this.uiLanguage))
-            .fontSize(14)
-            .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
-            .width('100%')
-          Text(translate('密码将写入系统安全凭据库', this.uiLanguage))
-            .fontSize(11)
-            .fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
-            .width('100%')
-        }
-        .layoutWeight(1)
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .alignItems(VerticalAlign.Center)
-
-      if (this.connectionPasswordError.length > 0) {
-        Text(translate(this.connectionPasswordError, this.uiLanguage))
-          .fontSize(12)
-          .fontColor(RustDeskTheme.ERROR)
-          .width('100%')
-      }
-        }
-        .width('100%')
-        .alignItems(HorizontalAlign.Start)
-      }
-      .width('100%')
-      .layoutWeight(1)
-      .align(Alignment.Top)
-      .scrollBar(BarState.Auto)
-      .edgeEffect(EdgeEffect.Spring)
-
-      Row({ space: 10 }) {
-        Button(translate('取消', this.uiLanguage))
-          .layoutWeight(1)
-          .constraintSize({ minHeight: 40 })
-          .fontColor(this.isDarkMode ? '#D6DCE7' : RustDeskTheme.TEXT_SECONDARY)
-          .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE)
-          .borderRadius(RustDeskTheme.HOME_CONTROL_RADIUS)
-          .onClick(() => {
-            this.closeConnectionPasswordDialog()
-          })
-        .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons, RustDeskTheme.HOME_CONTROL_RADIUS, ButtonType.Capsule))
-        Button(translate('连接', this.uiLanguage))
-          .layoutWeight(1)
-          .constraintSize({ minHeight: 40 })
-          .fontColor(Color.White)
-          .backgroundColor(RustDeskTheme.ACCENT)
-          .borderRadius(RustDeskTheme.HOME_CONTROL_RADIUS)
-          .onClick(() => {
-            this.confirmConnectionPassword()
-          })
-        .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons, RustDeskTheme.HOME_CONTROL_RADIUS, ButtonType.Capsule))
-      }
-      .width('100%')
-    }
-    .width(this.pageWidth >= 820 ? 420 : '88%')
-    .height(this.connectionPasswordDialogHeight())
-    .padding(20)
-    .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_CARD_DARK : RustDeskTheme.HOME_CARD)
-    .border({ width: 1, color: this.isDarkMode ? RustDeskTheme.HOME_BORDER_DARK : RustDeskTheme.HOME_BORDER })
-    .borderRadius(10)
-    .shadow({ radius: 24, color: '#55000000', offsetX: 0, offsetY: 8 })
-    .zIndex(11)
-  }
-
   @Builder
   buildBackupPasswordDialog() {
     Column({ space: 12 }) {
@@ -2580,7 +2454,8 @@ export struct ConnectionPage {
       return
     }
     let nativeStatus: ConnectionStatus = this.syncConnectionState()
-    if (nativeStatus === ConnectionStatus.CONNECTED || nativeStatus === ConnectionStatus.WAITING_2FA) {
+    if (nativeStatus === ConnectionStatus.CONNECTED || nativeStatus === ConnectionStatus.WAITING_2FA ||
+      nativeStatus === ConnectionStatus.WAITING_PASSWORD || nativeStatus === ConnectionStatus.WAITING_PEER_APPROVAL) {
       // A user-triggered connect action means this page is currently visible.
       // Reopen an existing session instead of silently ignoring the tap when a
       // previous page transition left hasOpenedRemotePage set.
@@ -2593,12 +2468,8 @@ export struct ConnectionPage {
       this.connectionStatusColor = RustDeskTheme.ERROR
       return
     }
-    if (password.length <= 0) {
-      this.pendingFileOnly = fileOnly
-      this.pendingConnectionRequest = request
-      this.openConnectionPasswordDialog()
-      return
-    }
+    // Establish server/peer authentication first, even without a saved password.
+    // Only an explicit login response from the peer can open the password prompt.
     if (peerId.length > 0 && !this.isConnecting) {
       this.isConnecting = true
       this.connectionStatusText = translate('Connecting...', this.uiLanguage)
@@ -2627,8 +2498,11 @@ export struct ConnectionPage {
           item.id === request.savedId && item.linkedDeviceId === linked && SavedConnectionEditing.sameEndpoint(item.remoteId, peerId))) {
           throw new Error('Saved connection changed')
         }
+        const original = this.savedConnections.find((item: SavedConnectionInfo) => item.id === request.savedId)
+        const originalSnapshot = original === undefined ? undefined : this.cloneSavedConnections([original])[0]
         status = await ConnectionService.connect(linked ?? peerId, password, request.draft.performancePreset, fileOnly,
-          security, osPassword, request.lanDiscovery === true, undefined, linked !== undefined)
+          security, osPassword, request.lanDiscovery === true, undefined, linked !== undefined,
+          (verified: string): Promise<void> => this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified))
       } catch (_error) {
         this.preparingAccount = false
         this.connectionStatusText = '账号恢复失败或服务器配置已改变，请重试；必要时到设置中的 API 账号重新登录'
@@ -3179,101 +3053,35 @@ export struct ConnectionPage {
 
   closeAllDialogs(): void {
     this.closeRenameConnectionDialog()
-    this.closeConnectionPasswordDialog()
     this.closeGroupDialogs()
     this.closeBackupDialogs()
   }
 
-  openConnectionPasswordDialog(): void {
-    let peerId: string = this.normalizeRemoteId(this.pendingConnectionRequest?.draft.remoteId ?? this.remoteId)
-    if (peerId.length <= 0) {
-      this.connectionStatusText = '请输入远程 ID'
-      this.connectionStatusColor = RustDeskTheme.ERROR
-      return
-    }
-    if (this.pendingConnectionRequest === undefined) this.remoteId = peerId
-    this.closeGroupDialogs()
-    this.connectionPasswordDraft = ''
-    this.rememberConnectionPassword = false
-    this.connectionPasswordError = ''
-    this.applyPasswordDialogKeyboardAvoidMode()
-    this.showConnectionPasswordDialog = true
-  }
-
-  applyPasswordDialogKeyboardAvoidMode(): void {
-    if (this.passwordDialogAvoidModeChanged) return
+  private async rememberVerifiedConnectionPassword(request: SavedConnectionRequest, original: SavedConnectionInfo | undefined,
+    password: string): Promise<void> {
     try {
-      const context = this.getUIContext()
-      this.passwordDialogPreviousAvoidMode = context.getKeyboardAvoidMode()
-      context.setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE)
-      this.passwordDialogAvoidModeChanged = true
-    } catch (_error) {
-      RustDeskNapi.appendDiagnosticLog('connection-dialog', 'keyboard_avoid_resize_unavailable')
-    }
-  }
-
-  restorePasswordDialogKeyboardAvoidMode(): void {
-    if (!this.passwordDialogAvoidModeChanged) return
-    try {
-      this.getUIContext().setKeyboardAvoidMode(this.passwordDialogPreviousAvoidMode)
-    } catch (_error) {
-      RustDeskNapi.appendDiagnosticLog('connection-dialog', 'keyboard_avoid_restore_failed')
-    }
-    this.passwordDialogAvoidModeChanged = false
-  }
-
-  closeConnectionPasswordDialog(): void {
-    this.showConnectionPasswordDialog = false
-    this.restorePasswordDialogKeyboardAvoidMode()
-    this.connectionPasswordDraft = ''
-    this.rememberConnectionPassword = false
-    this.connectionPasswordError = ''
-    this.pendingConnectionRequest = undefined
-  }
-
-  async confirmConnectionPassword(): Promise<void> {
-    let password: string = this.connectionPasswordDraft.trim()
-    if (password.length <= 0) {
-      this.connectionPasswordError = '请输入连接密码'
-      return
-    }
-    const request = this.pendingConnectionRequest
-    if (request === undefined || request.serverScope !== this.currentConnectionScope()) {
-      this.connectionPasswordError = '连接或服务器已改变，请重试'
-      return
-    }
-    if (request.lanDiscovery === true && !await this.lanDiscovery.isCurrentNetwork()) {
-      this.connectionPasswordError = '网络已变化，请重新搜索'
-      this.lanPeers = []
-      this.lanStatus = 'network_changed'
-      return
-    }
-    let remember: boolean = this.rememberConnectionPassword
-    request.draft.password = password
-    request.draft.passwordMode = 'replace'
-    if (remember) {
-      if (this.savingConnection) return
+      if (request.serverScope !== this.currentConnectionScope() || this.savingConnection ||
+        (request.savedId.length > 0 && original === undefined)) throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
+      if (request.lanDiscovery === true && !await this.lanDiscovery.isCurrentNetwork()) {
+        throw new ConnectionSaveConflict('网络已变化，请重新搜索')
+      }
+      if (request.serverScope !== this.currentConnectionScope() || this.savingConnection) {
+        throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
+      }
+      if (original !== undefined && (!SavedConnectionEditing.sameEndpoint(original.remoteId, request.draft.remoteId) ||
+        original.linkedDeviceId !== request.draft.linkedDeviceId)) throw new ConnectionSaveConflict('连接已改变，请重试')
       this.savingConnection = true
       try {
-        const original = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === request.savedId)
-        if (request.savedId.length > 0 && original === undefined) throw new ConnectionSaveConflict('此连接已不存在，请关闭后重试')
-        if (original !== undefined && (!SavedConnectionEditing.sameEndpoint(original.remoteId,
-          request.draft.remoteId) || original.linkedDeviceId !== request.draft.linkedDeviceId)) {
-          throw new ConnectionSaveConflict('连接已改变，请重新打开后修改')
-        }
-        const savedDraft = original === undefined ? request.draft : this.requestForSavedConnection(original).draft
-        savedDraft.password = password
-        savedDraft.passwordMode = 'replace'
-        await this.saveConnectionDraft(savedDraft, original?.id ?? '', original === undefined ? 'new' : 'update',
-          original === undefined ? undefined : this.cloneSavedConnections([original])[0], request.serverScope)
-      } catch (_error) {
-        this.connectionPasswordError = _error instanceof ConnectionSaveConflict ? _error.message : '保存失败，请重试'
-        return
+        const draft = original === undefined ? request.draft : this.requestForSavedConnection(original).draft
+        draft.password = password
+        draft.passwordMode = 'replace'
+        await this.saveConnectionDraft(draft, original?.id ?? '', original === undefined ? 'new' : 'update',
+          original, request.serverScope)
       } finally { this.savingConnection = false }
+    } catch (_error) {
+      promptAction.showToast({ message: translate('连接成功，但未能保存密码', this.uiLanguage) })
+      throw new Error('Verified password could not be saved')
     }
-    this.closeConnectionPasswordDialog()
-    this.pendingConnectionRequest = undefined
-    this.onConnect(this.pendingFileOnly, request)
   }
 
   closeBackupDialogs(): void {

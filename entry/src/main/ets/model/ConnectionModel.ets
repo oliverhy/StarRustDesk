@@ -4,6 +4,8 @@ export enum ConnectionStatus {
   CONNECTED = 2,
   FAILED = 3,
   WAITING_2FA = 4,
+  WAITING_PASSWORD = 5,
+  WAITING_PEER_APPROVAL = 6,
 }
 
 export class ConnectionModel {

@@ -121,6 +121,10 @@ export class ConnectionService {
   private static sessionAuthenticated: boolean = false
   private static sessionSettings: string = ''
   private static sessionAccountRevision: number = 0
+  private static verifiedPasswordHandler?: (password: string) => Promise<void>
+  private static submittedPeerPassword: string = ''
+  private static saveSubmittedPeerPassword: boolean = false
+  private static usedInteractivePassword: boolean = false
   // Attempt policy is scoped to the current peer and never persisted as a
   // server or security option: 0 automatic, 1 UDP preferred, 2 TCP fallback.
   private static gameTransportEnabled: boolean = false
@@ -130,12 +134,55 @@ export class ConnectionService {
   private static fileOnly: boolean = false
   static isFileOnly(): boolean { return ConnectionService.fileOnly }
 
+  static peerPasswordAttempt(): number {
+    return RustDeskNapi.getConnectionStatus() === ConnectionStatus.WAITING_PASSWORD ?
+      ConnectionService.preparationGeneration : -1
+  }
+
+  static canRememberPeerPassword(): boolean { return ConnectionService.verifiedPasswordHandler !== undefined }
+
+  static submitPeerPassword(password: string, remember: boolean, attempt: number): number {
+    if (attempt < 0 || attempt !== ConnectionService.peerPasswordAttempt() ||
+      ConnectionService.sessionSettings !== ConnectionService.authNetworkSnapshot() ||
+      ConnectionService.sessionAccountRevision !== AccountSession.getApi().sessionRevision()) return -3
+    const result = RustDeskNapi.submitPeerPassword(password)
+    if (result === 0) {
+      ConnectionService.submittedPeerPassword = password
+      ConnectionService.saveSubmittedPeerPassword = remember
+      ConnectionService.usedInteractivePassword = true
+    }
+    RustDeskNapi.appendDiagnosticLog('connection-auth', `peer_password_submit queued=${result === 0}`)
+    return result
+  }
+
+  private static clearSubmittedPeerPassword(): void {
+    ConnectionService.submittedPeerPassword = ''
+    ConnectionService.saveSubmittedPeerPassword = false
+  }
+
+  private static finishPeerPassword(): void {
+    const password = ConnectionService.submittedPeerPassword
+    const handler = ConnectionService.saveSubmittedPeerPassword ? ConnectionService.verifiedPasswordHandler : undefined
+    ConnectionService.clearSubmittedPeerPassword()
+    ConnectionService.usedInteractivePassword = false
+    if (!password || ConnectionService.sessionSettings !== ConnectionService.authNetworkSnapshot() ||
+      ConnectionService.sessionAccountRevision !== AccountSession.getApi().sessionRevision()) return
+    ConnectionService.retryPassword = password
+    ConnectionService.addressBookCredential = undefined
+    ConnectionService.retryAddressBook = undefined
+    if (handler) {
+      handler(password).then(() => RustDeskNapi.appendDiagnosticLog('connection-auth', 'verified_password_saved=true'))
+        .catch(() => RustDeskNapi.appendDiagnosticLog('connection-auth', 'verified_password_saved=false'))
+    }
+  }
+
   static observeSession(status: number): void {
     if (status === ConnectionStatus.CONNECTED && ConnectionService.isReconnecting()) {
       RustDeskNapi.appendDiagnosticLog('connection-recovery', `transport_recovered attempt=${ConnectionService.recoveryAttempts}`)
       ConnectionService.cancelRecovery('session_connected')
     }
     if (status === ConnectionStatus.CONNECTED) {
+      if (ConnectionService.usedInteractivePassword) ConnectionService.finishPeerPassword()
       ConnectionService.sessionAuthenticated = true
       const actualTransport: number = RustDeskNapi.getConnectionTransport()
       if (ConnectionService.gameTransportEnabled && actualTransport !== ConnectionService.lastEstablishedTransport) {
@@ -150,6 +197,11 @@ export class ConnectionService {
       ConnectionService.manualRetryError = ''
     } else if (status === ConnectionStatus.WAITING_2FA) {
       ConnectionService.cancelRecovery('authentication_required')
+    } else if (status === ConnectionStatus.WAITING_PASSWORD || status === ConnectionStatus.WAITING_PEER_APPROVAL) {
+      ConnectionService.clearSubmittedPeerPassword()
+      ConnectionService.cancelRecovery('authentication_required')
+    } else if (status === ConnectionStatus.FAILED || status === ConnectionStatus.DISCONNECTED) {
+      ConnectionService.clearSubmittedPeerPassword()
     }
   }
 
@@ -318,6 +370,8 @@ export class ConnectionService {
       ConnectionService.relayFailureRetryCount = 0
       ConnectionService.loginTimeoutRetryUsed = false
       ConnectionService.addressBookCredential = credential
+      ConnectionService.clearSubmittedPeerPassword()
+      ConnectionService.usedInteractivePassword = false
       ConnectionService.recoveryAwaitingConnected = ConnectionService.restartConnection(
         ConnectionService.relayRetryUsed, 'manual_retry', 1, 1)
       return ConnectionService.recoveryAwaitingConnected
@@ -335,7 +389,8 @@ export class ConnectionService {
   static async connect(remoteId: string, password: string, performancePreset: string = 'smooth', fileOnly: boolean = false,
     security: RemoteSecurityOptions = { lockAfterDisconnect: false, privacyMode: false, autoUnlock: false },
     osPassword: string = '', discoveryRequiresConsent: boolean = false,
-    addressBook?: ApiBook, verifiedIdOnly: boolean = false): Promise<ConnectionStatus> {
+    addressBook?: ApiBook, verifiedIdOnly: boolean = false,
+    onRememberVerifiedPassword?: (password: string) => Promise<void>): Promise<ConnectionStatus> {
     if (verifiedIdOnly && !SavedConnectionEditing.validDeviceId(remoteId)) throw new Error('关联设备 ID 无效，请修改连接')
     ConnectionService.cancelRecovery()
     ConnectionService.recoveryAttempts = 0
@@ -343,6 +398,9 @@ export class ConnectionService {
     ConnectionService.recoveryStopped = false
     ConnectionService.manualRetryError = ''
     ConnectionService.sessionAuthenticated = false
+    ConnectionService.verifiedPasswordHandler = undefined
+    ConnectionService.clearSubmittedPeerPassword()
+    ConnectionService.usedInteractivePassword = false
     const generation: number = ++ConnectionService.preparationGeneration
     const settings: string = ConnectionService.authNetworkSnapshot()
     const account = AccountSession.getApi()
@@ -391,6 +449,7 @@ export class ConnectionService {
     ConnectionService.discoveryRequiresConsent = discoveryRequiresConsent
     ConnectionService.sessionSettings = ConnectionService.authNetworkSnapshot()
     ConnectionService.sessionAccountRevision = AccountSession.getApi().sessionRevision()
+    ConnectionService.verifiedPasswordHandler = onRememberVerifiedPassword
     ConnectionService.fileOnly = fileOnly
     const preferences: RemotePeerPreferences = new RemotePeerPreferences(rendezvousServer, peerId)
     ConnectionService.gameTransportEnabled = !fileOnly && preferences.get('game-mode') === '1'
@@ -459,6 +518,9 @@ export class ConnectionService {
     ConnectionService.relativeMouse = false
     ConnectionService.retryPeer = ''
     ConnectionService.retryPassword = ''
+    ConnectionService.verifiedPasswordHandler = undefined
+    ConnectionService.clearSubmittedPeerPassword()
+    ConnectionService.usedInteractivePassword = false
     ConnectionService.addressBookCredential = undefined
     ConnectionService.retryAddressBook = undefined
     ConnectionService.retryOsPassword = ''
@@ -476,7 +538,7 @@ export class ConnectionService {
 
   static retryDirectViaRelay(reason: string): boolean {
     const status: number = RustDeskNapi.getConnectionStatus()
-    if (ConnectionService.relayRetryUsed || ConnectionService.retryPeer.length === 0 ||
+    if (ConnectionService.usedInteractivePassword || ConnectionService.relayRetryUsed || ConnectionService.retryPeer.length === 0 ||
       /^(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(ConnectionService.retryPeer) ||
       ConnectionService.retryPeer.includes(':') ||
       RustDeskNapi.getConnectionRoute() !== 1 ||
@@ -499,6 +561,7 @@ export class ConnectionService {
   }
 
   static retryRecoverableConnectionFailure(message: string): string {
+    if (ConnectionService.usedInteractivePassword) return ''
     // Established-session recovery has its own backoff/window and security gate.
     if (ConnectionService.sessionAuthenticated || ConnectionService.manualRetryPending) return ''
     if (ConnectionService.fileOnly || ConnectionService.retryPeer.length === 0 ||
@@ -1159,6 +1222,9 @@ export class ConnectionService {
     const message = ConnectionService.manualRetryError || RustDeskNapi.getLastConnectionError()
     if (ConnectionService.verifiedIdOnly && insecureReasonForError(message) !== 0) {
       return '未能验证关联设备的身份，已停止连接，未回退到明文'
+    }
+    if (message === '服务器要求账号登录，请到设置中的 API 账号登录；这不是远端设备密码') {
+      return AccountSession.getApi().connectionAuthorizationHint() || message
     }
     return message
   }

@@ -48,6 +48,8 @@
 // ===== Connection Management =====
 
 static std::atomic<int> g_connectionStatus{0};
+static constexpr int WAITING_PEER_PASSWORD = 5;
+static constexpr int WAITING_PEER_APPROVAL = 6;
 static std::atomic<int> g_peerSecurityState{0}; // pending, encrypted, unsigned, rejected
 static std::atomic<int64_t> g_attemptStartedAtMs{0};
 static std::atomic<int64_t> g_stageStartedAtMs{0};
@@ -746,7 +748,16 @@ static void OnRustEvent(const char* message) {
     }
     const std::string twoFactorPrefix = "login response: 2fa-required enable_trusted_devices=";
     const std::string loginErrorPrefix = "login response: error=";
-    if (text.rfind(twoFactorPrefix, 0) == 0) {
+    const int status = g_connectionStatus.load();
+    if ((text == "peer-login: password_required" || text == "peer-login: password_wrong" ||
+         text == "peer-login: awaiting_remote_approval") &&
+        (status == 1 || status == WAITING_PEER_PASSWORD || status == WAITING_PEER_APPROVAL)) {
+        const bool approval = text == "peer-login: awaiting_remote_approval";
+        SetLastConnectionMessage(text == "peer-login: password_wrong" ? "Wrong Password" : "");
+        g_lastConnectionResult.store(0);
+        g_connectionStartedAtMs.store(0);
+        g_connectionStatus.store(approval ? WAITING_PEER_APPROVAL : WAITING_PEER_PASSWORD);
+    } else if (text.rfind(twoFactorPrefix, 0) == 0) {
         g_enableTrustedDevices.store(text.substr(twoFactorPrefix.length()) == "1");
         SetLastConnectionMessage("2FA Required");
         g_lastConnectionResult.store(0);
@@ -798,7 +809,8 @@ static void OnRustEvent(const char* message) {
         SetLastConnectionMessage(""); g_lastConnectionResult.store(0);
         g_connectionStartedAtMs.store(0); g_connectionStatus.store(2);
     } else if (text == "file-only session ended") {
-        if (g_connectionStatus.load() == 1 || g_connectionStatus.load() == 2 || g_connectionStatus.load() == 4) {
+        if (status == 1 || status == 2 || status == 4 ||
+            status == WAITING_PEER_PASSWORD || status == WAITING_PEER_APPROVAL) {
             // Do not disguise a rejected peer handshake as a file permission error.
             if (g_peerSecurityState.load() == 3) {
                 SetLastConnectionMessage("与远端安全握手失败");
@@ -811,7 +823,8 @@ static void OnRustEvent(const char* message) {
     } else if (text.rfind("peer close reason class=", 0) == 0) {
         // Preserve terminal close reasons through EOF: never reconnect a peer
         // that manually ended the session or rejected authentication.
-        if (g_connectionStatus.load() == 1 || g_connectionStatus.load() == 2 || g_connectionStatus.load() == 4) {
+        if (status == 1 || status == 2 || status == 4 ||
+            status == WAITING_PEER_PASSWORD || status == WAITING_PEER_APPROVAL) {
             const std::string reason = text.substr(std::string("peer close reason class=").size());
             SetLastConnectionMessage(reason == "offline" ? "远端设备已离线" :
                 reason == "manual" ? "远端已主动断开连接" :
@@ -821,8 +834,8 @@ static void OnRustEvent(const char* message) {
             g_connectionStatus.store(3);
         }
     } else if (text == "peer transport interrupted") {
-        if (g_connectionStatus.load() == 2) {
-            SetLastConnectionMessage("远端传输中断");
+        if (status == 2 || status == WAITING_PEER_PASSWORD || status == WAITING_PEER_APPROVAL) {
+            SetLastConnectionMessage(status == 2 ? "远端传输中断" : "远端连接已断开");
             g_lastConnectionResult.store(-18);
             g_connectionStatus.store(3);
         }
@@ -831,8 +844,8 @@ static void OnRustEvent(const char* message) {
         g_lastConnectionResult.store(-18);
         g_connectionStatus.store(3);
     } else if (text == "receive loop ended" &&
-               (g_connectionStatus.load() == 1 || g_connectionStatus.load() == 2 ||
-                g_connectionStatus.load() == 4)) {
+               (status == 1 || status == 2 || status == 4 ||
+                status == WAITING_PEER_PASSWORD || status == WAITING_PEER_APPROVAL)) {
         SetLastConnectionMessage("远端连接已断开");
         g_lastConnectionResult.store(-18);
         g_connectionStatus.store(3);
@@ -1378,6 +1391,37 @@ static napi_value SendImeEdit(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+static napi_value SubmitPeerPassword(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    int result = -1;
+    size_t bytes = 0;
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc == 1 &&
+        napi_get_value_string_utf8(env, args[0], nullptr, 0, &bytes) == napi_ok && bytes > 0 && bytes <= 1024) {
+        std::vector<char> password(bytes + 1, '\0');
+        size_t copied = 0;
+        int expected = WAITING_PEER_PASSWORD;
+        if (napi_get_value_string_utf8(env, args[0], password.data(), password.size(), &copied) == napi_ok &&
+            copied == bytes && std::strlen(password.data()) == bytes &&
+            g_connectionStatus.compare_exchange_strong(expected, 1)) {
+            SetLastConnectionMessage("");
+            const int64_t now = NowMs();
+            g_connectionStartedAtMs.store(now);
+            g_loginStartedAtMs.store(now);
+            g_loginProgress.store(3);
+            result = rust_submit_peer_password(password.data());
+            if (result != 0) {
+                expected = 1;
+                g_connectionStatus.compare_exchange_strong(expected, WAITING_PEER_PASSWORD);
+            }
+        }
+        std::memset(password.data(), 0, password.size());
+    }
+    napi_value ret;
+    napi_create_int32(env, result, &ret);
+    return ret;
+}
+
 static napi_value Send2FA(napi_env env, napi_callback_info info) {
     size_t argc = 2;
     napi_value args[2] = {nullptr};
@@ -1622,10 +1666,11 @@ static napi_value GetConnectionStatus(napi_env env, napi_callback_info info) {
             status = 3;
         }
     }
-    if ((status == 2 || status == 4) && rust_get_connection_status() == 0) {
+    if ((status == 2 || status == 4 || status == WAITING_PEER_PASSWORD || status == WAITING_PEER_APPROVAL) &&
+        rust_get_connection_status() == 0) {
         status = 3;
         g_connectionStatus.store(status);
-        if (GetLastConnectionMessage().empty()) {
+        if (GetLastConnectionMessage().empty() || GetLastConnectionMessage() == "Wrong Password") {
             SetLastConnectionMessage("远端连接已断开");
             g_lastConnectionResult.store(-18);
         }
@@ -3079,6 +3124,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"sendText", nullptr, SendText, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendImeEdit", nullptr, SendImeEdit, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"send2FA", nullptr, Send2FA, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"submitPeerPassword", nullptr, SubmitPeerPassword, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getEnableTrustedDevices", nullptr, GetEnableTrustedDevices, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeTrustedDeviceNotice", nullptr, TakeTrustedDeviceNotice, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendMouseEvent", nullptr, SendMouseEvent, nullptr, nullptr, nullptr, napi_default, nullptr},

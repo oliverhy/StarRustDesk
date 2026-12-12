@@ -440,6 +440,10 @@ export struct ApiAccountDialog {
                 Text(translate('用于当前自建 ID 服务器的连接权限认证（需公钥）', this.uiLanguage))
                   .fontSize(12).fontColor(this.secondaryColor()).layoutWeight(1);
               }.width('100%');
+              if (!this.authorizeConnections) {
+                Text(translate('不勾选时，登录仅用于地址簿，不参与远控连接认证。', this.uiLanguage))
+                  .fontSize(12).fontColor(this.secondaryColor()).width('100%');
+              }
             }
             if (!this.isOfficialPublic()) {
               TextInput({ text: this.username, placeholder: translate('服务器账号，不是远端设备 ID', this.uiLanguage) }).enabled(!this.busy)

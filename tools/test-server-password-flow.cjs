@@ -12,6 +12,8 @@ const serverDialog = read('entry/src/main/ets/widget/ServerConfigDialog.ets');
 const serverConfigModel = read('entry/src/main/ets/model/ServerConfigModel.ets');
 const connectionPage = read('entry/src/main/ets/pages/ConnectionPage.ets');
 const homePage = read('entry/src/main/ets/pages/HomePage.ets');
+const remotePage = read('entry/src/main/ets/pages/RemotePage.ets');
+const connectionService = read('entry/src/main/ets/service/ConnectionService.ets');
 
 let passed = 0;
 const test = (name, fn) => {
@@ -87,19 +89,20 @@ test('online status queries still use the rendezvous server', () => {
   assert.match(connectionPage, /result\.server !== this\.peerStateServer/);
 });
 
-test('missing connection password opens an input dialog', () => {
-  assert.match(homePage, /@State showConnectionPasswordDialog: boolean = false/);
-  assert.match(homePage, /showConnectionPasswordDialog: \$showConnectionPasswordDialog/);
-  assert.match(connectionPage, /@Link showConnectionPasswordDialog: boolean/);
-  assert.match(connectionPage, /TextInput\(\{ placeholder: translate\('连接密码', this\.uiLanguage\)/);
-  assert.match(connectionPage, /Toggle\(\{ type: ToggleType\.Checkbox, isOn: this\.rememberConnectionPassword \}\)/);
-  assert.match(connectionPage, /if \(password\.length <= 0\) \{\s*this\.pendingFileOnly = fileOnly;?\s*this\.pendingConnectionRequest = request\s*this\.openConnectionPasswordDialog\(\)/);
+test('only a peer password challenge displays the remote password form', () => {
+  assert.doesNotMatch(homePage + connectionPage, /showConnectionPasswordDialog|openConnectionPasswordDialog/);
+  assert.match(connectionPage, /await ConnectionService\.connect\(linked \?\? peerId, password,/);
+  assert.match(remotePage, /this\.connectionStatus === ConnectionStatus\.WAITING_PASSWORD\) \{\s*this\.buildPeerPasswordView\(\)/);
+  assert.match(remotePage, /this\.connectionStatus === ConnectionStatus\.WAITING_PEER_APPROVAL\) \{\s*this\.buildConnectingView\(\)/);
+  assert.match(remotePage, /TextInput\(\{ placeholder: translate\('连接密码', this\.uiLanguage\)/);
 });
 
-test('remember password is opt-in and saved before connect', () => {
-  assert.match(connectionPage, /this\.rememberConnectionPassword = false/);
-  assert.match(connectionPage, /if \(remember\) \{[\s\S]*?await this\.saveConnectionDraft\(savedDraft/);
-  assert.match(connectionPage, /this\.onConnect\(this\.pendingFileOnly, request\)/);
+test('remember password is opt-in and used only once a connection is accepted', () => {
+  assert.match(remotePage, /this\.rememberPeerPassword = false/);
+  assert.match(remotePage, /Toggle\(\{ type: ToggleType\.Checkbox, isOn: this\.rememberPeerPassword \}\)/);
+  assert.match(connectionService, /if \(status === ConnectionStatus\.CONNECTED\) \{\s*if \(ConnectionService\.usedInteractivePassword\) ConnectionService\.finishPeerPassword\(\)/);
+  assert.match(connectionService, /saveSubmittedPeerPassword \? ConnectionService\.verifiedPasswordHandler : undefined/);
+  assert.match(connectionPage, /await this\.saveConnectionDraft\(draft, original\?\.id/);
 });
 
 console.log(`${passed} server/password regression checks passed`);

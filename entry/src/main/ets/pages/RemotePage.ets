@@ -604,6 +604,11 @@ struct RemotePage {
   @State transferTotalItems: number = 0;
   @State transferCancelling: boolean = false;
   @State connectedPeerId: string = '';
+  @State peerPasswordDraft: string = '';
+  @State peerPasswordError: string = '';
+  @State rememberPeerPassword: boolean = false;
+  private peerPasswordAttemptId: number = -1;
+  private peerPasswordPreviousAvoidMode?: KeyboardAvoidMode;
   @State twoFaCode: string = '';
   @State twoFaError: string = '';
   @State trustThisDevice: boolean = false;
@@ -974,6 +979,8 @@ struct RemotePage {
     if (status === ConnectionStatus.WAITING_2FA) {
       this.enableTrustedDevices = RustDeskNapi.getEnableTrustedDevices();
       this.prepareTwoFactorInput();
+    } else if (status === ConnectionStatus.WAITING_PASSWORD) {
+      this.preparePeerPasswordInput();
     }
     this.startPolling();
     if (this.fileOnly) { this.showGestureHelp = false; return; }
@@ -1002,6 +1009,7 @@ struct RemotePage {
 
   aboutToDisappear(): void {
     this.remotePageVisible = false;
+    this.clearPeerPasswordInput();
     this.stopFoldHoverTracking();
     if (this.foldHoverTop > 0) this.applyFoldHoverLayout(undefined, 'none');
     this.pendingKeyboardText = '';
@@ -1201,6 +1209,10 @@ struct RemotePage {
         this.pictureInPicture?.stop();
       }
       ConnectionService.observeSession(status);
+      if (oldConnectionStatus !== status) {
+        if (status === ConnectionStatus.WAITING_PASSWORD) this.preparePeerPasswordInput();
+        else if (oldConnectionStatus === ConnectionStatus.WAITING_PASSWORD) this.clearPeerPasswordInput();
+      }
       this.reconnecting = ConnectionService.isReconnecting();
       this.reconnectAttempt = ConnectionService.getRecoveryAttempt();
       if (status === ConnectionStatus.CONNECTED && !this.inputCompatibilityLoaded && !this.fileOnly) {
@@ -2278,19 +2290,22 @@ struct RemotePage {
   build() {
     Stack({ alignContent: Alignment.Center }) {
       if (!this.fileOnly && this.isHandheldDevice() && !this.remoteExternalDisplay) {
-        // Paint only behind the system gesture area. Keep the viewport and
-        // draggable controls inside their original safe-area bounds.
+        // Extend the backdrop to both system bars on handheld screens.
+        // Video, controls and their hit areas keep their original bounds.
         Column() {}
           .width('100%').height('100%')
           .backgroundColor('#090D14')
-          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])
+          .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
           .hitTestBehavior(HitTestMode.None);
       }
       Column() {
         if (this.connectionStatus === ConnectionStatus.DISCONNECTED) {
           this.buildDisconnectedView();
-        } else if (this.connectionStatus === ConnectionStatus.CONNECTING) {
+        } else if (this.connectionStatus === ConnectionStatus.CONNECTING ||
+          this.connectionStatus === ConnectionStatus.WAITING_PEER_APPROVAL) {
           this.buildConnectingView();
+        } else if (this.connectionStatus === ConnectionStatus.WAITING_PASSWORD) {
+          this.buildPeerPasswordView();
         } else if (this.connectionStatus === ConnectionStatus.WAITING_2FA) {
           this.buildTwoFactorView();
         } else if (this.connectionStatus === ConnectionStatus.CONNECTED) {
@@ -2451,14 +2466,21 @@ struct RemotePage {
   buildConnectingView() {
     Column({ space: 14 }) {
       LoadingProgress().width(42).height(42).color(RustDeskTheme.ACCENT);
-      Text(translate(this.reconnecting ? '正在重新连接远端设备' : '正在连接远端设备', this.uiLanguage))
+      Text(translate(this.connectionStatus === ConnectionStatus.WAITING_PEER_APPROVAL ? '等待被控端确认连接' :
+        (this.reconnecting ? '正在重新连接远端设备' : '正在连接远端设备'), this.uiLanguage))
         .fontSize(20)
         .fontWeight(RustDeskTheme.FONT_WEIGHT_SEMI_BOLD)
         .fontColor(this.primaryTextColor());
       Text(this.connectedPeerId.length > 0 ? this.connectedPeerId : translate('Connecting', this.uiLanguage))
         .fontSize(13)
         .fontColor(this.secondaryTextColor());
-      if (this.reconnecting) {
+      if (this.connectionStatus === ConnectionStatus.WAITING_PEER_APPROVAL) {
+        Button(translate('取消连接', this.uiLanguage))
+          .constraintSize({ minHeight: 44 }).fontSize(14)
+          .fontColor(this.primaryTextColor()).backgroundColor(this.mutedSurfaceColor())
+          .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons))
+          .onClick(() => { this.disconnectSession(); });
+      } else if (this.reconnecting) {
         if (this.reconnectAttempt > 0) {
           Text(translate(`正在重新连接（第 ${this.reconnectAttempt} 次）`, this.uiLanguage))
             .fontSize(13).fontColor(this.secondaryTextColor());
@@ -2474,6 +2496,121 @@ struct RemotePage {
       }
     }
     .width('100%').height('100%').justifyContent(FlexAlign.Center).alignItems(HorizontalAlign.Center);
+  }
+
+  private preparePeerPasswordInput(): void {
+    this.peerPasswordAttemptId = ConnectionService.peerPasswordAttempt();
+    this.peerPasswordDraft = '';
+    this.rememberPeerPassword = false;
+    this.peerPasswordError = ConnectionService.getLastConnectionError() === '远端密码错误' ? '远端密码错误' : '';
+    if (this.peerPasswordPreviousAvoidMode === undefined) {
+      try {
+        const ui = this.getUIContext();
+        const mode = ui.getKeyboardAvoidMode();
+        ui.setKeyboardAvoidMode(KeyboardAvoidMode.RESIZE);
+        this.peerPasswordPreviousAvoidMode = mode;
+      } catch (_error) {}
+    }
+  }
+
+  private clearPeerPasswordInput(): void {
+    this.peerPasswordAttemptId = -1;
+    this.peerPasswordDraft = '';
+    this.peerPasswordError = '';
+    this.rememberPeerPassword = false;
+    if (this.peerPasswordPreviousAvoidMode !== undefined) {
+      try { this.getUIContext().setKeyboardAvoidMode(this.peerPasswordPreviousAvoidMode); } catch (_error) {}
+      this.peerPasswordPreviousAvoidMode = undefined;
+    }
+  }
+
+  private submitPeerPassword(): void {
+    if (this.connectionStatus !== ConnectionStatus.WAITING_PASSWORD) return;
+    const password: string = this.peerPasswordDraft.trim();
+    if (password.length === 0) {
+      this.peerPasswordError = '请输入连接密码';
+      return;
+    }
+    const result = ConnectionService.submitPeerPassword(password, this.rememberPeerPassword,
+      this.peerPasswordAttemptId);
+    if (result === 0) {
+      this.clearPeerPasswordInput();
+      this.connectionStatus = ConnectionStatus.CONNECTING;
+    } else {
+      this.peerPasswordError = '未能提交连接密码，请重试';
+    }
+  }
+
+  private peerPasswordPanelHeight(): number {
+    const scale: number = Number.isFinite(this.uiFontScale) ? Math.max(1, this.uiFontScale) : 1;
+    const desiredHeight: number = 252 + 58 * scale;
+    return this.pageHeight > 0 ? Math.min(desiredHeight, Math.max(1, this.pageHeight - 16)) : desiredHeight;
+  }
+
+  @Builder
+  buildPeerPasswordView() {
+    Column({ space: 12 }) {
+      Scroll() {
+        Column({ space: 12 }) {
+          Text(translate('输入连接密码', this.uiLanguage))
+            .fontSize(19).fontWeight(RustDeskTheme.FONT_WEIGHT_SEMI_BOLD)
+            .fontColor(this.primaryTextColor()).width('100%');
+          TextInput({ placeholder: translate('连接密码', this.uiLanguage), text: this.peerPasswordDraft })
+            .type(InputType.Password)
+            .showPasswordIcon(true)
+            .enterKeyType(EnterKeyType.Done)
+            .maxLength(256)
+            .width('100%').height(readableInputHeight(48, this.uiFontScale, 18))
+            .fontSize(15).fontColor(this.primaryTextColor())
+            .placeholderColor(this.secondaryTextColor())
+            .backgroundColor(this.mutedSurfaceColor())
+            .border({ width: 1, color: this.peerPasswordError.length > 0 ? RustDeskTheme.ERROR : this.themeBorderColor() })
+            .borderRadius(12)
+            .onChange((value: string) => { this.peerPasswordDraft = value; this.peerPasswordError = ''; })
+            .onSubmit(() => { this.submitPeerPassword(); });
+          if (ConnectionService.canRememberPeerPassword()) {
+            Row({ space: 10 }) {
+              Toggle({ type: ToggleType.Checkbox, isOn: this.rememberPeerPassword })
+                .selectedColor(RustDeskTheme.ACCENT)
+                .onChange((isOn: boolean) => { this.rememberPeerPassword = isOn; });
+              Column({ space: 2 }) {
+                Text(translate('保存密码到此连接', this.uiLanguage))
+                  .fontSize(14).fontColor(this.primaryTextColor()).width('100%');
+                Text(translate('密码将写入系统安全凭据库', this.uiLanguage))
+                  .fontSize(11).fontColor(this.secondaryTextColor()).width('100%');
+              }
+              .layoutWeight(1);
+            }
+            .width('100%');
+          }
+          if (this.peerPasswordError.length > 0) {
+            Text(translate(this.peerPasswordError, this.uiLanguage))
+              .fontSize(13).fontColor(RustDeskTheme.ERROR).width('100%');
+          }
+        }
+        .width('100%').alignItems(HorizontalAlign.Start);
+      }
+      .width('100%').layoutWeight(1).align(Alignment.Top).scrollBar(BarState.Auto);
+      Row({ space: 12 }) {
+        Button(translate('取消', this.uiLanguage))
+          .layoutWeight(1).constraintSize({ minHeight: 44 })
+          .fontColor(this.primaryTextColor()).backgroundColor(this.mutedSurfaceColor())
+          .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons))
+          .onClick(() => { this.disconnectSession(); });
+        Button(translate('连接', this.uiLanguage))
+          .layoutWeight(1).constraintSize({ minHeight: 44 })
+          .fontColor(Color.White).backgroundColor(RustDeskTheme.ACCENT)
+          .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons))
+          .onClick(() => { this.submitPeerPassword(); });
+      }
+      .width('100%');
+    }
+    .width(this.pageWidth > 600 ? 440 : '88%')
+    .height(this.peerPasswordPanelHeight())
+    .padding(this.pageHeight > 0 && this.pageHeight < 260 ? 10 : 18)
+    .backgroundColor(this.panelColor())
+    .border({ width: 1, color: this.themeBorderColor() })
+    .borderRadius(14);
   }
 
   @Builder
@@ -2633,7 +2770,8 @@ struct RemotePage {
       }
       .width('100%')
       .height('100%')
-      .backgroundColor(this.isFullScreen ? '#090D14' : (this.isDarkMode ? RustDeskTheme.BG_DARK : '#DCE5F2'));
+      .backgroundColor(this.isFullScreen || (this.isHandheldDevice() && !this.remoteExternalDisplay) ?
+        '#090D14' : (this.isDarkMode ? RustDeskTheme.BG_DARK : '#DCE5F2'));
   }
 
   @Builder
@@ -13437,6 +13575,7 @@ struct RemotePage {
       return;
     }
     this.isLeavingAfterDisconnect = true;
+    this.clearPeerPasswordInput();
     this.retryRequestGeneration++;
     this.disconnectConfirmationEpoch++;
     this.disconnectConfirmationVisible = false;

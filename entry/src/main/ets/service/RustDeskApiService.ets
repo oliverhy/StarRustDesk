@@ -179,6 +179,18 @@ export class RustDeskApiService {
       RustDeskNapi.getOption('key').trim() === this.boundKey;
   }
 
+  connectionAuthorizationHint(): string {
+    if (!this.token) return '';
+    if (!this.currentApiMatches() || (this.boundRendezvous.length > 0 && !this.bindingMatchesCurrentNetwork())) {
+      return '登录账号与当前服务器配置不匹配，请核对 ID 服务器、公钥和 API 地址，再重新登录。';
+    }
+    if (!this.boundRendezvous) {
+      return RustDeskNapi.getOption('custom-rendezvous-server').trim().length > 0 ?
+        '已登录地址簿，但未启用连接认证。请到「设置 → API 账号」重新登录，并勾选用于当前自建 ID 服务器的连接权限认证。' : '';
+    }
+    return '服务器未通过当前账号的连接校验，请重新登录 API 账号，或请管理员确认设备访问权限。';
+  }
+
   private currentApiMatches(): boolean {
     try { return RustDeskApiService.normalizeServer(RustDeskApiService.defaultServer(), this.allowHttp) === this.server; }
     catch (_e) { return false; }

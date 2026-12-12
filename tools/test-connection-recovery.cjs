@@ -137,8 +137,9 @@ const serviceNapi={getConnectionStatus:()=>status,getConnectionRoute:()=>route,
   },
   connect:(id,pw,insecure=false,fileOnly,security,osPassword,reason=0)=>{
     assert.equal(insecure,true);insecureConnections++;approvedReason=reason;return 0;}};
-const Service = subject(slice('entry/src/main/ets/service/ConnectionService.ets',
-  '  static disconnect():', '  static sendKeyEvent(').replaceAll('ConnectionService','Subject'), {
+const serviceSource = 'entry/src/main/ets/service/ConnectionService.ets';
+const Service = subject((slice(serviceSource, '  private static clearSubmittedPeerPassword():', '  private static finishPeerPassword():') +
+  slice(serviceSource, '  static disconnect():', '  static sendKeyEvent(')).replaceAll('ConnectionService','Subject'), {
   RustDeskNapi:serviceNapi,ConnectionStatus:{CONNECTING:1,CONNECTED:2,FAILED:3},insecureReasonForError,
   AccountSession:{getApi:()=>({sessionRevision:()=>1})},
   RemoteSessionBackgroundTask:{stop:()=>{},syncForConnectionStatus:()=>{},isAppBackground:()=>serviceBackground},
@@ -152,13 +153,20 @@ test('direct retry forces relay exactly once',()=>{
   assert.equal(Service.retryDirectViaRelay('test'),false);
   assert.equal(forcedConnections,1); assert.equal(disconnects,1);
 });
-test('2FA and login failure never automatically retry',()=>{
+test('manual authentication and login failure never automatically retry',()=>{
   Service.relayRetryUsed=false;
-  for(status of [3,4]) assert.equal(Service.retryDirectViaRelay('test'),false);
+  for(status of [3,4,5,6]) assert.equal(Service.retryDirectViaRelay('test'),false);
+  status=1;
+  Service.usedInteractivePassword=true;
+  assert.equal(Service.retryDirectViaRelay('test'),false);
+  Service.usedInteractivePassword=false;
   assert.equal(forcedConnections,1);
 });
 test('explicit cancellation clears credentials and prevents delayed retry',()=>{
+  Service.submittedPeerPassword='fixture-password';
+  Service.saveSubmittedPeerPassword=true;
   status=2; Service.disconnect();
+  assert.equal(Service.submittedPeerPassword,''); assert.equal(Service.saveSubmittedPeerPassword,false);
   assert.equal(Service.retryPassword,''); assert.equal(Service.retryDirectViaRelay('test'),false);
 });
 test('relay route never retries relay again',()=>{
@@ -382,6 +390,7 @@ const Poller = subject(slice('entry/src/main/ets/pages/RemotePage.ets',
   '  resetRemoteViewportForSession():', '  checkFirstVideoHealth('), {
   RustDeskNapi:{getVideoFrame:()=>polledFrame,appendDiagnosticLog:()=>{}},
   ConnectionService:{isRememberedInsecureSession:()=>false},
+  RemoteDisplayControlInfo: class {},
   setTimeout:fn=>{scheduled=fn;return 1;},ConnectionStatus:{CONNECTED:2},
 });
 const poller=Object.assign(new Poller(),{framePollGeneration:0,videoSessionGeneration:-1,
@@ -389,7 +398,7 @@ const poller=Object.assign(new Poller(),{framePollGeneration:0,videoSessionGener
   physicalMouseDeduplicator:{clear(){}},remoteWheel:{reset(){}},resetPointerDiagnostics(){},clearKeyboardInputAnchor(){},
   gameModePolicy:{reset(){}},gameTransportHealth:{reset(){}},updateGameModePolicy(){},updateGameTransportHealth(){},
   checkFirstVideoHealth(){},checkDecoderHealth(){},updateStats(){},
-  scheduleSurfaceRebindIfSizeChanged(){}});
+  scheduleSurfaceRebindIfSizeChanged(){},pollDisplayResolution(){}});
 test('new session resets old successful frame and statistics',()=>{
   poller.startFramePolling(); scheduled(); assert.equal(poller.hasVideo,true);
   poller.lastStatsFrames=9000; poller.lastStatsBytes=99000;

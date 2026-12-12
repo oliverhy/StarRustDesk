@@ -41,8 +41,12 @@ function fixture(){
  const page=fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/RemotePage.ets'),'utf8');
  assert(page.includes('this.isHandheldDevice() && !this.remoteExternalDisplay'));
  assert(page.includes('this.navigationBarPolicy.leave()'));
- assert(page.includes('.expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.BOTTOM])'));
- assert(/Column\(\) \{\}[\s\S]{0,400}expandSafeArea[\s\S]{0,100}hitTestBehavior\(HitTestMode.None\)/.test(page),
-  'only the non-interactive background extends behind gesture navigation, not the remote canvas or controls');
+ const home=fs.readFileSync(path.join(__dirname,'../entry/src/main/ets/pages/HomePage.ets'),'utf8');
+ for (const source of [page, home]) {
+  assert.equal((source.match(/\.expandSafeArea\(/g) || []).length, 1);
+  assert(source.includes('.expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])'));
+  assert(/Column\(\) \{\}[\s\S]{0,400}expandSafeArea[\s\S]{0,100}hitTestBehavior\(HitTestMode.None\)/.test(source),
+   'only the non-interactive background extends behind system bars, not the remote canvas or controls');
+ }
  console.log('PASS remote navigation colors: dark remote area, original restoration, cancellation, failed queries, serialized ownership, unchanged gestures and desktop/projection boundaries');
 })().catch(e=>{console.error(e);process.exitCode=1;});

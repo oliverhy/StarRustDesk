@@ -18,7 +18,6 @@ struct HomePage {
   @State currentTabIndex: number = 0
   @State settingsCategory: string = 'home'
   @State homePageVisible: boolean = true
-  @State showConnectionPasswordDialog: boolean = false
   @State pageWidth: number = 0
   @State tabBarWidth: number = 0
   @StorageLink('isDarkMode') isDarkMode: boolean = false
@@ -61,6 +60,15 @@ struct HomePage {
 
   build() {
     Stack({ alignContent: Alignment.Bottom }) {
+      // Cover enlarged system insets on wide phones without moving the tabs
+      // or letting the scrollable home/settings content overlap system UI.
+      Column() {}
+        .width('100%')
+        .height('100%')
+        .backgroundColor(this.isDarkMode ? RustDeskTheme.BG_DARK : RustDeskTheme.BG_LIGHT)
+        .expandSafeArea([SafeAreaType.SYSTEM], [SafeAreaEdge.TOP, SafeAreaEdge.BOTTOM])
+        .hitTestBehavior(HitTestMode.None)
+
       Column() {
         Stack({ alignContent: Alignment.TopStart }) {
           Circle()
@@ -83,8 +91,7 @@ struct HomePage {
       .backgroundColor(this.isDarkMode ? RustDeskTheme.BG_DARK : RustDeskTheme.BG_LIGHT)
 
       Swiper(this.swiperController) {
-        ConnectionPage({ homeTabActive: this.homePageVisible && this.currentTabIndex === 0,
-          showConnectionPasswordDialog: $showConnectionPasswordDialog })
+        ConnectionPage({ homeTabActive: this.homePageVisible && this.currentTabIndex === 0 })
         SettingsPage({ settingsCategory: $settingsCategory, tabBarInset: this.tabItemHeight() + 40 })
       }
       .indicator(false)
@@ -99,7 +106,7 @@ struct HomePage {
       .height('100%')
       .backgroundColor(Color.Transparent)
 
-      if (!this.showConnectionPasswordDialog && (this.currentTabIndex !== 1 || this.settingsCategory === 'home')) {
+      if (this.currentTabIndex !== 1 || this.settingsCategory === 'home') {
         this.buildFloatingTabBar()
       }
     }

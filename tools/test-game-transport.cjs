@@ -64,7 +64,7 @@ for (const gate of ['isLeavingAfterDisconnect', 'disconnectConfirmationVisible',
   assert.equal(pageCalls.length, 0, `${gate} prevents proactive reconnect`);
   page[gate] = false;
 }
-const methods = slice(serviceSource, '  static observeSession(', '  private static cancelRecovery(') +
+const methods = slice(serviceSource, '  static peerPasswordAttempt(', '  private static cancelRecovery(') +
   slice(serviceSource, '  static recoverInterruptedSession(', '  static async retryCurrentSession(') +
   slice(serviceSource, '  static disconnect():', '  static canRetryWithoutEncryption()');
 let status = 3, route = 0, transport = 2, background = false, currentNetwork = 'network', account = 1;
@@ -188,8 +188,9 @@ async function interrupted() {
   assert.equal(attempts[0][10], 2);
 }
 async function initialPreference() {
-  const methods = slice(serviceSource, '  static async connect(', '  private static authNetworkSnapshot(')
-    .replaceAll('ConnectionService', 'Initial');
+  const methods = (slice(serviceSource, '  private static clearSubmittedPeerPassword():', '  private static finishPeerPassword():') +
+    slice(serviceSource, '  static async connect(', '  private static authNetworkSnapshot('))
+      .replaceAll('ConnectionService', 'Initial');
   let preference = '1', modes = [], captured = [], disposed = 0;
   const initialContext = {
     RustDeskNapi: {

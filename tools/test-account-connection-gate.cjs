@@ -4,23 +4,30 @@ const assert = require('node:assert/strict');
 const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../entry/src/main/ets/service/ConnectionService.ets'), 'utf8');
 const methods = source.slice(source.indexOf('  static async connect('), source.indexOf('  static async recordNetworkSnapshot('));
+const passwordMethods = source.slice(source.indexOf('  static peerPasswordAttempt('), source.indexOf('  static isRecoveryPending('));
 const password = 'sensitive-password-value';
-const options = new Map(); let calls = 0, wait;
+const options = new Map(); let calls = 0, wait, status = 0, revision = 1;
+const dialed = [], submitted = [], saved = [];
+const statuses = { DISCONNECTED: 0, CONNECTING: 1, CONNECTED: 2, FAILED: 3, WAITING_2FA: 4, WAITING_PASSWORD: 5, WAITING_PEER_APPROVAL: 6 };
 const diagnostics = [];
 const native = { getOption: k => options.get(k) || '', setPerformancePreset: () => {},
   setGameMode: () => {}, setHighPerformance: () => {},
   appendDiagnosticLog: (component, message) => diagnostics.push(message),
-  connect: () => { calls++; return 0; }, connectWithServer: () => { calls++; return 0; } };
-const context = { RustDeskNapi: native, ConnectionStatus: { CONNECTING: 1, FAILED: 3 },
+  getConnectionStatus: () => status, getConnectionTransport: () => 1,
+  submitPeerPassword: candidate => { submitted.push(candidate); status = statuses.CONNECTING; return 0; },
+  connect: (_peer, pass) => { dialed.push(pass); calls++; return 0; },
+  connectWithServer: (_peer, pass) => { dialed.push(pass); calls++; return 0; } };
+const context = { RustDeskNapi: native, ConnectionStatus: statuses,
   RemotePeerPreferences: class { get() { return ''; } dispose() {} },
   RemoteSessionBackgroundTask: { syncForConnectionStatus: () => {} },
-  AccountSession: { getApi: () => ({ sessionRevision: () => 1, prepareConnection: async () => { if (wait) await wait; } }) } };
+  AccountSession: { getApi: () => ({ sessionRevision: () => revision, prepareConnection: async () => { if (wait) await wait; } }) } };
 vm.createContext(context);
-vm.runInContext(ts.transpileModule(`class ConnectionService { ${methods} }
+vm.runInContext(ts.transpileModule(`class ConnectionService { ${methods} ${passwordMethods} }
   globalThis.Service = ConnectionService;`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, context);
 const S = context.Service;
 S.preparationGeneration = 0; S.resetTransientInputState = () => {}; S.recordNetworkSnapshot = () => {};
 S.cancelRecovery = () => {};
+S.isReconnecting = () => false;
 S.isDirectAddress = peer => peer.includes(':') || /^(\d+\.){3}\d+$/.test(peer);
 (async () => {
   let release; wait = new Promise(resolve => { release = resolve; });
@@ -34,8 +41,36 @@ S.isDirectAddress = peer => peer.includes(':') || /^(\d+\.){3}\d+$/.test(peer);
   wait = Promise.reject(Error('auth unavailable')); wait.catch(() => {});
   await assert.rejects(S.connect('123', password), /auth/); assert.equal(calls, 1);
   await S.connect('192.0.2.1', password); assert.equal(calls, 2, 'direct IP does not require account network');
+  wait = undefined;
+  await S.connect('123', '', 'smooth', false, undefined, '', false, undefined, false, async value => { saved.push(value); });
+  assert.equal(calls, 3);
+  assert.equal(dialed.at(-1), '', 'authorize even when no device password is stored');
+  assert.equal(S.peerPasswordAttempt(), -1);
+  assert.notEqual(S.submitPeerPassword(password, true, S.preparationGeneration), 0);
+  status = statuses.WAITING_PEER_APPROVAL;
+  assert.notEqual(S.submitPeerPassword(password, true, S.preparationGeneration), 0);
+  status = statuses.WAITING_PASSWORD;
+  assert.notEqual(S.submitPeerPassword(password, true, S.peerPasswordAttempt() - 1), 0);
+  revision++;
+  assert.notEqual(S.submitPeerPassword(password, true, S.peerPasswordAttempt()), 0);
+  revision--;
+  const rejected = 'sensitive-rejected-value';
+  assert.equal(S.submitPeerPassword(rejected, true, S.peerPasswordAttempt()), 0);
+  status = statuses.WAITING_PASSWORD;
+  S.observeSession(status);
+  assert.deepEqual(saved, []);
+  assert.equal(S.submitPeerPassword(password, true, S.peerPasswordAttempt()), 0);
+  status = statuses.WAITING_2FA;
+  S.observeSession(status);
+  assert.deepEqual(saved, [], 'device password is not saved before second factor completes');
+  status = statuses.CONNECTED;
+  S.observeSession(status);
+  S.observeSession(status);
+  assert.deepEqual(submitted, [rejected, password]);
+  assert.deepEqual(saved, [password]);
+  assert.equal(calls, 3, 'password submissions must not dial a new connection');
   const log = diagnostics.join('\n');
   for (const event of ['gate_start', 'gate_ready', 'gate_cancelled', 'gate_failed', 'direct_ip=true', 'network_changed=true']) assert(log.includes(event));
-  for (const secret of [password, 'new.test', '192.0.2.1', 'auth unavailable']) assert(!log.includes(secret));
-  console.log('PASS account restoration gates connection, cancellation/server changes never launch stale sessions, direct IP remains independent');
+  for (const secret of [password, rejected, 'new.test', '192.0.2.1', 'auth unavailable']) assert(!log.includes(secret));
+  console.log('PASS account gate, direct IP, stale/password-only challenges, same-session retry, and post-2FA opt-in storage');
 })().catch(e => { console.error(e); process.exitCode = 1; });

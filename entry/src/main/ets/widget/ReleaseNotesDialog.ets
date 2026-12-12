@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.17'
-export const RELEASE_NOTES_BUILD: string = '2000017'
+export const RELEASE_NOTES_VERSION: string = '2.0.18'
+export const RELEASE_NOTES_BUILD: string = '2000018'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,11 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.0.18（2000018）· 登录与阔直屏适配', [
+            '自建服务器先校验账号，只有被控端要求时才提示输入连接密码；密码输错可在当前连接重试。',
+            '区分仅登录地址簿与已授权远控连接，改进账号校验提示，保留加密和二次验证。',
+            '适配阔直屏：首页、设置与远控页面的背景延伸至上下系统栏，保持远控画面比例和鼠标坐标。'
+          ])
           this.buildSection('2.0.17（2000017）· 远端分辨率与虚拟显示器', [
             '新增远端分辨率设置。在「控 → 屏幕」中可切换远端实际支持的分辨率。',
             '分辨率切换后自动重新对齐鼠标与画面，减少点击偏移。',

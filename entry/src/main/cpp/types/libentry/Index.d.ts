@@ -130,6 +130,7 @@ export const sendPhysicalKeyEvent: (hidCode: number, action: number, modifierMas
 export const sendText: (text: string) => number;
 export const sendImeEdit: (editId: number, backspaces: number, text: string) => number;
 export const send2FA: (code: string, trustThisDevice: boolean) => number;
+export const submitPeerPassword: (password: string) => number;
 export const getEnableTrustedDevices: () => boolean;
 export const takeTrustedDeviceNotice: () => number;
 export const sendClipboardText: (text: string) => number;

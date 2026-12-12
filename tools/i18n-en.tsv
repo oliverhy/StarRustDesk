@@ -1229,6 +1229,18 @@ ID 服务器拒绝了连接请求	ID server rejected the connection request
 连接正忙，请稍后重试	Connection busy; retry later
 直连 IP 地址或端口无效	Invalid direct IP address or port
 服务器要求账号登录，请到设置中的 API 账号登录；这不是远端设备密码	Server requires account login. Sign in under Settings > Server account; this is not the remote device password.
+已登录地址簿，但未启用连接认证。请到「设置 → API 账号」重新登录，并勾选用于当前自建 ID 服务器的连接权限认证。	Signed in for the address book only. Sign in again in Settings > Server account and enable connection authorization for the current self-hosted ID server.
+登录账号与当前服务器配置不匹配，请核对 ID 服务器、公钥和 API 地址，再重新登录。	The signed-in account does not match the current server configuration. Check the ID server, public key and API address, then sign in again.
+服务器未通过当前账号的连接校验，请重新登录 API 账号，或请管理员确认设备访问权限。	The server did not authorize this account for the connection. Sign in again or ask the administrator to check device permissions.
+需要设备密码	Device password required
+不勾选时，登录仅用于地址簿，不参与远控连接认证。	If unchecked, signing in is for the address book only and does not authorize remote connections.
+等待被控端确认连接	Waiting for the remote device to approve the connection
+未能提交连接密码，请重试	Could not submit the connection password. Try again.
+连接成功，但未能保存密码	Connected, but the password could not be saved.
+2.0.18（2000018）· 登录与阔直屏适配	2.0.18 (2000018) · Sign-in and wide-screen layout
+自建服务器先校验账号，只有被控端要求时才提示输入连接密码；密码输错可在当前连接重试。	Self-hosted servers verify the account first. Enter a device password only if requested by the remote device, and retry on the same connection if needed.
+区分仅登录地址簿与已授权远控连接，改进账号校验提示，保留加密和二次验证。	Improved account messages distinguish address book sign-in from remote connection authorization without changing encryption or two-factor authentication.
+适配阔直屏：首页、设置与远控页面的背景延伸至上下系统栏，保持远控画面比例和鼠标坐标。	On wide phones, home, settings, and remote session backgrounds extend behind the system bars without changing the remote aspect ratio or pointer mapping.
 服务器账号登录已过期或令牌无效，请到设置中的 API 账号重新登录	Server login expired or token invalid. Sign in again under Settings > Server account.
 服务器拒绝访问，请检查账号的远控权限	Server denied access; check account remote-control permissions
 ID 服务器连接中断，请重试；如持续失败，请导出诊断日志	ID server connection interrupted. Retry; export diagnostics if it persists.

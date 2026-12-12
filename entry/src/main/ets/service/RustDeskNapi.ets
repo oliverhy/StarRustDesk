@@ -328,6 +328,10 @@ export class RustDeskNapi {
     return (rustdeskNapi as ESObject).send2FA(code, trustThisDevice)
   }
 
+  static submitPeerPassword(password: string): number {
+    return rustdeskNapi.submitPeerPassword(password)
+  }
+
   static getEnableTrustedDevices(): boolean {
     return (rustdeskNapi as ESObject).getEnableTrustedDevices()
   }

@@ -13,6 +13,7 @@ mod file_clipboard;
 mod session_recovery;
 mod multi_display_routing;
 mod display_controls;
+mod peer_password;
 mod trusted_device;
 use file_transfer_state::{TransferWatchdog, UploadTransferState, TRANSFER_IDLE_TIMEOUT};
 use performance::PerformanceConfig;
@@ -146,6 +147,8 @@ static CURRENT_CONNECTION_CONFIG: Mutex<Option<ConnectionConfig>> = Mutex::new(N
 static SESSION_ID: AtomicU64 = AtomicU64::new(0);
 type SharedTrustedSession = Arc<Mutex<trusted_device::Session>>;
 static TRUSTED_SESSION: Mutex<Option<SharedTrustedSession>> = Mutex::new(None);
+static PEER_PASSWORD_GATE: Mutex<peer_password::PeerPasswordGate> =
+    Mutex::new(peer_password::PeerPasswordGate::new(0));
 #[cfg(test)]
 static TEST_TRUSTED_STORE: Mutex<Option<Arc<dyn trusted_device::CredentialStore>>> = Mutex::new(None);
 
@@ -159,7 +162,49 @@ fn trusted_store() -> Arc<dyn trusted_device::CredentialStore> {
 fn advance_session() -> u64 {
     let mut state = TRUSTED_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     *state = None;
-    SESSION_ID.fetch_add(1, Ordering::SeqCst) + 1
+    let id = SESSION_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    if let Ok(mut gate) = PEER_PASSWORD_GATE.lock() {
+        *gate = peer_password::PeerPasswordGate::new(id);
+    }
+    id
+}
+
+fn record_peer_password_challenge(session_id: u64, hash: &Hash) -> bool {
+    PEER_PASSWORD_GATE.lock().is_ok_and(|mut gate| gate.record(session_id, hash))
+}
+
+fn finish_peer_password_challenge(session_id: u64) {
+    if let Ok(mut gate) = PEER_PASSWORD_GATE.lock() { gate.finish(session_id); }
+}
+
+fn close_peer_password_prompt(session_id: u64) {
+    if let Ok(mut gate) = PEER_PASSWORD_GATE.lock() { gate.close_prompt(session_id); }
+}
+
+fn accept_peer_password_challenge(session_id: u64) {
+    // A companion file connection may need the corrected password. Replace
+    // only this session's in-memory credentials, after both factors complete.
+    let Ok(_active) = TRUSTED_SESSION.lock() else { return; };
+    if SESSION_ID.load(Ordering::SeqCst) != session_id { return; }
+    if let Some(password) = PEER_PASSWORD_GATE.lock().ok().and_then(|mut gate| gate.accept(session_id)) {
+        if let Ok(mut config) = CURRENT_CONNECTION_CONFIG.lock() {
+            if let Some(config) = config.as_mut() { config.password = password; }
+        }
+    }
+}
+
+fn handle_peer_password_prompt(session_id: u64, error: &str) -> bool {
+    let Some(prompt) = peer_password::peer_prompt(error) else { return false; };
+    if SESSION_ID.load(Ordering::SeqCst) != session_id ||
+        !PEER_PASSWORD_GATE.lock().is_ok_and(|mut gate| gate.prompt(session_id, prompt)) {
+        return false;
+    }
+    emit_event(match prompt {
+        peer_password::Prompt::Required => "peer-login: password_required",
+        peer_password::Prompt::Wrong => "peer-login: password_wrong",
+        peer_password::Prompt::AwaitApproval => "peer-login: awaiting_remote_approval",
+    });
+    true
 }
 
 fn verified_trust_scope(config: &ConnectionConfig, signed: &[u8], encrypted: bool) -> Option<trusted_device::Scope> {
@@ -828,6 +873,7 @@ fn connect_impl(
         thread::spawn(move || {
             runtime().block_on(run_file_session(session_id, config, receiver));
             if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                finish_peer_password_challenge(session_id);
                 CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
                 if let Ok(mut s) = FILE_MESSAGE_SENDER.lock() { *s = None; }
                 emit_event("file-only session ended");
@@ -2241,6 +2287,35 @@ pub extern "C" fn rust_get_2fa_trust_mode() -> i32 {
 }
 
 #[no_mangle]
+pub extern "C" fn rust_submit_peer_password(password: *const c_char) -> i32 {
+    let Some(password) = cstr_to_string(password) else { return -1; };
+    if password.is_empty() || password.len() > 1024 { return -1; }
+    // The same lock as the 2FA path serializes dispatch with session replacement.
+    let Ok(active) = TRUSTED_SESSION.lock() else { return -3; };
+    let Some(trust) = active.as_ref() else { return -3; };
+    let id = SESSION_ID.load(Ordering::SeqCst);
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) { return -3; }
+    let Some(hash) = PEER_PASSWORD_GATE.lock().ok().and_then(|mut gate| gate.take(id)) else { return -3; };
+    let response = login_challenge_response(password.as_bytes(), false, &hash);
+    let message = if FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        CURRENT_CONNECTION_CONFIG.lock().ok().and_then(|config|
+            build_file_login(id, trust, config.as_ref()?, response).ok())
+    } else {
+        build_peer_login(id, trust, response)
+    };
+    let Ok(mut gate) = PEER_PASSWORD_GATE.lock() else { return -3; };
+    if !gate.stage(id, password) { return -3; }
+    if !message.is_some_and(|msg| enqueue_peer_message_for_session(id, msg).is_ok()) {
+        gate.prompt(id, peer_password::Prompt::Required);
+        return -4;
+    }
+    drop(gate);
+    drop(active);
+    emit_event("peer-login: password_retry_queued");
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn rust_take_trusted_device_notice() -> i32 {
     let current = TRUSTED_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     let Some(state) = current.as_ref() else { return 0; };
@@ -2682,7 +2757,7 @@ async fn run_file_session(
         }
         while let Ok(command) = receiver.try_recv() {
             let authentication = matches!(&command, QueuedPeerCommand::Message { message, .. }
-                if matches!(message.union, Some(message::Union::Auth2fa(_))));
+                if matches!(message.union, Some(message::Union::Auth2fa(_)) | Some(message::Union::LoginRequest(_))));
             if authenticated || authentication {
                 if !send_file_command(
                     command,
@@ -2718,6 +2793,8 @@ async fn run_file_session(
                 };
                 match message.union {
                     Some(message::Union::Hash(hash)) => {
+                        if FILE_ONLY_SESSION.load(Ordering::SeqCst) &&
+                            !record_peer_password_challenge(session_id, &hash) { continue; }
                         if let Err(error) = send_file_login(session_id, &trust, hash, &config, &mut stream).await {
                             emit_event("file-session:login-send-failed");
                             set_remote_directory_result(RemoteDirectoryResult {
@@ -2737,11 +2814,14 @@ async fn run_file_session(
                         match response.union {
                         Some(login_response::Union::Error(error)) => {
                             if FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+                                if !authenticated && handle_peer_password_prompt(session_id, &error) { continue; }
                                 if error == "2FA Required" || error == "Wrong 2FA Code" {
+                                    close_peer_password_prompt(session_id);
                                     emit_event(&format!("login response: 2fa-required enable_trusted_devices={}", if trust_enabled { 1 } else { 0 }));
                                     if error == "Wrong 2FA Code" { emit_event("login response: 2fa-wrong"); }
                                     continue;
                                 }
+                                finish_peer_password_challenge(session_id);
                                 emit_event(&format!("login response: error={error}"));
                             }
                             set_remote_directory_result(RemoteDirectoryResult {
@@ -2753,6 +2833,7 @@ async fn run_file_session(
                             return;
                         }
                         Some(login_response::Union::PeerInfo(_)) => {
+                            if FILE_ONLY_SESSION.load(Ordering::SeqCst) { accept_peer_password_challenge(session_id); }
                             authenticated = true;
                             emit_event("file-session:authenticated");
                             if FILE_ONLY_SESSION.load(Ordering::SeqCst) { emit_event("file-only session ready"); }
@@ -3076,17 +3157,13 @@ async fn send_file_login(
     config: &ConnectionConfig,
     stream: &mut Stream,
 ) -> Result<(), hbb_common::anyhow::Error> {
-    let response_password = if config.password.is_empty() {
-        Vec::new()
-    } else {
-        let mut first = Sha256::new();
-        first.update(config.password.as_bytes());
-        first.update(hash.salt.as_bytes());
-        let mut second = Sha256::new();
-        second.update(first.finalize());
-        second.update(hash.challenge.as_bytes());
-        second.finalize().to_vec()
-    };
+    let response = login_challenge_response(config.password.as_bytes(), false, &hash);
+    stream.send(&build_file_login(session_id, trust, config, response)?).await
+}
+
+fn build_file_login(
+    session_id: u64, trust: &SharedTrustedSession, config: &ConnectionConfig, response_password: Vec<u8>,
+) -> Result<PeerMessage, hbb_common::anyhow::Error> {
     let mut login = LoginRequest {
         username: config.peer.clone(),
         password: response_password.into(),
@@ -3112,7 +3189,7 @@ async fn send_file_login(
     } else { hbb_common::bail!("trusted session unavailable"); }
     let mut message = PeerMessage::new();
     message.set_login_request(login);
-    stream.send(&message).await
+    Ok(message)
 }
 
 #[no_mangle]
@@ -6402,7 +6479,6 @@ fn create_symmetric_key_msg(
 
 fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<KcpStream>,
     trust: SharedTrustedSession, mut book_credential: Option<BookCredential>) {
-    let from_address_book = book_credential.is_some();
     let (tx, mut rx) = tokio_mpsc::unbounded_channel::<QueuedPeerCommand>();
     if let Ok(mut guard) = PEER_MESSAGE_SENDER.lock() {
         *guard = Some((session_id, tx));
@@ -6592,7 +6668,7 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                                 }
                                 let message_kind =
                                     handle_peer_bytes(session_id, &trust, &bytes, &mut read_jobs, &mut stream,
-                                        &mut book_credential, from_address_book && challenge_received).await;
+                                        &mut book_credential).await;
                                 challenge_received |= message_kind == "hash";
                                 login_response_received |= message_kind == "login_response";
                                 received_messages += 1;
@@ -6670,6 +6746,7 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
             ));
             stream.close_webrtc().await;
             if SESSION_ID.load(Ordering::SeqCst) == session_id {
+                finish_peer_password_challenge(session_id);
                 CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
                 CONNECTION_ROUTE.store(0, Ordering::SeqCst);
                 CONNECTION_TRANSPORT.store(0, Ordering::SeqCst);
@@ -6696,7 +6773,6 @@ async fn handle_peer_bytes(
     read_jobs: &mut Vec<TransferJob>,
     stream: &mut Stream,
     book_credential: &mut Option<BookCredential>,
-    book_challenge_already_handled: bool,
 ) -> &'static str {
     if SESSION_ID.load(Ordering::SeqCst) != session_id { return "stale"; }
     let msg = match PeerMessage::parse_from_bytes(bytes) {
@@ -6711,7 +6787,7 @@ async fn handle_peer_bytes(
     };
     match msg.union {
         Some(message::Union::Hash(hash)) => {
-            if book_challenge_already_handled { return "hash"; }
+            if !record_peer_password_challenge(session_id, &hash) { return "hash"; }
             emit_event("peer message: Hash");
             send_login(session_id, trust, hash, book_credential.take()).await;
             "hash"
@@ -6725,20 +6801,25 @@ async fn handle_peer_bytes(
             };
             match resp.union {
                 Some(login_response::Union::Error(err)) => {
+                    if handle_peer_password_prompt(session_id, &err) { return "login_response"; }
                     if err == "2FA Required" {
+                        close_peer_password_prompt(session_id);
                         emit_event(&format!(
                             "login response: 2fa-required enable_trusted_devices={}",
                             if trust_enabled { 1 } else { 0 }
                         ));
                     } else if err == "Wrong 2FA Code" {
+                        close_peer_password_prompt(session_id);
                         emit_event(&format!("login response: 2fa-required enable_trusted_devices={}", if trust_enabled { 1 } else { 0 }));
                         emit_event("login response: 2fa-wrong");
                     } else {
+                        finish_peer_password_challenge(session_id);
                         emit_event(&format!("login response: error={err}"));
                         let _ = rust_disconnect();
                     }
                 }
                 Some(login_response::Union::PeerInfo(info)) => {
+                    accept_peer_password_challenge(session_id);
                     let file_clipboard_capable = serde_json::from_str::<serde_json::Value>(&info.platform_additions)
                         .ok().and_then(|v| v.get("has_file_clipboard").and_then(|v| v.as_bool()))
                         == Some(true);
@@ -7520,7 +7601,6 @@ fn login_challenge_response(password: &[u8], first_hash: bool, hash: &Hash) -> V
 
 async fn send_login(session_id: u64, trust: &SharedTrustedSession, hash: Hash, book_credential: Option<BookCredential>) {
     if SESSION_ID.load(Ordering::SeqCst) != session_id { return; }
-    let performance = performance_config();
     let response_password = if let Some(credential) = book_credential {
         emit_event(if credential.first_hash { "address-book-auth phase=challenge source=personal" }
             else { "address-book-auth phase=challenge source=shared" });
@@ -7528,6 +7608,20 @@ async fn send_login(session_id: u64, trust: &SharedTrustedSession, hash: Hash, b
     } else {
         PASSWORD_HASH.lock().map(|password| login_challenge_response(&password, false, &hash)).unwrap_or_default()
     };
+    let Some(out) = build_peer_login(session_id, trust, response_password) else { return; };
+    match enqueue_peer_message_for_session(session_id, out) {
+        Ok(_) => {
+            emit_event("peer-login: request_queued");
+            emit_event(&format!("remote security: lock_option_sent enabled={}",
+                LOCK_AFTER_DISCONNECT.load(Ordering::SeqCst)));
+        }
+        Err(_) => emit_event("peer-login: queue_failed"),
+    }
+}
+
+fn build_peer_login(session_id: u64, trust: &SharedTrustedSession, response_password: Vec<u8>) -> Option<PeerMessage> {
+    if SESSION_ID.load(Ordering::SeqCst) != session_id { return None; }
+    let performance = performance_config();
     let peer_id = match CURRENT_PEER_ID.lock() {
         Ok(guard) => guard.clone(),
         Err(_) => String::new(),
@@ -7579,20 +7673,13 @@ async fn send_login(session_id: u64, trust: &SharedTrustedSession, hash: Hash, b
     };
 
     if let Ok(mut session) = trust.lock() {
-        if SESSION_ID.load(Ordering::SeqCst) != session.session_id { return; }
+        if session.session_id != session_id || SESSION_ID.load(Ordering::SeqCst) != session_id { return None; }
         session.apply_login(&mut login);
-    } else { return; }
+    } else { return None; }
 
     let mut out = PeerMessage::new();
     out.set_login_request(login);
-    match enqueue_peer_message_for_session(session_id, out) {
-        Ok(_) => {
-            emit_event("peer-login: request_queued");
-            emit_event(&format!("remote security: lock_option_sent enabled={}",
-                LOCK_AFTER_DISCONNECT.load(Ordering::SeqCst)));
-        }
-        Err(e) => emit_event(&format!("login request send failed: {e}")),
-    }
+    Some(out)
 }
 
 async fn send_performance_options(refresh_video: bool) {
@@ -8128,6 +8215,7 @@ fn mark_connection_lost(session_id: u64, reason: &str) {
     }
     *trust = None;
     SESSION_ID.fetch_add(1, Ordering::SeqCst);
+    finish_peer_password_challenge(session_id);
     drop(trust);
     let _ = reason; // Transport errors can contain endpoint or untrusted peer data.
     emit_event("peer transport interrupted");
@@ -8167,7 +8255,8 @@ fn enqueue_peer_message_for_session(session_id: u64, msg: PeerMessage) -> Result
     if FILE_ONLY_SESSION.load(Ordering::SeqCst) {
         // File-only sessions have no screen/control stream; only authentication
         // and explicit file-manager messages may use their sender.
-        if !matches!(msg.union, Some(message::Union::Auth2fa(_)) | Some(message::Union::FileAction(_))) {
+        if !matches!(msg.union, Some(message::Union::Auth2fa(_)) | Some(message::Union::LoginRequest(_)) |
+            Some(message::Union::FileAction(_))) {
             return Err(hbb_common::anyhow::anyhow!("file-only session"));
         }
         let sender = FILE_MESSAGE_SENDER.lock().ok().and_then(|s| s.clone())

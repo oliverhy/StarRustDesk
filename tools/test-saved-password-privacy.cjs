@@ -18,7 +18,7 @@ assert.match(source,/SavedConnectionEditing\.sameEndpoint\(item\.remoteId, peerI
 assert.match(source,/SavedConnectionEditing\.sameNetwork\(item\.serverScope, this\.currentConnectionScope\(\)\)/);
 assert.match(source,/password: includesPasswords \? item\.password : ''/);
 assert.doesNotMatch(slice('  buildBackupPayload(', '  async saveBackupFile('), /osPassword|RemoteSecurityStore/);
-assert(!slice('  async confirmConnectionPassword(', '  closeBackupDialogs(').includes('this.password = password'));
+assert(!slice('  private async rememberVerifiedConnectionPassword(', '  closeBackupDialogs(').includes('this.password = password'));
 assert(editor.includes("this.passwordMode === 'replace' && this.password.trim().length === 0"));
 assert(source.includes('Credential verification failed'));
 assert(source.includes('OS credential verification failed'));
