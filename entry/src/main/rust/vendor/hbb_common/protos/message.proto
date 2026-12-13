@@ -860,12 +860,13 @@ message Misc {
     ToggleVirtualDisplay toggle_virtual_display = 32;
     TogglePrivacyMode toggle_privacy_mode = 33;
     SupportedEncoding supported_encoding = 34;
-    uint32 selected_sid = 35;
     DisplayResolution change_display_resolution = 36;
     MessageQuery message_query = 37;
     int32 follow_current_display = 38;
+    uint32 selected_sid = 35;
   }
 }
+
 
 message VoiceCallRequest {
   int64 req_timestamp = 1;
@@ -986,5 +987,26 @@ message Message {
     ScreenshotResponse screenshot_response= 30;
     TerminalAction terminal_action = 31;
     TerminalResponse terminal_response = 32;
+
+    // 芝麻远控: raw gamepad state, forwarded verbatim to the controlled side.
+    GamepadEvent gamepad_event = 35;
   }
+}
+
+// Virtual gamepad state (Xbox 360 / XInput layout), forwarded verbatim.
+message GamepadEvent {
+  int32 pad = 1;
+  // XInput button bitmask: DPAD_UP=1, DPAD_DOWN=2, DPAD_LEFT=4, DPAD_RIGHT=8,
+  // START=16, BACK=32, LEFT_THUMB=64, RIGHT_THUMB=128, LEFT_SHOULDER=256,
+  // RIGHT_SHOULDER=512, GUIDE=1024, A=4096, B=8192, X=16384, Y=32768.
+  uint32 buttons = 2;
+  // Thumbsticks in signed 16-bit wire units; 0 is centred.
+  sint32 left_x = 3;
+  sint32 left_y = 4;
+  sint32 right_x = 5;
+  sint32 right_y = 6;
+  // Analog triggers, 0 released .. 255 fully pressed.
+  uint32 left_trigger = 7;
+  uint32 right_trigger = 8;
+  bool connected = 9;
 }

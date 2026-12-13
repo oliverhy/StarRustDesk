@@ -140,7 +140,8 @@ const test = async (name, fn) => { await fn(); console.log('PASS ' + name); coun
   await test('PiP is the only exception to background video suppression; stop resets it', async () => {
     const calls = [], context = vm.createContext({ exports: {}, deviceInfo: {}, backgroundTaskManager: {},
       RustDeskNapi: { setBackgroundVideoMode: value => calls.push(value), appendDiagnosticLog() {} },
-      RemoteAudioSession: { setActive() {} }, clearTimeout() {} });
+      RemoteAudioSession: { setActive() {} }, clearTimeout() {},
+      RemoteLiveStatus: { show() {}, hide() {}, setTitle() {} } });
     vm.runInContext(compile(background), context);
     const task = context.exports.RemoteSessionBackgroundTask;
     task.scheduleReconcile = () => {}; task.sessionDesired = true;

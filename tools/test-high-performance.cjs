@@ -36,9 +36,9 @@ assert.equal(obj.highPerformanceEnabled, false, 'failed live changes do not clai
 assert.deepEqual(calls.slice(-2), [['priority', true], ['priority', false]], 'failed change is rolled back');
 publicServer = true; route = 2; obj.setHighPerformance(true);
 assert.equal(toasts.at(-1), '公共中继仍按原有规则限制码率和帧率');
-assert(page.includes('this.highPerformanceEnabled || this.connectionStatus !== ConnectionStatus.CONNECTED'), 'game-mode adaptation is paused while priority is active');
-assert(page.includes('if (this.gameModeEnabled && !this.highPerformanceEnabled)'),
-  'game FPS target must not be shown when performance priority overrides it');
-for (const value of ['请求帧率', '实际帧率', '请求码率比例', '画面接收速率', '远端目标码率']) assert(page.includes(value));
+assert(page.includes('!this.gameModeEnabled || this.highPerformanceEnabled ||'), 'game-mode adaptation is paused while priority is active');
+assert(page.includes('this.gameModeAppliedFps = RustDeskNapi.setGameFps(this.gameModePolicy.fps())'),
+  'game menu FPS must still be applied while priority is active');
+for (const value of ['请求帧率', '实际帧率', '请求码率', '画面接收速率', '远端目标码率']) assert(page.includes(value));
 assert(logs.every(entry => !entry.join(' ').includes('password')));
 console.log('PASS high-performance opt-in, per-peer persistence, public-relay notice, rollback and requested/observed UI');

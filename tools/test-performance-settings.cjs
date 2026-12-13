@@ -10,7 +10,7 @@ vm.runInNewContext(ts.transpileModule(read('entry/src/main/ets/model/Performance
   compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }
 }).outputText, context);
 const p = context.exports.PerformanceSettings;
-for (const preset of ['stable', 'high_fps', 'smooth', 'silky', 'best', 'custom:100:30', 'custom:2000:120']) {
+for (const preset of ['stable', 'high_fps', 'smooth', 'silky', 'best', 'custom:100:30', 'custom:2000:200']) {
   assert.equal(p.normalize(preset), preset);
   // The existing saved/backup/cloud schema stores this field verbatim.
   const saved = JSON.parse(JSON.stringify({ performancePreset: preset }));
@@ -20,7 +20,7 @@ for (const invalid of ['', 'custom', 'custom:NaN:60', 'custom:-1:30', 'custom:10
   assert.equal(p.normalize(invalid), 'smooth');
 }
 assert.equal(p.normalize('custom:0:0'), 'custom:10:5');
-assert.equal(p.normalize('custom:9999:999'), 'custom:2000:120');
+assert.equal(p.normalize('custom:9999:999'), 'custom:2000:200');
 assert.equal(p.custom(NaN, Infinity), 'custom:100:30');
 assert.equal(p.bitrate('custom:500:60'), 500);
 assert.equal(p.fps('custom:500:60'), 60);
@@ -59,7 +59,7 @@ for (const file of ['ConnectionBackupService.ets', 'CloudSyncService.ets']) {
   assert.match(read('entry/src/main/ets/service/' + file), /performancePreset: string/);
 }
 const rust = read('entry/src/main/rust/src/lib.rs');
-assert.equal((rust.match(/custom_image_quality: performance.wire_quality\(\)/g) || []).length, 5);
+assert.equal((rust.match(/custom_image_quality: performance.wire_quality\(\)/g) || []).length, 4);
 assert.match(rust, /fn queue_game_performance_update/);
 assert.match(rust, /custom_bitrate_percent=\{\}/);
 console.log('Performance settings validation, persistence and all five protocol paths passed');

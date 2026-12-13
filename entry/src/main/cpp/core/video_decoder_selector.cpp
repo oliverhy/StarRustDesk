@@ -3,6 +3,9 @@
 #include <multimedia/player_framework/native_avcapability.h>
 
 namespace {
+
+// 解码方式偏好：false=自动（优先硬解），true=强制软解
+bool g_forceSoftware = false;
 VideoDecoderSelection createForCategory(const char* mime, OH_AVCodecCategory category,
                                         VideoDecodeMode mode) {
     VideoDecoderSelection selection;
@@ -23,7 +26,14 @@ VideoDecoderSelection createForCategory(const char* mime, OH_AVCodecCategory cat
 }
 }
 
+void setDecoderSoftwarePreference(bool forceSoftware) { g_forceSoftware = forceSoftware; }
+
+bool decoderSoftwarePreferred() { return g_forceSoftware; }
+
 VideoDecoderSelection createPreferredVideoDecoder(const char* mime) {
+    if (g_forceSoftware) {
+        return createForCategory(mime, SOFTWARE, VideoDecodeMode::Software);
+    }
     VideoDecoderSelection selection = createForCategory(mime, HARDWARE, VideoDecodeMode::Hardware);
     if (selection.codec != nullptr) {
         return selection;

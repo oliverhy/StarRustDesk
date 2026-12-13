@@ -16,10 +16,11 @@ const method = name => {
 };
 const log = [], calls = [], toasts = [], values = new Map();
 Object.assign(ctx, { ConnectionStatus: { CONNECTED: 2 },
-  RustDeskNapi: { appendDiagnosticLog: (...args) => log.push(args) } });
+  RustDeskNapi: { appendDiagnosticLog: (...args) => log.push(args), getPeerGamepadPassthrough: () => 0,
+    getOption: () => '' } });
 const methods = ['syncGameScreenKeys', 'refreshGameScreenAvoidance', 'screenGameClone',
   'prepareDefaultGameScreenLayout', 'setGamepadEnabled', 'toggleGameScreenControls',
-  'beginGameScreenEdit', 'finishGameScreenEdit', 'gamepadVirtualButton', 'gamepadVirtualAxis'];
+  'beginGameScreenEdit', 'finishGameScreenEdit', 'gamepadPassthroughSupported', 'gamepadVirtualButton', 'gamepadVirtualAxis'];
 vm.runInNewContext(ts.transpile('class Page {' + methods.map(method).join('\n') + '} exports.Page=Page;'), ctx);
 const config = ctx.defaultScreenGameConfig();
 config.profiles[0].keys = ctx.defaultScreenGameKeys(1024, 600);
@@ -28,6 +29,7 @@ values.set('game-screen-controls-v1', original);
 const page = Object.assign(new ctx.exports.Page(), {
   gameScreenConfig: config, gameScreenKeys: [], gameScreenKeysProfile: -1, gameScreenDefaultLayoutPending: false,
   gameScreenEnabled: false, gameScreenEditing: false, gameScreenSelected: -1, gameModeEnabled: true,
+  gamepadPassthroughFallbackLogged: false, directGamepad: { button() {}, axis() {}, releaseAll() {} },
   gameScreenCoexistFits: true, gameScreenCoexistCompact: false, gameScreenAvoidanceLogState: '',
   qualityViewportWidth: 1024, qualityViewportHeight: 600, remotePageVisible: true, connectionStatus: 2,
   fileOnly: false, physicalGamepadEnabled: false, virtualGamepadEnabled: false,

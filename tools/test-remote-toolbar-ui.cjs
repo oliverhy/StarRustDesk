@@ -31,8 +31,12 @@ expect(floatingToolbar, /Image\(\$r\('app\.media\.remote_control_launcher'\)\)\s
 expect(floatingToolbar, /\.accessibilityText\(translate\('控', this\.uiLanguage\)\)[\s\S]*this\.onRemoteToolbarHandleClick\(\)/,
   'the new icon keeps the accessible name and existing tap behavior')
 if (/\bText\(translate\('控',/.test(floatingToolbar)) throw new Error('collapsed toolbar must not render the old text label')
-expect(remotePage, /buildKeyboardLauncher\(\)\s*\{[\s\S]*?Image\(\$r\('app\.media\.keyboard_launcher'\)\)\s*\.width\(FLOATING_LAUNCHER_ICON_SIZE\)\.height\(FLOATING_LAUNCHER_ICON_SIZE\)[\s\S]*?\.width\(FLOATING_LAUNCHER_WIDTH\)\.height\(FLOATING_LAUNCHER_HEIGHT\)/,
-  'the keyboard and control launchers share size definitions')
+expect(remotePage, /Image\(\$r\('app\.media\.keyboard_launcher'\)\)\s*\.width\(FLOATING_LAUNCHER_ICON_SIZE\)\.height\(FLOATING_LAUNCHER_ICON_SIZE\)/,
+  'the keyboard launcher keeps the shared icon box');
+expect(remotePage, /\.width\(this\.keyboardLauncherHidden \? LAUNCHER_COLLAPSED_WIDTH : FLOATING_LAUNCHER_WIDTH\)/,
+  'the keyboard launcher collapses to the shared slim strip width');
+expect(remotePage, /\.height\(this\.keyboardLauncherHidden \? LAUNCHER_COLLAPSED_HEIGHT : FLOATING_LAUNCHER_HEIGHT\)/,
+  'the keyboard launcher collapses to the shared slim strip height');
 const controlIcon = fs.readFileSync(path.join(root, 'entry/src/main/resources/base/media/remote_control_launcher.svg'), 'utf8')
 expect(controlIcon, /viewBox="0 0 24 24"/, 'control launcher must fit the keyboard SVG view box')
 expect(remotePage, /beginRemoteToolbarDrag\(\)[\s\S]*updateRemoteToolbarDrag\(offsetX:\s*number,\s*offsetY:\s*number\)/,

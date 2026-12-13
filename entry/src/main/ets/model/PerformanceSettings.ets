@@ -3,7 +3,7 @@
 export class PerformanceSettings {
   static custom(bitrate: number, fps: number): string {
     const quality: number = Number.isFinite(bitrate) ? Math.round(Math.max(10, Math.min(2000, bitrate))) : 100
-    const frameRate: number = Number.isFinite(fps) ? Math.round(Math.max(5, Math.min(120, fps))) : 30
+    const frameRate: number = Number.isFinite(fps) ? Math.round(Math.max(5, Math.min(200, fps))) : 30
     return `custom:${quality}:${frameRate}`
   }
 

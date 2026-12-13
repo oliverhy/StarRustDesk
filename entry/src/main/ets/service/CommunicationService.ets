@@ -114,7 +114,7 @@ export class CommunicationService {
       RustDeskNapi.setRemoteAudioEnabled(true);
       CommunicationService.audioOverride = true;
       CommunicationService.muted = false;
-      const requestResult = native.requestVoiceCall();
+      const requestResult: number = native.requestVoiceCall();
       RustDeskNapi.appendDiagnosticLog('voice-call', `call_request_sent generation=${generation} result=${requestResult}`);
       if (requestResult !== 0) {
         CommunicationService.notice = '呼叫发送失败';
@@ -211,8 +211,8 @@ export class CommunicationService {
     try {
       const received: string[] = JSON.parse(native.takeChatMessages()) as string[];
       received.forEach((text: string) => { CommunicationService.append(text, false); });
-      const nativeState = native.getVoiceCallState();
-      const state = nativeState === 4 && !CommunicationService.hasCallAttempt ? 0 : nativeState;
+      const nativeState: number = native.getVoiceCallState();
+      const state: number = nativeState === 4 && !CommunicationService.hasCallAttempt ? 0 : nativeState;
       if (state !== CommunicationService.callState) {
         RustDeskNapi.appendDiagnosticLog('voice-call', `state_changed from=${CommunicationService.callState} to=${state} generation=${CommunicationService.generation}`);
         CommunicationService.callState = state;

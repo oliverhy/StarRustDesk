@@ -57,8 +57,8 @@ for (const [w, h] of [[240,160], [280,180], [320,200], [360,720], [640,360], [80
   }
 }
 assert(widget.includes("height('100%').hitTestBehavior(HitTestMode.None)"), 'empty overlay is hit-test transparent');
-assert.equal((widget.match(/\.hitTestBehavior\(HitTestMode\.Default\)/g) || []).length, 2,
-  'buttons and sticks block hits on the remote viewport');
+assert.equal((widget.match(/\.hitTestBehavior\(HitTestMode\.Default\)/g) || []).length, 3,
+  'buttons, sticks and the edit layer block hits on the remote viewport');
 assert.equal((widget.match(/event\.stopPropagation\(\)/g) || []).length, 2);
 assert.equal((widget.match(/TouchType\.Cancel/g) || []).length, 2);
 assert(page.includes('this.qualityViewportWidth >= 240 && this.qualityViewportHeight >= 160'));
