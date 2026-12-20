@@ -116,19 +116,24 @@ impl FramedStream {
                 Ok::<_, anyhow::Error>(stream)
             });
         }
-        while let Ok(Some(result)) = tokio::time::timeout_at(deadline, attempts.next()).await {
-            if let Ok(stream) = result {
-                stream.set_nodelay(true).ok();
-                let addr = stream.local_addr()?;
-                return Ok(Self(
-                    Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
-                    addr,
-                    None,
-                    0,
-                ));
+        // Keep the OS error kind, without echoing the target in diagnostics.
+        let mut last_error = None;
+        let stream = loop {
+            match tokio::time::timeout_at(deadline, attempts.next()).await {
+                Err(_) => bail!("TCP connect timeout"),
+                Ok(None) => return Err(last_error.unwrap_or_else(|| anyhow::anyhow!("DNS returned no addresses"))),
+                Ok(Some(Err(error))) => last_error = Some(error),
+                Ok(Some(Ok(stream))) => break stream,
             }
-        }
-        bail!(format!("Failed to connect to {remote_addr}"));
+        };
+        stream.set_nodelay(true).ok();
+        let addr = stream.local_addr()?;
+        Ok(Self(
+            Framed::new(DynTcpStream(Box::new(stream)), BytesCodec::new()),
+            addr,
+            None,
+            0,
+        ))
     }
 
     pub async fn connect<'t, T>(

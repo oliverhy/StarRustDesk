@@ -10,6 +10,7 @@ mod input_diagnostics;
 mod session_health;
 mod file_transfer_state;
 mod file_clipboard;
+mod clipboard_delivery;
 mod session_recovery;
 mod multi_display_routing;
 mod display_controls;
@@ -130,7 +131,11 @@ static REMOTE_CURSOR_IMAGES: Mutex<BTreeMap<u64, RemoteCursorImage>> = Mutex::ne
 static REMOTE_CURSOR_IMAGE_ID: AtomicU64 = AtomicU64::new(0);
 static REMOTE_CURSOR_IMAGE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 static REMOTE_CURSOR_IMAGE_VALID: AtomicBool = AtomicBool::new(false);
-static REMOTE_CLIPBOARD_TEXT: Mutex<Option<String>> = Mutex::new(None);
+// Latest snapshot, not a paste queue. Swap under the lock; conversion, logging
+// and notifications must never hold it or race a previous peer into a new one.
+static REMOTE_CLIPBOARD_TEXT: Mutex<Option<(u64, u32, String)>> = Mutex::new(None);
+static CLIPBOARD_DELIVERY: Mutex<clipboard_delivery::Delivery> =
+    Mutex::new(clipboard_delivery::Delivery::new());
 static FILE_CLIPBOARD: OnceLock<Mutex<file_clipboard::State>> = OnceLock::new();
 static REMOTE_DIRECTORY_RESULT: Mutex<String> = Mutex::new(String::new());
 static FILE_TRANSFER_STATUS: Mutex<String> = Mutex::new(String::new());
@@ -171,6 +176,30 @@ fn advance_session() -> u64 {
 
 fn record_peer_password_challenge(session_id: u64, hash: &Hash) -> bool {
     PEER_PASSWORD_GATE.lock().is_ok_and(|mut gate| gate.record(session_id, hash))
+}
+
+fn can_write_peer_login(session_id: u64) -> bool {
+    SESSION_ID.load(Ordering::SeqCst) == session_id &&
+        PEER_PASSWORD_GATE.lock().is_ok_and(|gate| gate.can_write(session_id))
+}
+
+fn peer_login_written(session_id: u64, login: &LoginRequest) {
+    if SESSION_ID.load(Ordering::SeqCst) != session_id { return; }
+    let prompt = PEER_PASSWORD_GATE.lock()
+        .is_ok_and(|mut gate| gate.written(session_id, login.password.is_empty()));
+    if prompt {
+        // RustDesk can open its approval window without sending "Empty Password".
+        // Keep the same stream alive for either a local submission or remote approval.
+        emit_event("peer-login: prompt_source=empty_login");
+        emit_event("peer-login: password_required");
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn rust_peer_password_accepted() -> i32 {
+    let id = SESSION_ID.load(Ordering::SeqCst);
+    i32::from(CONNECTION_ACTIVE.load(Ordering::SeqCst) &&
+        PEER_PASSWORD_GATE.lock().is_ok_and(|gate| gate.accepted_submission(id)))
 }
 
 fn finish_peer_password_challenge(session_id: u64) {
@@ -280,6 +309,8 @@ static CONNECTION_DELAY_MS: AtomicI32 = AtomicI32::new(0);
 // High 32 bits are the sequence, low 32 bits are the delay. Keeping the pair
 // atomic prevents a poll from combining a new value with an old sequence.
 static CONNECTION_DELAY_SAMPLE: AtomicU64 = AtomicU64::new(0);
+// Sampling only: never export key codes, pointer coordinates or text.
+static VIDEO_INTERACTION_SEQ: AtomicU64 = AtomicU64::new(0);
 static CONNECTION_TARGET_BITRATE_KB: AtomicI32 = AtomicI32::new(0);
 static AUDIO_RESET_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
 static REMOTE_AUDIO_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -346,6 +377,12 @@ const MAX_IME_BACKSPACES: u32 = 512;
 const MAX_IME_TEXT_BYTES: usize = 128 * 1024;
 
 enum QueuedPeerCommand {
+    ClipboardText {
+        session_id: u64,
+        revision: u32,
+        ticket: i32,
+        message: PeerMessage,
+    },
     Message {
         session_id: u64,
         message: PeerMessage,
@@ -774,6 +811,7 @@ fn connect_impl(
     CONNECTION_TRANSPORT.store(0, Ordering::SeqCst);
     CONNECTION_DELAY_MS.store(0, Ordering::SeqCst);
     CONNECTION_DELAY_SAMPLE.store(0, Ordering::SeqCst);
+    VIDEO_INTERACTION_SEQ.store(0, Ordering::Relaxed);
     CONNECTION_TARGET_BITRATE_KB.store(0, Ordering::SeqCst);
     let insecure_reason = match allow_insecure_fallback {
         INSECURE_SERVER_KEY | INSECURE_MISSING_SIGNATURE | INSECURE_DIRECT_ENDPOINT => allow_insecure_fallback,
@@ -852,7 +890,8 @@ fn connect_impl(
             os_password,
         });
     }
-    emit_event(&format!("connect start peer={peer} rendezvous={rendezvous_addr} relay_override={relay_override} key_set={}", !key.is_empty()));
+    emit_event(&format!("connect start custom={} relay_configured={} key_set={}",
+        !rv.is_empty(), !relay_override.is_empty(), !key.is_empty()));
     let rt = runtime();
 
     // Direct IP/host connections bypass rendezvous identity verification and
@@ -1044,7 +1083,7 @@ fn connect_impl(
         log_peer_signature_response("control", &response.union);
 
         let mut peer_addr: Option<SocketAddr> = None;
-        let mut relay_from_server = relay_override.clone();
+        let relay_from_server: String;
         let mut signed_id_pk = Vec::new();
         let mut is_local = false;
         let mut peer_nat_type = NatType::UNKNOWN_NAT;
@@ -1083,9 +1122,7 @@ fn connect_impl(
                     }
                 }
                 webrtc_sdp_answer = ph.webrtc_sdp_answer;
-                if relay_from_server.is_empty() {
-                    relay_from_server = ph.relay_server;
-                }
+                relay_from_server = negotiated_relay("punch", &ph.relay_server, &relay_override);
                 if peer_addr.is_none()
                     && peer_ipv6_addr.is_none()
                     && webrtc_sdp_answer.is_empty()
@@ -1102,9 +1139,9 @@ fn connect_impl(
             }
             Some(rendezvous_message::Union::PunchHole(ph)) => {
                 emit_event(&format!(
-                    "punch hole socket_addr={} relay={}",
+                    "punch hole socket_addr={} relay_set={}",
                     ph.socket_addr.len(),
-                    ph.relay_server
+                    !ph.relay_server.is_empty()
                 ));
                 if !ph.socket_addr.is_empty() {
                     peer_addr = Some(AddrMangle::decode(&ph.socket_addr));
@@ -1115,9 +1152,7 @@ fn connect_impl(
                         peer_ipv6_addr = Some(address);
                     }
                 }
-                if relay_from_server.is_empty() {
-                    relay_from_server = ph.relay_server;
-                }
+                relay_from_server = negotiated_relay("punch", &ph.relay_server, &relay_override);
             }
             Some(rendezvous_message::Union::RelayResponse(rr)) => {
                 emit_event(&format!(
@@ -1132,11 +1167,7 @@ fn connect_impl(
                     return refusal_diagnostics::connection_code(&rr.refuse_reason);
                 }
                 signed_id_pk = rr.pk().to_vec();
-                let relay = if rr.relay_server.is_empty() {
-                    relay_from_server.clone()
-                } else {
-                    rr.relay_server.clone()
-                };
+                let relay = negotiated_relay("relay_response", &rr.relay_server, &relay_override);
                 if relay.is_empty() || rr.uuid.is_empty() {
                     emit_event("relay response missing relay server or uuid");
                     return -4;
@@ -1678,6 +1709,20 @@ pub extern "C" fn rust_get_connection_delay_sample() -> u64 {
 }
 
 #[no_mangle]
+pub extern "C" fn rust_get_video_interaction_seq() -> u64 {
+    VIDEO_INTERACTION_SEQ.load(Ordering::Relaxed)
+}
+
+fn may_change_screen(msg: &PeerMessage) -> bool {
+    match &msg.union {
+        Some(message::Union::KeyEvent(key)) => key.down || key.press,
+        // Button down or scroll, not simple hover, relative move or key/button release.
+        Some(message::Union::MouseEvent(mouse)) => matches!(mouse.mask & 7, 1 | 3),
+        _ => false,
+    }
+}
+
+#[no_mangle]
 pub extern "C" fn rust_get_connection_target_bitrate_kb() -> i32 {
     CONNECTION_TARGET_BITRATE_KB.load(Ordering::SeqCst)
 }
@@ -2110,6 +2155,7 @@ pub extern "C" fn rust_send_ime_edit(
 
 #[no_mangle]
 pub extern "C" fn rust_send_clipboard_text(text: *const c_char) -> i32 {
+    if FILE_ONLY_SESSION.load(Ordering::SeqCst) { return -3; }
     if text.is_null() {
         return -1;
     }
@@ -2117,7 +2163,34 @@ pub extern "C" fn rust_send_clipboard_text(text: *const c_char) -> i32 {
         Ok(value) => value,
         Err(_) => return -2,
     };
-    enqueue_clipboard_text(text, queue_peer_message)
+    let session = SESSION_ID.load(Ordering::SeqCst);
+    let Some(revision) = clipboard_permission_revision(session) else { return -3; };
+    enqueue_clipboard_text(text, |msg| {
+        // Compression may outlive the session or a permission change.
+        if !CONNECTION_ACTIVE.load(Ordering::SeqCst) ||
+            clipboard_permission_revision(session) != Some(revision) {
+            return -3;
+        }
+        let Ok(sender) = peer_sender_for_session(session) else { return -2; };
+        let Ok(mut delivery) = CLIPBOARD_DELIVERY.lock() else { return -2; };
+        let ticket = delivery.begin(session, revision);
+        if sender.send(QueuedPeerCommand::ClipboardText {
+            session_id: session, revision, ticket, message: msg,
+        }).is_err() {
+            delivery.invalidate();
+            return -2;
+        }
+        ticket
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn rust_clipboard_send_age_ms(ticket: i32) -> i32 {
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) { return -2; }
+    let session = SESSION_ID.load(Ordering::SeqCst);
+    let Some(revision) = clipboard_permission_revision(session) else { return -2; };
+    CLIPBOARD_DELIVERY.lock().map_or(-2, |delivery|
+        delivery.age_ms(ticket, session, revision, Instant::now()))
 }
 
 // Do not deduplicate clipboard values here. The same value can be copied again
@@ -2145,7 +2218,7 @@ where
     let mut msg = PeerMessage::new();
     msg.set_clipboard(clipboard);
     let result = enqueue(msg);
-    if result == 0 {
+    if result >= 0 {
         emit_event("local clipboard text queued");
     }
     result
@@ -3017,8 +3090,18 @@ async fn send_file_command(
             session_id: command_session,
             message,
             ..
-        } => command_session == session_id && stream.send(&message).await.is_ok(),
-        QueuedPeerCommand::ImeEdit { .. } => false,
+        } => {
+            if command_session != session_id { return false; }
+            if let Some(message::Union::LoginRequest(login)) = &message.union {
+                if !can_write_peer_login(session_id) { return true; }
+                if stream.send(&message).await.is_err() { return false; }
+                peer_login_written(session_id, login);
+                true
+            } else {
+                stream.send(&message).await.is_ok()
+            }
+        }
+        QueuedPeerCommand::ImeEdit { .. } | QueuedPeerCommand::ClipboardText { .. } => false,
         QueuedPeerCommand::StartUpload {
             session_id: command_session,
             job,
@@ -3158,7 +3241,15 @@ async fn send_file_login(
     stream: &mut Stream,
 ) -> Result<(), hbb_common::anyhow::Error> {
     let response = login_challenge_response(config.password.as_bytes(), false, &hash);
-    stream.send(&build_file_login(session_id, trust, config, response)?).await
+    let request = build_file_login(session_id, trust, config, response)?;
+    stream.send(&request).await?;
+    // A companion transfer must never change the control session's login UI.
+    if FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        if let Some(message::Union::LoginRequest(login)) = &request.union {
+            peer_login_written(session_id, login);
+        }
+    }
+    Ok(())
 }
 
 fn build_file_login(
@@ -3194,10 +3285,9 @@ fn build_file_login(
 
 #[no_mangle]
 pub extern "C" fn rust_take_remote_clipboard_text() -> *mut c_char {
-    let text = match REMOTE_CLIPBOARD_TEXT.try_lock() {
-        Ok(mut guard) => guard.take().unwrap_or_default(),
-        Err(_) => String::new(),
-    };
+    let snapshot = REMOTE_CLIPBOARD_TEXT.lock().unwrap_or_else(|e| e.into_inner()).take();
+    let text = snapshot.filter(|(id, rev, _)| clipboard_permission_revision(*id) == Some(*rev))
+        .map(|(_, _, text)| text).unwrap_or_default();
     CString::new(text)
         .unwrap_or_else(|_| CString::new("").unwrap())
         .into_raw()
@@ -3205,6 +3295,12 @@ pub extern "C" fn rust_take_remote_clipboard_text() -> *mut c_char {
 
 fn file_clipboard_state() -> &'static Mutex<file_clipboard::State> {
     FILE_CLIPBOARD.get_or_init(|| Mutex::new(file_clipboard::State::default()))
+}
+
+fn clipboard_permission_revision(session: u64) -> Option<u32> {
+    let state = file_clipboard_state().lock().ok()?;
+    if session != SESSION_ID.load(Ordering::SeqCst) { return None; }
+    state.text_revision(session)
 }
 
 fn can_exchange_file_clipboard(session: u64) -> bool {
@@ -3229,9 +3325,7 @@ pub extern "C" fn rust_file_clipboard_status() -> *mut c_char {
     let status = if can_exchange_file_clipboard(session) {
         state.status()
     } else {
-        let mut inactive = file_clipboard::State::default();
-        inactive.scope(session);
-        inactive.status()
+        state.text_only_status()
     };
     CString::new(serde_json::to_string(&status).unwrap_or_default())
         .map(CString::into_raw).unwrap_or(std::ptr::null_mut())
@@ -3683,7 +3777,7 @@ pub extern "C" fn rust_query_peer_online_states(
             Ok(result) => result,
             Err(_) => {
                 online_query_phase(query_id, started, "deadline_including_dns");
-                Err("online query deadline exceeded (including DNS)".to_string())
+                Err("deadline")
             }
         };
         let payload = match result {
@@ -3700,12 +3794,12 @@ pub extern "C" fn rust_query_peer_online_states(
                     server: server.clone(),
                 }
             }
-            Err(error) => {
-                emit_event(&format!("online state query failed query_id={query_id} reason={}",
-                    online_query_error_kind(&error)));
+            Err(reason) => {
+                emit_event(&format!("online state query failed query_id={query_id} reason={reason} elapsed_ms={}",
+                    started.elapsed().as_millis()));
                 PeerOnlineResult {
                     peers: Vec::new(),
-                    error,
+                    error: reason.to_owned(),
                     server,
                 }
             }
@@ -3727,7 +3821,7 @@ async fn query_peer_online_states(
     requester_id: String,
     query_id: u64,
     started: Instant,
-) -> Result<Vec<PeerOnlineState>, String> {
+) -> Result<Vec<PeerOnlineState>, &'static str> {
     // hbbs knows IDs, not IP listeners. Omit literals so callers retain an
     // unknown status instead of leaking local addresses or inventing offline.
     let peers: Vec<_> = peers
@@ -3756,7 +3850,7 @@ async fn query_peer_online_states(
         SERVER_CONNECT_TIMEOUT,
     )
     .await
-    .map_err(|error| format!("connect failed: {error}"))?;
+    .map_err(|error| online_connect_failure(&error))?;
     online_query_phase(query_id, started, "resolve_connect_complete");
     let mut request = RendezvousMessage::new();
     request.set_online_request(OnlineRequest {
@@ -3768,20 +3862,21 @@ async fn query_peer_online_states(
     connection
         .send(&request)
         .await
-        .map_err(|error| format!("send failed: {error}"))?;
+        .map_err(|_| "send")?;
     online_query_phase(query_id, started, "send_complete_wait_response");
-    let response = next_rendezvous_for_phase(&mut connection, RENDEZVOUS_REPLY_TIMEOUT, false, RendezvousPhase::Online)
+    let response = next_rendezvous_checked(&mut connection, RENDEZVOUS_REPLY_TIMEOUT, false, RendezvousPhase::Online)
         .await
-        .ok_or_else(|| "response timeout".to_string())?;
+        .map_err(|_| "receive")?
+        .ok_or("response_timeout")?;
     online_query_phase(query_id, started, "response_decoded");
     let online = match response.union {
         Some(rendezvous_message::Union::OnlineResponse(value)) => value,
-        _ => return Err("unexpected response".to_string()),
+        _ => return Err("unexpected_response"),
     };
     let states = online.states.as_ref();
     emit_event(&format!("online query id={query_id} phase=validate_response state_bytes={} peers={}", states.len(), peers.len()));
     if states.len() < (peers.len() + 7) / 8 {
-        return Err("truncated online response".to_string());
+        return Err("truncated_response");
     }
     Ok(peers
         .into_iter()
@@ -3801,13 +3896,29 @@ fn online_query_phase(id: u64, started: Instant, phase: &str) {
     emit_event(&format!("online query id={id} phase={phase} elapsed_ms={}", started.elapsed().as_millis()));
 }
 
+fn online_connect_failure(error: &hbb_common::anyhow::Error) -> &'static str {
+    use std::io::ErrorKind;
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        match io.kind() {
+            ErrorKind::ConnectionRefused => return "connection_refused",
+            ErrorKind::TimedOut => return "connect_timeout",
+            ErrorKind::ConnectionReset => return "connection_reset",
+            ErrorKind::NetworkUnreachable | ErrorKind::HostUnreachable => return "unreachable",
+            _ => {}
+        }
+    }
+    let kind = online_query_error_kind(&error.to_string());
+    if kind == "timeout" { "connect_timeout" } else { kind }
+}
+
 fn online_query_error_kind(error: &str) -> &'static str {
     let error = error.to_ascii_lowercase();
     if error.contains("timeout") || error.contains("timed out") || error.contains("deadline") { "timeout" }
     else if error.contains("truncated") { "truncated_response" }
     else if error.contains("unexpected response") { "unexpected_response" }
     else if error.contains("refused") { "connection_refused" }
-    else if error.contains("dns") || error.contains("resolve") || error.contains("lookup") { "resolution" }
+    else if error.contains("dns") || error.contains("resolve") || error.contains("lookup") ||
+        error.contains("look up") || error.contains("name or service") { "resolution" }
     else if error.contains("send failed") { "send" }
     else { "transport" }
 }
@@ -5472,7 +5583,7 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
         .ok_or_else(|| "文件传输连接超时".to_string())?;
     log_peer_signature_response("file", &response.union);
     let mut peer_addr = None;
-    let mut relay = config.relay_override.clone();
+    let relay: String;
     let mut signed_id_pk = Vec::new();
     let mut is_local = false;
     if let Some(rendezvous_message::Union::RelayResponse(response)) = response.union {
@@ -5481,9 +5592,7 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
             return Err(format!("文件连接被服务器拒绝：{}", refusal_diagnostics::detail(&response.refuse_reason)));
         }
         signed_id_pk = response.pk().to_vec();
-        if relay.is_empty() {
-            relay = response.relay_server;
-        }
+        relay = negotiated_relay("file_relay_response", &response.relay_server, &config.relay_override);
         if relay.is_empty() || response.uuid.is_empty() {
             return Err("文件中继信息不完整".to_string());
         }
@@ -5519,17 +5628,13 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
                 if !response.socket_addr.is_empty() {
                     peer_addr = Some(AddrMangle::decode(&response.socket_addr));
                 }
-                if relay.is_empty() {
-                    relay = response.relay_server;
-                }
+                relay = negotiated_relay("file_punch", &response.relay_server, &config.relay_override);
             }
             Some(rendezvous_message::Union::PunchHole(response)) => {
                 if !response.socket_addr.is_empty() {
                     peer_addr = Some(AddrMangle::decode(&response.socket_addr));
                 }
-                if relay.is_empty() {
-                    relay = response.relay_server;
-                }
+                relay = negotiated_relay("file_punch", &response.relay_server, &config.relay_override);
             }
             _ => return Err("文件传输握手响应无效".to_string()),
         }
@@ -5585,6 +5690,21 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
     .await
     .map_err(|error| error.to_string())?;
     Ok((stream, verified_trust_scope(config, &signed_id_pk, encrypted)))
+}
+
+// The host advertises the relay it is prepared to join. An outgoing client
+// cannot move that pairing to a locally configured hbbr (including on retry).
+// Never synthesize an offer when hbbs returned only a refusal or a direct path.
+fn negotiated_relay(phase: &'static str, offered: &str, configured: &str) -> String {
+    let offered = offered.trim();
+    let configured = configured.trim();
+    let differs = !configured.is_empty() && !offered.is_empty()
+        && !configured.eq_ignore_ascii_case(offered);
+    emit_event(&format!(
+        "rv_diag phase={phase} action=relay_selection offered={} configured={} differs={differs}",
+        !offered.is_empty(), !configured.is_empty()
+    ));
+    offered.to_owned()
 }
 
 async fn request_relay(
@@ -6549,6 +6669,7 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                         };
                         let command_session_id = match &command {
                             QueuedPeerCommand::Message { session_id, .. }
+                            | QueuedPeerCommand::ClipboardText { session_id, .. }
                             | QueuedPeerCommand::ImeEdit { session_id, .. }
                             | QueuedPeerCommand::StartUpload { session_id, .. }
                             | QueuedPeerCommand::StartDownload { session_id, .. }
@@ -6563,9 +6684,24 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                             true
                         } else {
                             match command {
+                                QueuedPeerCommand::ClipboardText { session_id, revision, ticket, message } => {
+                                    // Recheck after queueing. Never hold a state lock across I/O.
+                                    if rust_clipboard_send_age_ms(ticket) != -1 { continue; }
+                                    if stream.send(&message).await.is_err() {
+                                        emit_event("clipboard transport write failed");
+                                        mark_connection_lost(session_id, "clipboard transport write failed");
+                                        return;
+                                    }
+                                    if let Ok(mut delivery) = CLIPBOARD_DELIVERY.lock() {
+                                        delivery.written(ticket, session_id, revision, Instant::now());
+                                    }
+                                    true
+                                }
                                 QueuedPeerCommand::Message { message, voice_timestamp, .. } => {
                                     if !communication::consume_frame(voice_timestamp) { continue; }
                                     let is_login = matches!(&message.union, Some(message::Union::LoginRequest(_)));
+                                    // An approval/2FA response can beat an already queued password.
+                                    if is_login && !can_write_peer_login(session_id) { continue; }
                                     if is_login { emit_event("peer-login: request_write_start"); }
                                     trace_input_message("network_send", &message);
                                     if let Err(e) = stream.send(&message).await {
@@ -6574,10 +6710,14 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                                         mark_connection_lost(command_session_id, &e.to_string());
                                         return;
                                     }
-                                    if is_login {
+                                    if let Some(message::Union::LoginRequest(login)) = &message.union {
                                         login_request_written = true;
                                         emit_event("login request sent");
                                         emit_event(&format!("peer-login: request_written session_id={session_id} elapsed_ms={}", receive_started_at.elapsed().as_millis()));
+                                        peer_login_written(session_id, login);
+                                    }
+                                    if may_change_screen(&message) {
+                                        VIDEO_INTERACTION_SEQ.fetch_add(1, Ordering::Relaxed);
                                     }
                                     trace_input_message("network_sent", &message);
                                     true
@@ -6595,6 +6735,7 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                                             return;
                                         }
                                     }
+                                    if total > 0 { VIDEO_INTERACTION_SEQ.fetch_add(1, Ordering::Relaxed); }
                                     emit_event(&format!("input-ime: edit={edit_id} phase=written events={total}"));
                                     true
                                 }
@@ -6924,11 +7065,11 @@ async fn handle_peer_bytes(
             "test_delay"
         }
         Some(message::Union::Clipboard(clipboard)) => {
-            handle_remote_clipboards(vec![clipboard]);
+            handle_remote_clipboards(session_id, vec![clipboard]);
             "clipboard"
         }
         Some(message::Union::MultiClipboards(multi_clipboards)) => {
-            handle_remote_clipboards(multi_clipboards.clipboards);
+            handle_remote_clipboards(session_id, multi_clipboards.clipboards);
             "multi_clipboards"
         }
         Some(message::Union::Cliprdr(clip)) => {
@@ -7550,7 +7691,8 @@ fn reset_audio_async() {
     });
 }
 
-fn handle_remote_clipboards(clipboards: Vec<Clipboard>) {
+fn handle_remote_clipboards(session_id: u64, clipboards: Vec<Clipboard>) {
+    let Some(revision) = clipboard_permission_revision(session_id) else { return; };
     let Some(clipboard) = clipboards
         .into_iter()
         .find(|item| item.format.enum_value() == Ok(ClipboardFormat::Text))
@@ -7566,19 +7708,20 @@ fn handle_remote_clipboards(clipboards: Vec<Clipboard>) {
     let Ok(text) = String::from_utf8(content) else {
         return;
     };
-    if text.is_empty() {
+    if text.is_empty() || text.as_bytes().contains(&0) {
         return;
     }
-    if let Ok(mut guard) = REMOTE_CLIPBOARD_TEXT.try_lock() {
-        *guard = Some(text);
+    {
+        let mut guard = REMOTE_CLIPBOARD_TEXT.lock().unwrap_or_else(|e| e.into_inner());
+        if session_id != SESSION_ID.load(Ordering::SeqCst) { return; }
+        *guard = Some((session_id, revision, text));
     }
     emit_event("remote clipboard text received");
 }
 
 fn clear_clipboard_state() {
-    if let Ok(mut guard) = REMOTE_CLIPBOARD_TEXT.try_lock() {
-        *guard = None;
-    }
+    if let Ok(mut delivery) = CLIPBOARD_DELIVERY.lock() { delivery.invalidate(); }
+    *REMOTE_CLIPBOARD_TEXT.lock().unwrap_or_else(|e| e.into_inner()) = None;
     if let Ok(mut state) = file_clipboard_state().lock() {
         state.scope(SESSION_ID.load(Ordering::SeqCst));
     }

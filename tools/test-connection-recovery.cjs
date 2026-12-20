@@ -68,7 +68,7 @@ const Video = subject(slice('entry/src/main/ets/pages/RemotePage.ets',
   RemoteSessionBackgroundTask:{isAppBackground:()=>background},
   hilog:{warn:()=>{},error:()=>{}}, LOG_DOMAIN:0,
 });
-const video = Object.assign(new Video(), {connectionStatus:2, hasVideo:false,
+const video = Object.assign(new Video(), {connectionStatus:2, hasVideo:false, surfaceRebindTimer:-1,
   firstVideoWaitStartedAt:0, firstVideoRecoveryStage:0, videoFallbackRequested:false,
   decoderHealthInitialized:false, decoderStallStartedAt:0, videoRecoveryRefreshRequested:false,
   videoCodecName:()=> 'H265'});
@@ -122,6 +122,132 @@ test('static desktop with no new input frames does not restart a healthy decoder
   const before=restart;
   now=140000; video.checkDecoderHealth(idle);
   assert.equal(restart,before);
+});
+function presentedSession() {
+  const p = Object.assign(new Video(), {
+    connectionStatus:2, hasVideo:true, decoderStallStartedAt:0, videoSurfaceRetryCount:0,
+    videoInteractionSeq:0, videoQuietInputAt:0, videoQuietRefreshAt:0,
+    remotePageVisible:true, desktopWindowVisible:true, surfaceRebindTimer:-1,
+    componentWidth:900, componentHeight:600, lastBoundSurfaceId:'main', repairs:0,
+    readCurrentSurfaceId:()=> 'main', videoCodecName:()=> 'H264',
+    scheduleSurfaceRebindIfSizeChanged(force) { assert(force); this.repairs++; }
+  });
+  const frame = {hasFrame:true,totalFrames:1,decodedFrames:1,renderedFrames:1,
+    codec:1,interactionSeq:0,surfaceReady:true};
+  const tick = (at, changes={}) => {
+    now = at;
+    Object.assign(frame,changes);
+    p.checkDecoderHealth(frame);
+  };
+  tick(1000);
+  return {p,tick};
+}
+test('a quiet desktop probes only after input, with one bounded follow-up, never a codec change', () => {
+  const {p,tick} = presentedSession();
+  const r=refresh, d=restart, f=fallback;
+  tick(90000); assert.equal(refresh,r);
+  tick(91000,{interactionSeq:1}); tick(92000,{interactionSeq:2});
+  tick(92499); assert.equal(refresh,r);
+  tick(92500); assert.equal(refresh,r+1);
+  tick(93500,{interactionSeq:3}); tick(95000); assert.equal(refresh,r+1);
+  tick(98500); tick(101000); tick(121000); assert.equal(refresh,r+2);
+  tick(122000,{interactionSeq:4}); tick(124000); assert.equal(refresh,r+3);
+  assert.deepEqual([p.repairs,restart,fallback],[0,d,f]);
+});
+test('surface replacement invalidates old success until an actual new presentation', () => {
+  const renderer=read('entry/src/main/cpp/core/video_render.cpp');
+  const rebind=renderer.slice(renderer.indexOf('void VideoRender::rebindSurface('),renderer.indexOf('std::string VideoRender::getSurfaceId'));
+  assert.match(rebind,/hasFrame_\s*=\s*false/);
+  assert(!rebind.includes('renderedFrameCount_.store'));
+  const {p,tick}=presentedSession(); const r=refresh,d=restart,f=fallback;
+  tick(1250,{hasFrame:false}); tick(2600); tick(5250); tick(11000); tick(31000);
+  assert.equal(refresh,r+2); assert.equal(restart,d); assert.equal(fallback,f);
+  tick(31500,{hasFrame:true,totalFrames:2,decodedFrames:2,renderedFrames:2});
+  tick(32000,{hasFrame:false}); tick(32300,{hasFrame:true,totalFrames:3,decodedFrames:3,renderedFrames:3});
+  tick(80000); assert.equal(refresh,r+2);
+});
+test('first rebound sample distinguishes old totals, new input, decode and presentation', () => {
+  const priorLog=napi.appendDiagnosticLog;
+  try {
+    for(const mode of ['decoded','input','later','idle','presented','legacy','second-rebind']) {
+      const {p,tick}=presentedSession(), r=refresh, d=restart, f=fallback, logs=[];
+      napi.appendDiagnosticLog=(_,line)=>logs.push(line);
+      p.surfaceRebindTimer=1;
+      tick(1250,{surfaceReady:false});
+      p.surfaceRebindTimer=-1;
+      const decoded=mode!=='input';
+      const progress=mode==='legacy' ? {} : {surfaceRevision:1,
+        surfaceHasInput:!['idle','later'].includes(mode),surfaceHasDecoded:decoded && !['idle','later'].includes(mode)};
+      tick(1500,{surfaceReady:true,hasFrame:mode==='presented',totalFrames:3,decodedFrames:decoded?3:1,
+        renderedFrames:mode==='presented'?3:2,...progress});
+      if(mode==='later') tick(1625,{totalFrames:4,decodedFrames:4,surfaceHasInput:true,surfaceHasDecoded:true});
+      if(mode==='second-rebind') tick(1625,{surfaceRevision:2,surfaceHasInput:false,surfaceHasDecoded:false});
+      for(let t=1750;t<=17000;t+=250) tick(t);
+      const idle=mode==='idle'||mode==='second-rebind', stalled=!idle && mode!=='presented';
+      assert.deepEqual([p.repairs,restart-d,fallback-f], [+(stalled && decoded),+stalled,+stalled],mode);
+      assert.equal(refresh-r,idle?2:+stalled,mode);
+      assert.equal(logs.filter(line=>line.includes('no_new_video')).length,+idle,mode);
+      if(stalled) assert.equal(logs.filter(line=>line.includes(
+        decoded?'surface_wait state=decoded_not_presented':'surface_wait state=input_not_decoded')).length,1,mode);
+    }
+  } finally { napi.appendDiagnosticLog=priorLog; }
+});
+test('phone/tablet without PC visibility tracking still recover missing output and first frame', () => {
+  assert.match(read('entry/src/main/ets/pages/RemotePage.ets'),/desktopWindowVisible: boolean \| undefined = undefined/);
+  const {p,tick}=presentedSession(); const before=refresh;
+  p.desktopWindowVisible=undefined;
+  tick(1200,{totalFrames:2,decodedFrames:2}); tick(3500);
+  assert.equal(p.repairs,1);
+  p.firstVideoWaitStartedAt=0;p.firstVideoRecoveryStage=0;p.hasVideo=false;
+  now=4000;p.checkFirstVideoHealth(empty);now=8200;p.checkFirstVideoHealth(empty);
+  assert.equal(refresh,before+2);
+});
+test('hidden windows and transition time do not count as decoder failure', () => {
+  for(const change of [{desktopWindowVisible:false},{displaySwitchActive:true},{remoteResolutionSwitch:{}},
+    {surfaceRebindTimer:2},{pipSurfaceOwned:true}]) {
+    const {p,tick}=presentedSession(); const r=refresh,d=restart,f=fallback;
+    tick(1200,{totalFrames:2,decodedFrames:2}); Object.assign(p,change);
+    tick(3000); tick(5000); tick(9100);
+    Object.assign(p,{desktopWindowVisible:true,displaySwitchActive:false,remoteResolutionSwitch:undefined,
+      surfaceRebindTimer:-1,pipSurfaceOwned:false});
+    tick(14000);
+    assert.deepEqual([refresh,restart,fallback,p.repairs],[r,d,f,0]);
+  }
+});
+test('progress, background, PiP, screen changes and resizing cancel pending idle probes', () => {
+  for (const reason of ['progress','background','pipSurfaceOwned','hidden','displaySwitchActive','resize','disconnect']) {
+    const {p,tick}=presentedSession(); const r=refresh;
+    tick(1100,{interactionSeq:1});
+    if(reason==='background') background=true;
+    if(reason==='hidden') p.desktopWindowVisible=false;
+    if(reason==='disconnect') p.connectionStatus=0;
+    if(reason==='resize') p.surfaceRebindTimer=4;
+    if(reason==='pipSurfaceOwned'||reason==='displaySwitchActive') p[reason]=true;
+    tick(1300,reason==='progress'?{totalFrames:2,decodedFrames:2,renderedFrames:2}:{});
+    background=false;
+    Object.assign(p,{desktopWindowVisible:true,connectionStatus:2,surfaceRebindTimer:-1,
+      pipSurfaceOwned:false,displaySwitchActive:false});
+    tick(5000); tick(9500); assert.equal(refresh,r,reason);
+  }
+});
+test('running decoder with no presentation gets one surface repair before restart', () => {
+  const {p,tick}=presentedSession(); const d=restart;
+  tick(1300,{totalFrames:2,decodedFrames:2});
+  tick(2600,{totalFrames:3,decodedFrames:3}); assert.equal(p.repairs,0);
+  tick(3500); tick(4000); assert.equal(p.repairs,1);
+  tick(4300,{renderedFrames:2}); tick(8600); assert.equal(restart,d);
+  tick(8900,{totalFrames:4}); tick(12500);
+  assert.equal(p.repairs,1); assert.equal(restart,d+1);
+});
+test('native window creation failures retry twice and rearm after a good bind', () => {
+  const {p,tick}=presentedSession(); const d=restart;
+  p.surfaceRebindTimer=7;
+  tick(1500,{surfaceReady:false}); tick(4200); assert.equal(p.repairs,0);
+  p.surfaceRebindTimer=-1;
+  tick(4500); tick(5400); tick(5600); assert.equal(p.repairs,1);
+  tick(8400); tick(20000); assert.equal(p.repairs,2);
+  tick(21000,{surfaceReady:true}); tick(22000,{surfaceReady:false}); tick(23100);
+  assert.equal(p.repairs,3); assert.equal(restart,d);
 });
 let route=1, status=2, forcedConnections=0, normalConnections=0, insecureConnections=0, disconnects=0, approvedReason=0;
 let lastConnectionError='';
@@ -384,14 +510,18 @@ test('all connection error codes have Chinese messages',()=>{
   assert.match(cpp, /else if \(result == -17\)/);
 });
 let polledFrame={generation:1,security:0,hasFrame:true,width:1280,height:720}, scheduled;
+let sampleFails=false, scheduledDelay=0;
+const pollLog=[], pendingLayout=[];
 const Poller = subject(slice('entry/src/main/ets/pages/RemotePage.ets',
   '  startFramePolling():', '  onAppForegroundEpochChanged():') +
   slice('entry/src/main/ets/pages/RemotePage.ets',
   '  resetRemoteViewportForSession():', '  checkFirstVideoHealth('), {
-  RustDeskNapi:{getVideoFrame:()=>polledFrame,appendDiagnosticLog:()=>{}},
+  RustDeskNapi:{getVideoFrame:()=>{ if(sampleFails) throw Error('not logged'); return polledFrame; },
+    appendDiagnosticLog:(_kind,line)=>pollLog.push(line)},
   ConnectionService:{isRememberedInsecureSession:()=>false},
   RemoteDisplayControlInfo: class {},
-  setTimeout:fn=>{scheduled=fn;return 1;},ConnectionStatus:{CONNECTED:2},
+  setTimeout:(fn,ms)=>{if(ms===0) pendingLayout.push(fn); else {scheduled=fn;scheduledDelay=ms;} return 1;},
+  ConnectionStatus:{CONNECTED:2},
 });
 const poller=Object.assign(new Poller(),{framePollGeneration:0,videoSessionGeneration:-1,
   stopFramePolling(){this.framePollGeneration++;}, resetViewportTransform(){},
@@ -406,8 +536,26 @@ test('new session resets old successful frame and statistics',()=>{
   scheduled(); assert.equal(poller.hasVideo,false);
   assert.equal(poller.lastStatsFrames,0); assert.equal(poller.lastStatsBytes,0);
 });
+test('transient frame poll errors back off, recover, and never resurrect stopped polling',()=>{
+  pollLog.length=0; poller.startFramePolling();
+  sampleFails=true; scheduled(); scheduled();
+  assert.equal(scheduledDelay,1000);
+  assert.deepEqual(pollLog,['poll_failed retry_ms=1000']);
+  sampleFails=false; scheduled(); assert.equal(scheduledDelay,250);
+  assert(pollLog.includes('poll_resumed'));
+  poller.stopFramePolling(); const old=scheduled; scheduled=undefined; old(); assert.equal(scheduled,undefined);
+});
+test('first presented dimensions reuse the surface; subsequent resolution changes can force rebind',()=>{
+  const forces=[]; pendingLayout.length=0;
+  poller.connectionStatus=2; poller.scheduleSurfaceRebindIfSizeChanged=force=>forces.push(force);
+  polledFrame={generation:9,security:0,hasFrame:true,width:1920,height:1080};
+  poller.startFramePolling(); scheduled(); pendingLayout.shift()();
+  polledFrame.width=1600; polledFrame.height=900; scheduled(); pendingLayout.shift()();
+  assert.deepEqual(forces,[false,true]);
+});
 test('encoded input alone does not make UI display success',()=>{
-  polledFrame={...polledFrame,totalFrames:1,decodedFrames:0,renderedFrames:0};
+  polledFrame={generation:10,security:0,hasFrame:false,width:0,height:0,totalFrames:1,decodedFrames:0,renderedFrames:0};
+  poller.startFramePolling();
   scheduled(); assert.equal(poller.hasVideo,false);
 });
 const Stats = subject(slice('entry/src/main/ets/pages/RemotePage.ets',

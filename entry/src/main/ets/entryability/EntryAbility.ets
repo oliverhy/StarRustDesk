@@ -16,12 +16,14 @@ import { PeerOnlinePreference } from '../service/PeerOnlinePreference';
 import { ThemePreference } from '../service/ThemePreference';
 import { SystemBarTheme } from '../service/SystemBarTheme';
 import { SunshineExperiment } from '../service/SunshineExperiment';
+import { PcHostDemo } from '../service/PcHostDemo';
 
 const DOMAIN = 0x0000;
 
 export default class EntryAbility extends UIAbility {
   onCreate(want: Want, launchParam: AbilityConstant.LaunchParam): void {
     const info = this.context.applicationInfo;
+    PcHostDemo.initialize(this.context);
     const offer = want.parameters?.['sunshineUiNonce'];
     let streamTestPackaged = false;
     if (info.debug) {
@@ -66,6 +68,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onDestroy(): void {
+    PcHostDemo.destroy();
     SunshineExperiment.leaveForeground();
     SystemFaultDiagnostic.stop();
     CommunicationService.dispose();
@@ -75,6 +78,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageCreate(windowStage: window.WindowStage): void {
+    PcHostDemo.stage = windowStage;
     try { RemoteDisplayPolicy.attach(windowStage.getMainWindowSync()); } catch (_e) {}
     try { SystemBarTheme.attach(windowStage.getMainWindowSync()); } catch (_e) {}
     RustDeskNapi.appendDiagnosticLog('app', 'window_stage_create')
@@ -91,6 +95,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onWindowStageDestroy(): void {
+    PcHostDemo.destroy();
     SystemBarTheme.detach();
     RemoteDisplayPolicy.detach();
     RustDeskNapi.appendDiagnosticLog('app', 'window_stage_destroy')
@@ -104,6 +109,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onForeground(): void {
+    PcHostDemo.resume();
     LanguageService.refreshSystemLanguage();
     RemoteDisplayPolicy.refresh();
     SystemBarTheme.refresh();
@@ -124,6 +130,7 @@ export default class EntryAbility extends UIAbility {
   }
 
   onBackground(): void {
+    PcHostDemo.background();
     SunshineExperiment.leaveForeground();
     CommunicationService.onBackground();
     RemoteSessionBackgroundTask.syncForConnectionStatus(RustDeskNapi.getConnectionStatus() as ConnectionStatus)

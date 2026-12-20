@@ -191,6 +191,8 @@ impl Contents {
 #[serde(rename_all = "camelCase")]
 pub struct Status {
     session: u64,
+    pub text_blocked: bool,
+    pub text_revision: u32,
     supported: bool,
     enabled: bool,
     remote_offer: bool,
@@ -208,6 +210,7 @@ pub struct State {
     capable: bool,
     denied_file: bool,
     denied_clipboard: bool,
+    text_revision: u32,
     expect_list_ack: bool,
     enabled: bool,
     preparing_offer: Option<Arc<AtomicBool>>,
@@ -601,13 +604,24 @@ impl State {
     pub fn permission(&mut self, session: u64, kind: i32, allowed: bool) {
         self.scope(session);
         match kind {
-            2 => self.denied_clipboard = !allowed,
+            2 => {
+                if self.denied_clipboard == allowed {
+                    self.denied_clipboard = !allowed;
+                    self.text_revision = self.text_revision.wrapping_add(1);
+                }
+            }
             4 => self.denied_file = !allowed,
             _ => return,
         }
         if !allowed {
             self.disable();
         }
+    }
+
+    // RustDesk Permission::Clipboard controls text independently of the
+    // negotiated file extension and Permission::File. Older peers omit it.
+    pub fn text_revision(&self, session: u64) -> Option<u32> {
+        (self.session == session && !self.denied_clipboard).then_some(self.text_revision)
     }
 
     pub fn supported(&self) -> bool {
@@ -674,10 +688,21 @@ impl State {
         }
     }
 
+    pub fn text_only_status(&self) -> Status {
+        Self {
+            session: self.session,
+            denied_clipboard: self.denied_clipboard,
+            text_revision: self.text_revision,
+            ..Default::default()
+        }.status()
+    }
+
     pub fn status(&mut self) -> Status {
         self.expire();
         Status {
             session: self.session,
+            text_blocked: self.denied_clipboard,
+            text_revision: self.text_revision,
             supported: self.supported(),
             enabled: self.enabled,
             remote_offer: self.remote_format.is_some() && !self.ignore_next_manifest,
@@ -1116,6 +1141,28 @@ impl State {
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn text_permission_is_session_scoped_and_independent_of_files() {
+        let mut state = State::default();
+        state.scope(42);
+        assert_eq!(state.text_revision(42), Some(0));
+        state.permission(42, 4, false);
+        assert_eq!(state.text_revision(42), Some(0));
+        state.permission(42, 2, false);
+        assert_eq!(state.text_revision(42), None);
+        state.permission(42, 2, false);
+        assert!(state.status().text_blocked);
+        let denied = serde_json::to_value(state.text_only_status()).unwrap();
+        assert_eq!(denied["textBlocked"], true);
+        assert_eq!(denied["textRevision"], 1);
+        state.permission(42, 2, true);
+        assert!(!state.supported());
+        assert_eq!(state.text_revision(42), Some(2));
+        state.scope(43);
+        assert_eq!(state.text_revision(42), None);
+        assert_eq!(state.text_revision(43), Some(0));
+    }
 
     fn scratch() -> Bundle {
         let nonce = SystemTime::now()

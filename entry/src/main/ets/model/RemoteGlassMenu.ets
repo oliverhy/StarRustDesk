@@ -29,6 +29,7 @@ export class RemoteGlassMenuState {
   inputMode: string = 'mouse';
   virtualMouse: boolean = false;
   clipboard: boolean = false;
+  offerClipboardPermission: boolean = false;
   fileClipboardSupported: boolean = false;
   fileClipboardEnabled: boolean = false;
   fileClipboardOffer: boolean = false;
@@ -118,6 +119,8 @@ export function glassMenuMetrics(state: RemoteGlassMenuState, width: number, hei
     case 'input': content += (stacked ? segmentHeight * 2 + 4 : segmentHeight) + 8 +
       Math.max(0, state.items.length - 1) * rowHeight + 3 * rowHeight + 9;
       if (state.clipboard && state.items.includes('clipboard')) content += rowHeight * 2 + 12;
+      if (state.desktop && state.clipboard && state.items.includes('clipboard') &&
+        state.offerClipboardPermission) content += rowHeight + 4;
       break;
     case 'view': content += (state.items.length - (state.items.includes('zoomOut') ? 1 : 0)) * rowHeight + 9;
       if (state.desktop) content += segmentHeight + rowHeight * (state.desktopViewMode === 'custom' ? 5 : 4) + 9;

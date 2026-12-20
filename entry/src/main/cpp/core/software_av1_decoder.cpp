@@ -2,7 +2,6 @@
 
 #include "diagnostic_log.h"
 #include "video_render.h"
-#include "xcomponent_render.h"
 
 #include <algorithm>
 #include <aom/aomdx.h>
@@ -244,10 +243,8 @@ void SoftwareAV1Decoder::workerLoop() {
             }
             VideoRender::instance().updateColorInfo(av1ColorInfo(image));
             decodedFrames_.fetch_add(1);
-            const bool presented = XComponentRender::instance().renderBGRAFrame(bgra.data(), static_cast<int>(bgra.size()),
-                static_cast<int>(image->d_w), static_cast<int>(image->d_h));
-            VideoRender::instance().markDecodedFrame(5,
-                static_cast<int>(image->d_w), static_cast<int>(image->d_h), 2, presented);
+            const bool presented = VideoRender::instance().presentSoftwareFrame(5, bgra.data(),
+                static_cast<int>(bgra.size()), static_cast<int>(image->d_w), static_cast<int>(image->d_h));
             if (decodedFrames_.load() == 1 && presented) {
                 DiagnosticLog::instance().append("I", "av1_software",
                     "first_output_rendered resolution=" + std::to_string(image->d_w) + "x" +

@@ -1,6 +1,10 @@
 {
   "string": [
     {
+      "name": "permission_pc_clipboard_reason",
+      "value": "在前景遠端視窗同步您複製的文字。僅在您開啟檔案剪貼簿並主動貼上時讀取所選檔案。"
+    },
+    {
       "name": "permission_voice_call_reason",
       "value": "用於您主動發起並經遠端接聽的語音通話；通話期間可在後臺繼續採集，掛斷或後臺任務被系統停止後結束採集"
     },

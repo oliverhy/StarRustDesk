@@ -4,6 +4,7 @@ import { RustDeskNapi } from './RustDeskNapi'
 
 const ALIAS_PREFIX: string = 'starrustdesk.connection.'
 export const CREDENTIAL_ALIASES_OPTION: string = 'credential-aliases-v1'
+export const LOCAL_SECURITY_OPTIONS: string[] = ['remote-security-options', 'remote-os-password-server-binding']
 
 export interface CredentialAliasEntry {
   id: string
@@ -14,6 +15,32 @@ interface CredentialRecord { present: boolean; value: string }
 interface CredentialAssetError { code?: number }
 
 export class CredentialStore {
+  // Never import OS-login settings. An old OS binding can promote a legacy
+  // local row to a verified server namespace, so an incoming password must
+  // not inherit one just because the backup reused a local row ID.
+  static retainLocalSecurity(keys: string[], values: string[], retained: Set<string>): void {
+    for (const key of LOCAL_SECURITY_OPTIONS) {
+      const index = keys.indexOf(key)
+      if (index < 0) throw new Error('Missing local security baseline')
+      if (!values[index]) continue
+      const original = JSON.parse(values[index]) as Record<string, Object>
+      if (!original || typeof original !== 'object' || Array.isArray(original)) throw new Error('Invalid local security options')
+      const kept: Record<string, Object> = {}
+      let changed = false
+      for (const id of Object.keys(original)) {
+        if (retained.has(id)) kept[id] = original[id]
+        else changed = true
+      }
+      if (changed) values[index] = JSON.stringify(kept)
+    }
+  }
+
+  static validConnectionId(id: string): boolean {
+    return typeof id === 'string' && id.length > 0 && id.length <= 200 && /[^\s\u200B-\u200D\uFEFF]/.test(id) &&
+      id !== '__cloud_sync_master_password__' && id !== '__proto__' &&
+      !/^srd-cloud-[0-9a-f-]{36}$/i.test(id)
+  }
+
   private static mutations: number = 0
   private static mutationVersion: number = 0
   private static cachedAliasesRaw: string = '\u0000'
@@ -144,6 +171,19 @@ export class CredentialStore {
   static async discardStaged(id: string): Promise<void> {
     if (!/^srd-cloud-[0-9a-f-]{36}$/i.test(id)) return
     try { await CredentialStore.removePhysical(id) } catch (_e) {}
+  }
+
+  // A late migration must never delete a password saved by a concurrent load.
+  static async migrateInline(id: string, password: string): Promise<void> {
+    CredentialStore.beginMutation()
+    try {
+      const target = CredentialStore.currentPhysicalId(id)
+      try {
+        await asset.add(CredentialStore.attributes(target, password))
+      } catch (error) {
+        if (await CredentialStore.readPhysicalStrict(target) !== password) throw error as Error
+      }
+    } finally { CredentialStore.endMutation() }
   }
 
   static async save(id: string, password: string): Promise<void> {

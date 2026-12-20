@@ -1,6 +1,7 @@
 import { asset } from '@kit.AssetStoreKit'
 import { util } from '@kit.ArkTS'
 import { RemoteSecurityOptions, RustDeskNapi } from './RustDeskNapi'
+import { SavedConnectionEditing } from '../model/SavedConnectionEditing'
 
 const OS_SECRET_PREFIX: string = 'starrustdesk.os-login.'
 const OPTIONS_KEY: string = 'remote-security-options'
@@ -57,11 +58,20 @@ export class RemoteSecurityStore {
   }
 
   private static currentServer(): string {
-    return JSON.stringify([
-      RustDeskNapi.getOption('custom-rendezvous-server').trim(),
-      RustDeskNapi.getOption('relay-server').trim(),
-      RustDeskNapi.getOption('key').trim()
-    ])
+    return SavedConnectionEditing.network(RustDeskNapi.getOption('custom-rendezvous-server'), RustDeskNapi.getOption('key'))
+  }
+
+  // Old OS-login bindings contained the exact ID server, relay and case-sensitive
+  // public key. Only use this evidence for the very same local record.
+  static previousNetwork(binding: string, legacyScope?: string): string {
+    if (!binding.startsWith('[')) return ''
+    try {
+      const parts = JSON.parse(binding) as string[]
+      if (!Array.isArray(parts) || parts.length !== 3 ||
+        parts.some((part: string) => typeof part !== 'string')) return ''
+      if (legacyScope !== undefined && SavedConnectionEditing.legacyNetwork(parts[0], parts[1]) !== legacyScope) return ''
+      return SavedConnectionEditing.network(parts[0], parts[2])
+    } catch (_error) { return '' }
   }
 
   private static bindings(): Record<string, string> {
@@ -79,7 +89,10 @@ export class RemoteSecurityStore {
   }
 
   static isCurrentServer(id: string): boolean {
-    return RemoteSecurityStore.bindings()[id] === RemoteSecurityStore.currentServer()
+    const binding = RemoteSecurityStore.serverBinding(id)
+    const current = RemoteSecurityStore.currentServer()
+    return SavedConnectionEditing.sameNetwork(binding, current) ||
+      SavedConnectionEditing.sameNetwork(RemoteSecurityStore.previousNetwork(binding), current)
   }
 
   static serverBinding(id: string): string {

@@ -2,7 +2,6 @@
 
 #include "diagnostic_log.h"
 #include "video_render.h"
-#include "xcomponent_render.h"
 
 #include <algorithm>
 #include <hilog/log.h>
@@ -223,10 +222,8 @@ void SoftwareVP8Decoder::workerLoop() {
             color.bitDepth = 8; color.transfer = 6; color.matrix = 6;
             color.output = VideoColorOutput::SDR;
             VideoRender::instance().updateColorInfo(color);
-            const bool presented = XComponentRender::instance().renderBGRAFrame(bgra.data(), static_cast<int>(bgra.size()),
-                static_cast<int>(image->d_w), static_cast<int>(image->d_h));
-            VideoRender::instance().markDecodedFrame(4,
-                static_cast<int>(image->d_w), static_cast<int>(image->d_h), 2, presented);
+            const bool presented = VideoRender::instance().presentSoftwareFrame(4, bgra.data(),
+                static_cast<int>(bgra.size()), static_cast<int>(image->d_w), static_cast<int>(image->d_h));
             if (decodedFrames_.load() == 1 && presented) {
                 DiagnosticLog::instance().append("I", "vp8_software",
                     "first_output_rendered resolution=" + std::to_string(image->d_w) + "x" +

@@ -95,6 +95,7 @@ async function main() {
       return { getRecordCount: () => records.length, getRecord: i => records[i] };
     } }) };
     const mocks = { 'libentry.so': { default: {} }, '@kit.BasicServicesKit': { pasteboard, deviceInfo: {} },
+      '@kit.CoreFileKit': {}, '@kit.ArkData': {}, '../model/RemoteDisplayResolution': {},
       '../widget/ReleaseNotesDialog': {} };
     const module = { exports: {} };
     const sandbox = { module, exports: module.exports, require: name => {

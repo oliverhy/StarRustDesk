@@ -210,9 +210,11 @@ export class ConnectionBackupService {
         throw new Error('备份中的分组信息无效')
       }
     })
+    const seen = new Set<string>()
     payload.connections.forEach((item: ConnectionBackupItem) => {
       if (typeof item.id !== 'string' || typeof item.name !== 'string' ||
-        typeof item.remoteId !== 'string' || typeof item.password !== 'string' ||
+        typeof item.remoteId !== 'string' || !SavedConnectionEditing.endpoint(item.remoteId) ||
+        !SavedConnectionEditing.endpoint(item.id) || seen.has(item.id) || typeof item.password !== 'string' ||
         typeof item.performancePreset !== 'string' || typeof item.groupId !== 'string' ||
         (item.linkedDeviceId !== undefined && (!SavedConnectionEditing.addressEntry(item.remoteId) ||
           !SavedConnectionEditing.validDeviceId(item.linkedDeviceId))) ||
@@ -220,6 +222,7 @@ export class ConnectionBackupService {
         item.password.length > 1000 || item.performancePreset.length > 50 || item.groupId.length > 160) {
         throw new Error('备份中的连接信息无效')
       }
+      seen.add(item.id)
     })
     if (payload.serverConfig !== undefined) {
       let config: ConnectionBackupServerConfig = payload.serverConfig

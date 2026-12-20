@@ -1366,6 +1366,28 @@ fn unencrypted_server_messages_do_not_authorize_token_or_ice_disclosure() {
 }
 
 #[test]
+fn relay_selection_uses_the_host_offer_for_control_and_files() {
+    for phase in ["punch", "relay_response", "file_punch", "file_relay_response"] {
+        assert_eq!(negotiated_relay(phase, "hbbr.example:32117", "old.example:21117"), "hbbr.example:32117");
+        assert_eq!(negotiated_relay(phase, "[2001:db8::2]:21117", ""), "[2001:db8::2]:21117");
+        assert_eq!(negotiated_relay(phase, "", "old.example:21117"), "");
+    }
+}
+
+#[test]
+fn online_diagnostics_do_not_return_addresses_or_os_messages() {
+    for (kind, reason) in [
+        (std::io::ErrorKind::TimedOut, "connect_timeout"),
+        (std::io::ErrorKind::ConnectionRefused, "connection_refused"),
+        (std::io::ErrorKind::NetworkUnreachable, "unreachable"),
+    ] {
+        let error = std::io::Error::new(kind, "private.example:21115");
+        assert_eq!(online_connect_failure(&error.into()), reason);
+    }
+    assert_eq!(online_connect_failure(&hbb_common::anyhow::anyhow!("DNS lookup private.example")), "resolution");
+}
+
+#[test]
 fn online_queries_exclude_ip_literals_and_reject_truncated_bitmaps() {
     runtime().block_on(async {
         assert!(query_peer_online_states(
@@ -1441,7 +1463,7 @@ fn online_query_does_not_probe_neighboring_websocket_port() {
             Instant::now(),
         )
         .await;
-        assert!(result.is_err(), "closed auxiliary port must fail safely");
+        assert_eq!(result.err(), Some("connection_refused"), "closed auxiliary port must fail safely");
         assert!(
             tokio::time::timeout(Duration::from_millis(200), websocket_listener.accept())
                 .await

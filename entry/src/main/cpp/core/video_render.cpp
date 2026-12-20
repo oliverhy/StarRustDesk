@@ -271,14 +271,24 @@ int VideoRender::activeDecodeMode() const {
     return activeDecodeMode_.load();
 }
 
+bool VideoRender::presentSoftwareFrame(int codec, const uint8_t* bgra, int length, int width, int height) {
+    // CPU decoders keep running across a rebind. Do not let a completed
+    // old-window write publish its result after the new target was installed.
+    std::lock_guard<std::mutex> output(softwarePresentationMutex_);
+    const bool presented = XComponentRender::instance().renderBGRAFrame(bgra, length, width, height);
+    markDecodedFrame(codec, width, height, 2, presented);
+    return presented;
+}
+
 void VideoRender::markDecodedFrame(int codec, int width, int height, int decodeMode, bool presented) {
     activeCodec_.store(codec);
     if (decodeMode > 0) {
         activeDecodeMode_.store(decodeMode);
     }
-    if (width > 0 && height > 0) {
+    uint64_t previous;
+    {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (decodedFrameWidth_ != width || decodedFrameHeight_ != height) {
+        if (width > 0 && height > 0 && (decodedFrameWidth_ != width || decodedFrameHeight_ != height)) {
             DiagnosticLog::instance().append("I", "video",
                 "decoded_size_changed input=" + std::to_string(frameWidth_) + "x" +
                 std::to_string(frameHeight_) + " output=" + std::to_string(width) + "x" +
@@ -286,12 +296,12 @@ void VideoRender::markDecodedFrame(int codec, int width, int height, int decodeM
             decodedFrameWidth_ = width;
             decodedFrameHeight_ = height;
         }
-    }
-    uint64_t previous = decodedFrameCount_.fetch_add(1);
-    if (presented) {
-        renderedFrameCount_.fetch_add(1);
-        std::lock_guard<std::mutex> lock(mutex_);
-        hasFrame_ = true;
+        previous = decodedFrameCount_.fetch_add(1);
+        surfaceHasDecoded_ = true;
+        if (presented) {
+            renderedFrameCount_.fetch_add(1);
+            hasFrame_ = true;
+        }
     }
     if (previous == 0) {
         OH_LOG_INFO(LOG_APP, "First decoded video output codec=%{public}d", codec);
@@ -305,14 +315,23 @@ void VideoRender::setFrameCallback(std::function<void(const uint8_t*, int, int, 
     frameCallback_ = callback;
 }
 
-bool VideoRender::getLatestFrame(uint8_t*& data, int& length, int& width, int& height) {
+VideoFrameSnapshot VideoRender::getLatestFrame() {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!hasFrame_) return false;
-    data = nullptr;
-    length = frameLength_;
-    width = decodedFrameWidth_ > 0 ? decodedFrameWidth_ : frameWidth_;
-    height = decodedFrameHeight_ > 0 ? decodedFrameHeight_ : frameHeight_;
-    return true;
+    VideoFrameSnapshot frame;
+    frame.received = receivedFrameCount_.load();
+    frame.bytes = receivedByteCount_.load();
+    frame.decoded = decodedFrameCount_.load();
+    frame.rendered = renderedFrameCount_.load();
+    frame.surfaceRevision = surfaceRevision_;
+    frame.surfaceHasInput = surfaceHasInput_;
+    frame.surfaceHasDecoded = surfaceHasDecoded_;
+    frame.hasFrame = hasFrame_;
+    if (hasFrame_) {
+        frame.length = frameLength_;
+        frame.width = decodedFrameWidth_ > 0 ? decodedFrameWidth_ : frameWidth_;
+        frame.height = decodedFrameHeight_ > 0 ? decodedFrameHeight_ : frameHeight_;
+    }
+    return frame;
 }
 
 void VideoRender::setSurfaceId(const std::string& surfaceId) {
@@ -363,7 +382,20 @@ void VideoRender::rebindSurface(const std::string& surfaceId) {
         std::lock_guard<std::mutex> lock(surfaceMutex_);
         surfaceId_ = surfaceId;
     }
-    XComponentRender::instance().rebindSurface(surfaceId);
+    // A presentation on the previous native window does not prove this one
+    // can display frames. Keep cumulative counters for stats and resolution
+    // changes. Take this lock only after draining hardware callbacks. Never
+    // hold the frame snapshot/queue mutex during a native window operation.
+    {
+        std::lock_guard<std::mutex> output(softwarePresentationMutex_);
+        XComponentRender::instance().rebindSurface(surfaceId);
+        std::lock_guard<std::mutex> lock(mutex_);
+        hasFrame_ = false;
+        ++surfaceRevision_;
+        // Frames not yet consumed by the render worker belong to the new target.
+        surfaceHasInput_ = !pendingFrames_.empty();
+        surfaceHasDecoded_ = false;
+    }
     DiagnosticLog::instance().append("I", "surface",
         XComponentRender::instance().window() == nullptr ? "layout_rebind_failed" : "layout_rebind_complete");
     flushPendingFramesAsync();
@@ -392,6 +424,9 @@ void VideoRender::resetSession() {
     decodedFrameHeight_ = 0;
     frameLength_ = 0;
     hasFrame_ = false;
+    surfaceRevision_ = 0;
+    surfaceHasInput_ = false;
+    surfaceHasDecoded_ = false;
     decodedFrameCount_.store(0);
     receivedFrameCount_.store(0);
     receivedByteCount_.store(0);
@@ -521,6 +556,7 @@ void VideoRender::queuePendingFrame(const uint8_t* data, int length, int width, 
     }
     pendingFrameBytes_ += frame.data.size();
     pendingFrames_.push_back(std::move(frame));
+    surfaceHasInput_ = true;
 }
 
 void VideoRender::flushPendingFrames() {

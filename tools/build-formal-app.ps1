@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory=$true)][string]$OutputDirectory,
   [string]$DevEcoPath = 'C:\Program Files\Huawei\DevEco Studio',
-  [string]$SigningDirectory
+  [string]$SigningDirectory,
+  [switch]$PcBeta
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
@@ -24,7 +25,20 @@ $unsignedHap = Join-Path $output "$prefix-unsigned.hap"
 $signedHap = Join-Path $output 'entry-default.hap'
 $presigned = Join-Path $output "$prefix-presigned.app"
 $final = Join-Path $output "$prefix-AppGallery-final.app"
-Copy-Item -LiteralPath (Join-Path $root 'entry\build\default\outputs\default\entry-default-unsigned.hap') -Destination $unsignedHap
+if ($PcBeta) {
+  $source = Join-Path $root 'build/pc-beta'
+  & node (Join-Path $root 'tools/verify-pc-beta-pack.cjs')
+  if ($LASTEXITCODE) { throw 'Build and verify the device pack before signing.' }
+  $names = @('entry-mobile','entry-pc')
+  $appSource = Join-Path $source 'StarRustDesk-pc-beta-unsigned.app'
+  $unsignedHap = Join-Path $source 'entry-pc.hap'
+} else {
+  $names = @('entry-default')
+  $appSource = Join-Path $root 'build\outputs\default\StarRustDesk-default-unsigned.app'
+  Copy-Item -LiteralPath (Join-Path $root 'entry\build\default\outputs\default\entry-default-unsigned.hap') -Destination $unsignedHap
+  $info = & tar -xOf $unsignedHap pack.info | ConvertFrom-Json
+  if ($LASTEXITCODE -or $info.packages[0].name -ne 'entry-default') { throw 'Unexpected single-HAP input; use -PcBeta for the device pack.' }
+}
 function Sign-Package([string]$InputPath, [string]$OutputPath) {
   & $java -jar $signer sign-app -mode localSign -keyAlias StarRustDesk2026 `
     -keyPwd $env:STARRUSTDESK_SIGN_PASSWORD -keystorePwd $env:STARRUSTDESK_SIGN_PASSWORD `
@@ -46,30 +60,56 @@ function Verify-Package([string]$InputPath, [string]$Name) {
     throw "Signature verification failed: $InputPath"
   }
 }
-Sign-Package $unsignedHap $signedHap
-Copy-Item -LiteralPath (Join-Path $root 'build\outputs\default\StarRustDesk-default-unsigned.app') -Destination $presigned
+foreach ($name in $names) {
+  $inputHap = if ($PcBeta) { Join-Path $source "$name.hap" } else { $unsignedHap }
+  $signedHap = Join-Path $output "$name.hap"
+  if ([IO.Path]::GetFullPath($inputHap) -eq [IO.Path]::GetFullPath($signedHap)) {
+    throw 'Signing output must be separate from build artifacts.'
+  }
+  Sign-Package $inputHap $signedHap
+}
+Copy-Item -LiteralPath $appSource -Destination $presigned
 # Preserve the verified HAP bytes: the generic app packer may remove HAP signatures.
 $archive = [IO.Compression.ZipFile]::Open($presigned, [IO.Compression.ZipArchiveMode]::Update)
 try {
   $haps = @($archive.Entries | Where-Object { $_.FullName.EndsWith('.hap') })
-  if ($haps.Count -ne 1 -or $haps[0].FullName -ne 'entry-default.hap') { throw 'Unexpected APP module layout.' }
-  $haps[0].Delete()
-  [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $signedHap, 'entry-default.hap') | Out-Null
+  if ($haps.Count -ne $names.Count) { throw 'Unexpected APP module layout.' }
+  foreach ($name in $names) {
+    $member = $archive.GetEntry("$name.hap")
+    if (!$member) { throw "Missing $name in source APP." }
+    $member.Delete()
+    [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Join-Path $output "$name.hap"), "$name.hap") | Out-Null
+  }
 } finally { $archive.Dispose() }
 Sign-Package $presigned $final
 Verify-Package $final 'outer'
 $archive = [IO.Compression.ZipFile]::OpenRead($final)
-$inner = Join-Path $output 'verified-inner.hap'
 try {
-  [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry('entry-default.hap'), $inner, $true)
+  foreach ($name in $names) {
+    $tag = if ($PcBeta) { "inner-$name" } else { 'inner' }
+    $inner = Join-Path $output "verified-$tag.hap"
+    [IO.Compression.ZipFileExtensions]::ExtractToFile($archive.GetEntry("$name.hap"), $inner, $true)
+    if ((Get-FileHash $inner).Hash -ne (Get-FileHash (Join-Path $output "$name.hap")).Hash) {
+      throw 'Inner HAP bytes changed while packaging.'
+    }
+    Verify-Package $inner $tag
+    if ($PcBeta -and ((Get-FileHash (Join-Path $output "$tag-profile.p7b")).Hash -ne
+        (Get-FileHash (Join-Path $output 'outer-profile.p7b')).Hash)) {
+      throw 'Mismatch between APP and HAP profiles.'
+    }
+  }
 } finally { $archive.Dispose() }
-if ((Get-FileHash $inner).Hash -ne (Get-FileHash $signedHap).Hash) { throw 'Inner HAP bytes changed while packaging.' }
-Verify-Package $inner 'inner'
-& $java -jar $signer verify-profile -inFile (Join-Path $output 'inner-profile.p7b') -outFile (Join-Path $output 'verified-profile.json')
+& $java -jar $signer verify-profile -inFile (Join-Path $output "$tag-profile.p7b") -outFile (Join-Path $output 'verified-profile.json')
 if ($LASTEXITCODE -ne 0) { throw 'Profile verification failed.' }
 $profile = Get-Content (Join-Path $output 'verified-profile.json') -Raw | ConvertFrom-Json
 if (-not $profile.verifiedPassed -or $profile.content.type -ne 'release') {
   throw 'Expected verified release provisioning profile.'
+}
+if ($PcBeta) {
+  $acl = $profile.acls.'allowed-acls'
+  foreach ($permission in @('ohos.permission.CONTROL_DEVICE','ohos.permission.CUSTOM_SCREEN_RECORDING')) {
+    if ($acl -notcontains $permission) { throw "Release profile missing $permission." }
+  }
 }
 Write-Output "FORMAL_APP=$final"
 Write-Output "UNSIGNED_HAP=$unsignedHap"

@@ -1,0 +1,6 @@
+{
+  "name": "libsesame_lan_host.so",
+  "types": "./Index.d.ts",
+  "version": "0.1.0",
+  "description": "Attended PC LAN demonstration (debug only)"
+}

@@ -9,18 +9,23 @@ import { deviceInfo } from '@kit.BasicServicesKit'
 import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { translate } from '../utils/I18n'
 import { ConnectionService } from '../service/ConnectionService'
+import { ApiConnectionPolicy } from '../service/ApiConnectionPolicy'
+import { AccountSession, ApiFailure } from '../service/RustDeskApiService'
+import { ApiAccountDialog } from '../widget/ApiAccountDialog'
+import { SETTINGS_DIALOG_OPEN, SETTINGS_DIALOG_CLOSE } from '../widget/SettingsControls'
 import { SunshineExperiment } from '../service/SunshineExperiment'
 import { RemoteSessionBackgroundTask } from '../service/RemoteSessionBackgroundTask'
 import { ConnectionStatus } from '../model/ConnectionModel'
 import { PerformanceSettings } from '../model/PerformanceSettings'
 import { RemotePeerPreferences } from '../service/RemotePeerPreferences'
 import { PeerOnlineResult, PeerOnlineState, RemoteSecurityOptions, RustDeskNapi } from '../service/RustDeskNapi'
-import { CredentialStore } from '../service/CredentialStore'
+import { CREDENTIAL_ALIASES_OPTION, CredentialStore } from '../service/CredentialStore'
 import { RemoteSecurityStore } from '../service/RemoteSecurityStore'
 import { LanDiscoveryPeer } from '../model/LanDiscoveryProtocol'
 import { LanDiscoveryService, LanScanResult } from '../service/LanDiscoveryService'
 import { CloudSyncService } from '../service/CloudSyncService'
 import { ConnectionEditorGroup, ConnectionEditResult, SavedConnectionDraft, SavedConnectionEditing } from '../model/SavedConnectionEditing'
+import { ImportPeer, LocalConnectionImport } from '../service/LocalConnectionImport'
 import { SavedConnectionEditorDialog } from '../widget/SavedConnectionEditorDialog'
 import { CompactConnectionModeMenu } from '../widget/CompactConnectionModeMenu'
 import { FullTextDialog } from '../widget/FullTextDialog'
@@ -31,15 +36,10 @@ import {
   ConnectionBackupService
 } from '../service/ConnectionBackupService'
 
-interface SavedConnectionInfo {
-  linkedDeviceId?: string
-  id: string
+interface SavedConnectionInfo extends ImportPeer {
   name: string
-  remoteId: string
-  password: string
   performancePreset: string
   groupId: string
-  serverScope?: string
 }
 
 interface SavedConnectionRow {
@@ -53,6 +53,12 @@ interface SavedConnectionRow {
   serverScope?: string
 }
 
+interface SavedConnectionChoice {
+  id: string
+  label: string
+  detail: string
+}
+
 interface SavedConnectionRequest {
   draft: SavedConnectionDraft
   savedId: string
@@ -61,12 +67,6 @@ interface SavedConnectionRequest {
 }
 
 interface SavedConnectionGroup {
-  id: string
-  name: string
-  expanded: boolean
-}
-
-interface SavedConnectionGroupRow {
   id: string
   name: string
   expanded: boolean
@@ -116,6 +116,12 @@ export struct ConnectionPage {
   @StorageLink('savedConnectionsCloudRevision') @Watch('onCloudConnectionsChanged')
   savedConnectionsCloudRevision: number = 0
   @State showUpdateBanner: boolean = false
+  @StorageLink('showProConnectionNotice') showProConnectionNotice: boolean = false
+  private proVerificationController: CustomDialogController = new CustomDialogController({
+    builder: ApiAccountDialog({ verifyOnOpen: true }),
+    autoCancel: false, customStyle: true,
+    openAnimation: SETTINGS_DIALOG_OPEN, closeAnimation: SETTINGS_DIALOG_CLOSE
+  })
   @State isUsingPublicServer: boolean = true
   @State customServerHint: string = ''
   @State connectionStatusText: string = ''
@@ -136,6 +142,15 @@ export struct ConnectionPage {
   private savePageActive: boolean = false
   @State savedConnections: SavedConnectionInfo[] = []
   private savedConnectionsLoadGeneration: number = 0
+  @State savedConnectionsLoadState: string = 'loading'
+  private savedConnectionsBaseline: string = ''
+  private savedGroupsBaseline: string = ''
+  private savedGroupsInvalid: boolean = false
+  private savedCredentialAliases: string = ''
+  @State savedChoices: SavedConnectionChoice[] = []
+  private savedChoiceRevision: number = -1
+  private savedChoiceScope: string = ''
+  private savedChoiceAction: string = ''
   @State selectedConnectionId: string = ''
   @State connectionEditorDraft: SavedConnectionDraft = SavedConnectionEditing.empty()
   @State connectionEditorGameMode: boolean = false
@@ -169,7 +184,7 @@ export struct ConnectionPage {
   }
 
   showSavedConnectionDetails(item: SavedConnectionInfo): void {
-    this.showFullText(`${item.name.length > 0 ? item.name : item.remoteId}\n${item.remoteId}\n${this.peerOnlineQueryEnabled ? this.peerOnlineStateHint(item.remoteId) : ''}`)
+    this.showFullText(`${item.name.length > 0 ? item.name : item.remoteId}\n${item.remoteId}\n${this.peerOnlineQueryEnabled ? this.peerOnlineStateHint(item.remoteId, item.serverScope ?? '') : ''}`)
   }
 
   private connectionEditorController: CustomDialogController = new CustomDialogController({
@@ -233,18 +248,21 @@ export struct ConnectionPage {
   @State importPreviewIncludesPasswords: boolean = false
   private pendingEncryptedBackup: string = ''
   private pendingImportPayload: ConnectionBackupPayload | undefined = undefined
+  private pendingImportVersion: number = -1
+  private pendingImportGroups: string = ''
   private statusTimer: number = -1
   @State peerOnlineStates: Record<string, number> = {}
   private peerOnlineQueryInFlight: boolean = false
   private peerOnlineQueryStartedAt: number = 0
   private nextPeerOnlineRefreshAt: number = 0
   private peerStateServer: string = ''
+  private peerStateScope: string = ''
+  private queryingScope: string = ''
 
   aboutToAppear(): void {
     this.savePageActive = true
     this.checkServerConfig()
     this.loadConnectionFormState()
-    this.loadConnectionGroups()
     this.loadSavedConnectionSort()
     this.loadSavedConnectionView()
     this.loadSavedConnections()
@@ -276,17 +294,27 @@ export struct ConnectionPage {
       this.isUsingPublicServer = idServer.length === 0 && relayServer.length === 0
       this.customServerHint = idServer.length > 0 ? idServer : relayServer
       this.peerStateServer = idServer
+      this.peerStateScope = this.currentConnectionScope()
     } catch (error) {
       // Server status is informational and must never prevent app startup.
       this.isUsingPublicServer = true
       this.customServerHint = ''
       this.peerStateServer = ''
+      this.peerStateScope = ''
     }
   }
 
   onServerConfigVersionChanged(): void {
+    this.savedChoices = []
+    this.showProConnectionNotice = false
+    AccountSession.getApi().onNetworkChanged()
     this.closeConnectionEditor()
     this.selectedConnectionId = ''
+    this.password = ''
+    this.passwordEditMode = 'keep'
+    this.osPasswordDraft = ''
+    this.hasStoredOsPassword = false
+    this.clearOsPassword = false
     this.checkServerConfig()
     this.markAllPeerStatesUnknown()
     this.nextPeerOnlineRefreshAt = 0
@@ -304,8 +332,8 @@ export struct ConnectionPage {
   }
 
   onCloudConnectionsChanged(): void {
+    this.savedChoices = []
     this.closeConnectionEditor()
-    this.loadConnectionGroups()
     this.loadSavedConnections()
   }
 
@@ -411,6 +439,9 @@ export struct ConnectionPage {
           this.buildUpdateBanner()
         }
         this.buildPageHeader()
+        if (this.homeTabActive && this.showProConnectionNotice && !this.isUsingPublicServer) {
+          this.buildProConnectionNotice()
+        }
         if (this.isWideDeviceLayout()) {
           Column({ space: 14 }) {
             this.buildWideQuickConnect()
@@ -531,7 +562,7 @@ export struct ConnectionPage {
           .accessibilityText(translate('连接已保存', this.uiLanguage))
       }
 
-      if (this.showRenameConnectionDialog || this.showGroupNameDialog || this.showGroupPicker ||
+      if (this.savedChoices.length > 0 || this.showRenameConnectionDialog || this.showGroupNameDialog || this.showGroupPicker ||
         this.showBackupPasswordDialog || this.showImportPreviewDialog) {
         Column()
           .width('100%')
@@ -542,7 +573,9 @@ export struct ConnectionPage {
           })
           .zIndex(10)
 
-        if (this.showRenameConnectionDialog) {
+        if (this.savedChoices.length > 0) {
+          this.buildSavedChoiceDialog()
+        } else if (this.showRenameConnectionDialog) {
           this.buildRenameConnectionDialog()
         } else if (this.showGroupNameDialog) {
           this.buildGroupNameDialog()
@@ -743,6 +776,44 @@ export struct ConnectionPage {
         { value: translate('文件传输', this.uiLanguage), action: () => { this.onConnect(true) } }
       ], { placement: Placement.BottomRight, enableArrow: true })
       .attributeModifier(new ButtonShapeModifier(this.roundedRectButtons, 12, ButtonType.Capsule))
+  }
+
+  @Builder
+  buildProConnectionNotice() {
+    Column({ space: 6 }) {
+      Text(translate('当前 Server Pro 账号仅用于地址簿。重新登录并勾选连接认证后，才能用账号申请连接权限。', this.uiLanguage))
+        .width('100%')
+        .fontSize(13)
+        .fontColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_TEXT_DARK : RustDeskTheme.CONTROL_SELECTED_TEXT)
+      Row({ space: 8 }) {
+        Button(translate('保持现状', this.uiLanguage))
+          .fontSize(13)
+          .fontColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_TEXT_DARK : RustDeskTheme.CONTROL_SELECTED_TEXT)
+          .backgroundColor(Color.Transparent)
+          .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons, 12, ButtonType.Capsule))
+          .onClick(() => {
+            ApiConnectionPolicy.noticeShown()
+            this.showProConnectionNotice = false
+          })
+        Button(translate('前往验证', this.uiLanguage))
+          .fontSize(13).fontColor(Color.White).backgroundColor(RustDeskTheme.ACCENT)
+          .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons, 12, ButtonType.Capsule))
+          .enabled(!this.isConnecting && !this.preparingAccount)
+          .onClick(() => {
+            ApiConnectionPolicy.noticeShown()
+            this.showProConnectionNotice = false
+            this.proVerificationController.open()
+          })
+      }.width('100%').justifyContent(FlexAlign.End)
+    }
+    .width('100%')
+    .padding({ left: 12, right: 6, top: 8, bottom: 8 })
+    .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_BG_DARK : RustDeskTheme.ACCENT_SOFT)
+    .borderRadius(12)
+    .margin({ bottom: 8 })
+    .onVisibleAreaChange([0.5], (visible: boolean, ratio: number) => {
+      if (visible && ratio >= 0.5) ApiConnectionPolicy.noticeShown()
+    })
   }
 
   @Builder
@@ -1258,7 +1329,23 @@ export struct ConnectionPage {
 
       if (this.savedConnectionsExpanded) {
         Column({ space: this.savedConnectionViewMode === 'compact' ? 4 : 8 }) {
-          if (this.savedConnections.length === 0 && this.connectionGroups.length === 0) {
+          if (this.savedConnectionsLoadState !== 'ready') {
+            Column({ space: 8 }) {
+              Text(translate(this.savedConnectionsLoadState === 'failed' ?
+                '连接列表读取失败，原数据已保留' : '正在读取已保存的连接…', this.uiLanguage))
+                .fontSize(14)
+                .fontColor(this.isDarkMode ? '#D6DCE7' : RustDeskTheme.TEXT_PRIMARY)
+              if (this.savedConnectionsLoadState === 'failed') {
+                Text(translate('重试', this.uiLanguage))
+                  .fontColor(RustDeskTheme.ACCENT)
+                  .padding(8)
+                  .onClick(() => { this.loadSavedConnections() })
+              }
+            }
+            .width('100%')
+            .height(112)
+            .justifyContent(FlexAlign.Center)
+          } else if (this.savedConnections.length === 0 && this.connectionGroups.length === 0) {
             Column({ space: 8 }) {
               Text(translate('暂无保存的连接', this.uiLanguage))
                 .fontSize(15)
@@ -1684,7 +1771,7 @@ export struct ConnectionPage {
                 Row()
                   .width(10)
                   .height(10)
-                  .backgroundColor(this.peerOnlineStateColor(item.remoteId))
+                  .backgroundColor(this.peerOnlineStateColor(item.remoteId, item.serverScope ?? ''))
                   .border({ width: 2, color: this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE })
                   .borderRadius(5)
                   .position({ x: 27, y: 27 })
@@ -1777,8 +1864,8 @@ export struct ConnectionPage {
         .width(8)
         .height(8)
         .borderRadius(4)
-        .backgroundColor(this.peerOnlineStateColor(item.remoteId))
-        .accessibilityText(this.peerOnlineStateHint(item.remoteId))
+        .backgroundColor(this.peerOnlineStateColor(item.remoteId, item.serverScope ?? ''))
+        .accessibilityText(this.peerOnlineStateHint(item.remoteId, item.serverScope ?? ''))
     }
   }
 
@@ -1827,7 +1914,7 @@ export struct ConnectionPage {
       .bindMenu([
         { value: translate('查看完整信息', this.uiLanguage), action: () => { this.showSavedConnectionDetails(item) } },
         { value: translate('文件传输（不打开画面）', this.uiLanguage), action: () => {
-          this.onConnect(true, this.requestForSavedConnection(item))
+          this.connectSavedConnection(item, true)
         } },
         { value: translate('移动到分组', this.uiLanguage), action: () => { this.openGroupPickerForConnection(item.id) } },
         { value: translate('重命名', this.uiLanguage), action: () => { this.openRenameConnectionDialog(item.id) } },
@@ -1962,6 +2049,41 @@ export struct ConnectionPage {
     .borderRadius(10)
     .shadow({ radius: 24, color: '#55000000', offsetX: 0, offsetY: 8 })
     .zIndex(11)
+  }
+
+  @Builder
+  buildSavedChoiceDialog() {
+    Column({ space: 12 }) {
+      Text(translate('请选择已保存的连接', this.uiLanguage))
+        .fontSize(19).fontWeight(RustDeskTheme.FONT_WEIGHT_SEMI_BOLD)
+        .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
+      Text(translate('同一地址有多条记录，请核对设备和分组。不会自动合并或删除。', this.uiLanguage))
+        .fontSize(13).fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
+      List({ space: 8 }) {
+        ForEach(this.savedChoices, (choice: SavedConnectionChoice) => {
+          ListItem() {
+            Column({ space: 4 }) {
+              Text(choice.label).fontSize(16).fontWeight(FontWeight.Medium).width('100%')
+                .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
+              Text(choice.detail).fontSize(13).width('100%')
+                .fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
+            }
+            .padding(12).width('100%').borderRadius(RustDeskTheme.HOME_CONTROL_RADIUS)
+            .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE)
+            .onClick(() => { this.chooseSavedConnection(choice.id) })
+          }
+        }, (choice: SavedConnectionChoice) => choice.id)
+      }
+      .width('100%').constraintSize({ maxHeight: Math.min(360, this.pageFullHeight * 0.42) })
+      Button(translate('取消', this.uiLanguage)).width('100%')
+        .fontColor(this.selectedControlText())
+        .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_BG_DARK : RustDeskTheme.ACCENT_SOFT)
+        .onClick(() => { this.savedChoices = [] })
+        .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons, RustDeskTheme.HOME_CONTROL_RADIUS, ButtonType.Capsule))
+    }
+    .width(this.pageWidth >= 820 ? 420 : '88%').padding(20)
+    .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_CARD_DARK : RustDeskTheme.HOME_CARD)
+    .borderRadius(12).shadow({ radius: 24, color: '#55000000', offsetY: 8 }).zIndex(11)
   }
 
   @Builder
@@ -2160,7 +2282,8 @@ export struct ConnectionPage {
       .borderRadius(12)
 
       if (this.importReplaceExisting) {
-        Text(translate('覆盖后，当前已保存的连接、分组和连接密码将被替换。', this.uiLanguage))
+        Text(translate(this.importPreviewIncludesPasswords ? '覆盖后，当前已保存的连接、分组和连接密码将被替换。' :
+          '覆盖后将替换连接和分组，保留匹配连接的本机密码。', this.uiLanguage))
           .fontSize(12)
           .fontColor(RustDeskTheme.ERROR)
           .width('100%')
@@ -2430,6 +2553,11 @@ export struct ConnectionPage {
 
   async onConnect(fileOnly: boolean = false, requested: SavedConnectionRequest | undefined = undefined): Promise<void> {
     if (this.preparingAccount) return
+    if (!this.savedConnectionsCurrent()) {
+      this.connectionStatusText = '连接列表尚未就绪，请刷新后重试'
+      return
+    }
+    if (!requested && !this.quickEndpointReady(fileOnly)) return
     const request: SavedConnectionRequest = requested ?? this.requestForCurrentForm()
     let password: string = requested === undefined ? this.connectionPasswordForUse() : request.draft.password
     if (request.lanDiscovery === true && !await this.lanDiscovery.isCurrentNetwork()) {
@@ -2450,6 +2578,7 @@ export struct ConnectionPage {
       this.isIdEmpty = peerId.length === 0
     }
     if (request.serverScope !== this.currentConnectionScope()) {
+      RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=blocked phase=connect')
       this.connectionStatusText = '此连接属于其他网络，请切换服务器后重试'
       return
     }
@@ -2468,8 +2597,8 @@ export struct ConnectionPage {
       this.connectionStatusColor = RustDeskTheme.ERROR
       return
     }
-    // Establish server/peer authentication first, even without a saved password.
-    // Only an explicit login response from the peer can open the password prompt.
+    // The native session prompts only after the peer challenge and initial
+    // login write. The same connection remains available for remote approval.
     if (peerId.length > 0 && !this.isConnecting) {
       this.isConnecting = true
       this.connectionStatusText = translate('Connecting...', this.uiLanguage)
@@ -2493,19 +2622,24 @@ export struct ConnectionPage {
         const osPassword: string = security.autoUnlock ?
           (request.draft.osPassword.length > 0 ? request.draft.osPassword :
             (request.draft.clearOsPassword ? '' : await RemoteSecurityStore.loadOsPassword(request.savedId))) : ''
-        if (request.serverScope !== this.currentConnectionScope()) throw new Error('Connection network changed')
+        if (!this.savedConnectionsCurrent() || request.serverScope !== this.currentConnectionScope()) throw new Error('Connection network changed')
         if (request.savedId && !this.savedConnections.some((item: SavedConnectionInfo) =>
-          item.id === request.savedId && item.linkedDeviceId === linked && SavedConnectionEditing.sameEndpoint(item.remoteId, peerId))) {
+          item.id === request.savedId && item.linkedDeviceId === linked && item.serverScope === request.serverScope &&
+          SavedConnectionEditing.sameEndpoint(item.remoteId, peerId))) {
           throw new Error('Saved connection changed')
         }
         const original = this.savedConnections.find((item: SavedConnectionInfo) => item.id === request.savedId)
         const originalSnapshot = original === undefined ? undefined : this.cloneSavedConnections([original])[0]
+        const usedSavedPassword: boolean = request.draft.passwordMode === 'keep' && password.length > 0 &&
+          originalSnapshot !== undefined && originalSnapshot.password === password
         status = await ConnectionService.connect(linked ?? peerId, password, request.draft.performancePreset, fileOnly,
           security, osPassword, request.lanDiscovery === true, undefined, linked !== undefined,
-          (verified: string): Promise<void> => this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified))
+          (verified: string): Promise<void> => this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified),
+          usedSavedPassword)
       } catch (_error) {
         this.preparingAccount = false
-        this.connectionStatusText = '账号恢复失败或服务器配置已改变，请重试；必要时到设置中的 API 账号重新登录'
+        this.connectionStatusText = _error instanceof ApiFailure ? _error.message :
+          '账号恢复失败或服务器配置已改变，请重试；必要时到设置中的 API 账号重新登录'
         this.connectionStatusColor = RustDeskTheme.ERROR
         this.isConnecting = false
         return
@@ -2538,19 +2672,25 @@ export struct ConnectionPage {
 
   toggleSavedConnectionsExpanded(): void {
     const expanded: boolean = !this.savedConnectionsExpanded
+    if (RustDeskNapi.setOption('saved-connections-expanded', expanded ? '1' : '0') !== 0) {
+      promptAction.showToast({ message: translate('保存失败，请重试', this.uiLanguage) })
+      return
+    }
     this.getUIContext().animateTo({ duration: 240, curve: Curve.EaseInOut }, () => {
       this.savedConnectionsExpanded = expanded
     })
-    RustDeskNapi.setOption('saved-connections-expanded', expanded ? '1' : '0')
   }
 
   loadConnectionGroups(): void {
-    this.connectionGroups = []
+    this.savedGroupsInvalid = true
     try {
       this.savedConnectionsExpanded = RustDeskNapi.getOption('saved-connections-expanded') !== '0'
       this.ungroupedExpanded = RustDeskNapi.getOption('saved-connections-ungrouped-expanded') !== '0'
       let raw: string = RustDeskNapi.getOption('saved-connection-groups')
+      this.savedGroupsBaseline = raw
       if (raw.length <= 0) {
+        this.connectionGroups = []
+        this.savedGroupsInvalid = false
         return
       }
       let rows: Record<string, string | boolean>[] = JSON.parse(raw) as Record<string, string | boolean>[]
@@ -2567,17 +2707,24 @@ export struct ConnectionPage {
         }
       })
       this.connectionGroups = this.cloneConnectionGroups(groups)
+      this.savedGroupsInvalid = false
     } catch (_e) {
-      this.connectionGroups = []
+      // A failed read must not turn every device into an ungrouped one.
+      this.savedGroupsInvalid = true
     }
   }
 
-  persistConnectionGroups(groups: SavedConnectionGroup[] = this.connectionGroups, markChanged: boolean = true): void {
-    let rows: SavedConnectionGroupRow[] = []
-    groups.forEach((group: SavedConnectionGroup) => {
-      rows.push({ id: group.id, name: group.name, expanded: group.expanded })
-    })
-    RustDeskNapi.setOption('saved-connection-groups', JSON.stringify(rows))
+  persistConnectionGroups(groups: SavedConnectionGroup[], markChanged: boolean = true, list?: SavedConnectionInfo[]): void {
+    if (!this.savedConnectionsCurrent() || this.savedGroupsInvalid) throw new Error('Stale groups')
+    const keys = ['saved-connections', 'saved-connection-groups', CREDENTIAL_ALIASES_OPTION]
+    const before = [this.savedConnectionsBaseline, this.savedGroupsBaseline, this.savedCredentialAliases]
+    const after = [list ? this.encodeSavedConnections(list) : before[0], JSON.stringify(this.cloneConnectionGroups(groups)), before[2]]
+    if (RustDeskNapi.commitCloudRestore(keys, before, after) !== 0 ||
+      !keys.every((key: string, i: number) => RustDeskNapi.getOption(key) === after[i])) {
+      throw new Error('Group write not verified')
+    }
+    this.savedConnectionsBaseline = after[0]
+    this.savedGroupsBaseline = after[1]
     if (markChanged) CloudSyncService.markLocalChanged()
   }
 
@@ -2771,12 +2918,16 @@ export struct ConnectionPage {
   }
 
   toggleConnectionGroup(groupId: string): void {
+    if (this.savingConnection) return
     if (groupId.length <= 0) {
       const expanded: boolean = !this.ungroupedExpanded
+      if (RustDeskNapi.setOption('saved-connections-ungrouped-expanded', expanded ? '1' : '0') !== 0) {
+        promptAction.showToast({ message: translate('保存失败，请重试', this.uiLanguage) })
+        return
+      }
       this.getUIContext().animateTo({ duration: 210, curve: Curve.EaseInOut }, () => {
         this.ungroupedExpanded = expanded
       })
-      RustDeskNapi.setOption('saved-connections-ungrouped-expanded', expanded ? '1' : '0')
       return
     }
     let groups: SavedConnectionGroup[] = []
@@ -2787,11 +2938,16 @@ export struct ConnectionPage {
         expanded: group.id === groupId ? !group.expanded : group.expanded
       })
     })
+    try {
+      this.persistConnectionGroups(groups)
+    } catch (_error) {
+      promptAction.showToast({ message: translate('保存失败，请重试', this.uiLanguage) })
+      return
+    }
     this.getUIContext().animateTo({ duration: 210, curve: Curve.EaseInOut }, () => {
       this.connectionGroups = groups
       this.savedConnectionsVersion++
     })
-    this.persistConnectionGroups()
   }
 
   openRenameConnectionDialog(connectionId: string): void {
@@ -2895,27 +3051,11 @@ export struct ConnectionPage {
         moved++
       }
     })
-    let connectionsSaved: boolean = false
     try {
-      // Persist membership first: a partial save leaves an existing empty group
-      // rather than connections referencing a removed group. Credentials stay
-      // in their existing secure store and are never removed or rewritten.
-      if (moved > 0) {
-        this.persistSavedConnections(list, false)
-        connectionsSaved = true
-      }
-      this.persistConnectionGroups(groups, false)
+      this.persistConnectionGroups(groups, false, moved > 0 ? list : undefined)
     } catch (_error) {
-      if (connectionsSaved) {
-        this.savedConnections = list
-        if (this.selectedGroupId === groupId) this.selectedGroupId = ''
-        this.ungroupedExpanded = true
-        this.savedConnectionsVersion++
-        CloudSyncService.markLocalChanged()
-      }
-      promptAction.showToast({ message: translate(connectionsSaved ?
-        '连接已移到未分组，但删除分组失败，请重试' : '删除分组失败，请重试', this.uiLanguage) })
-      RustDeskNapi.appendDiagnosticLog('connection-group', `delete_failed connections_moved=${connectionsSaved ? moved : 0}`)
+      promptAction.showToast({ message: translate('删除分组失败，请重试', this.uiLanguage) })
+      RustDeskNapi.appendDiagnosticLog('connection-group', 'delete_failed')
       return false
     }
     this.savedConnections = list
@@ -2925,7 +3065,9 @@ export struct ConnectionPage {
     if (moved > 0) {
       this.ungroupedExpanded = true
       try {
-        RustDeskNapi.setOption('saved-connections-ungrouped-expanded', '1')
+        if (RustDeskNapi.setOption('saved-connections-ungrouped-expanded', '1') !== 0) {
+          throw new Error('Expansion not saved')
+        }
       } catch (_error) {
         RustDeskNapi.appendDiagnosticLog('connection-group', 'expanded_state_save_failed')
       }
@@ -2952,6 +3094,7 @@ export struct ConnectionPage {
   }
 
   saveGroupName(): void {
+    if (this.savingConnection) return
     let name: string = this.groupNameDraft.trim()
     if (name.length <= 0) {
       this.groupNameError = '分组名称不能为空'
@@ -2962,26 +3105,40 @@ export struct ConnectionPage {
       return
     }
 
-    if (this.editingGroupId.length > 0) {
-      let groups: SavedConnectionGroup[] = []
-      this.connectionGroups.forEach((group: SavedConnectionGroup) => {
-        groups.push({ id: group.id, name: group.id === this.editingGroupId ? name : group.name, expanded: group.expanded })
-      })
-      this.connectionGroups = groups
-    } else {
-      let groupId: string = `group-${Date.now()}-${this.connectionGroups.length}`
-      let groups: SavedConnectionGroup[] = this.cloneConnectionGroups(this.connectionGroups)
+    const creating = !this.editingGroupId
+    const groupId = this.editingGroupId || `group-${Date.now()}-${this.connectionGroups.length}`
+    const groups = this.cloneConnectionGroups(this.connectionGroups)
+    let updated: SavedConnectionInfo[] | undefined = undefined
+    if (creating) {
       groups.push({ id: groupId, name: name, expanded: true })
-      this.connectionGroups = groups
-      if (this.assignCreatedGroupToForm) {
-        this.selectedGroupId = groupId
+      if (this.assignCreatedGroupConnectionId) {
+        updated = this.cloneSavedConnections(this.savedConnections)
+        const member = updated.find((row: SavedConnectionInfo) => row.id === this.assignCreatedGroupConnectionId)
+        if (!member) {
+          this.groupNameError = '连接已改变，请重新打开后修改'
+          return
+        }
+        member.groupId = groupId
       }
-      if (this.assignCreatedGroupConnectionId.length > 0) {
-        this.moveConnectionToGroup(this.assignCreatedGroupConnectionId, groupId)
+    } else {
+      const existing = groups.find((group: SavedConnectionGroup) => group.id === groupId)
+      if (!existing) {
+        this.groupNameError = '保存失败，请重试'
+        return
       }
+      existing.name = name
     }
+    try {
+      this.persistConnectionGroups(groups, true, updated)
+    } catch (_error) {
+      this.groupNameError = '保存失败，请重试'
+      return
+    }
+    this.connectionGroups = groups
+    if (updated) this.savedConnections = updated
+    if (creating && (this.assignCreatedGroupToForm || (this.assignCreatedGroupConnectionId &&
+      this.selectedConnectionId === this.assignCreatedGroupConnectionId))) this.selectedGroupId = groupId
     this.savedConnectionsVersion++
-    this.persistConnectionGroups()
     this.closeGroupDialogs()
   }
 
@@ -3018,6 +3175,7 @@ export struct ConnectionPage {
   }
 
   moveConnectionToGroup(connectionId: string, groupId: string): void {
+    if (this.savingConnection || !this.savedConnectionsCurrent()) return
     let validId: string = this.validGroupId(groupId)
     let list: SavedConnectionInfo[] = []
     this.savedConnections.forEach((item: SavedConnectionInfo) => {
@@ -3031,12 +3189,17 @@ export struct ConnectionPage {
         linkedDeviceId: item.linkedDeviceId, serverScope: item.serverScope
       })
     })
+    try {
+      this.persistSavedConnections(list)
+    } catch (_error) {
+      promptAction.showToast({ message: translate('保存失败，请重试', this.uiLanguage) })
+      return
+    }
     this.savedConnections = list
     if (this.selectedConnectionId === connectionId) {
       this.selectedGroupId = validId
     }
     this.savedConnectionsVersion++
-    this.persistSavedConnections(list)
   }
 
   closeGroupDialogs(): void {
@@ -3053,6 +3216,7 @@ export struct ConnectionPage {
 
   closeAllDialogs(): void {
     this.closeRenameConnectionDialog()
+    this.savedChoices = []
     this.closeGroupDialogs()
     this.closeBackupDialogs()
   }
@@ -3096,6 +3260,8 @@ export struct ConnectionPage {
     this.backupPasswordError = ''
     this.pendingEncryptedBackup = ''
     this.pendingImportPayload = undefined
+    this.pendingImportVersion = -1
+    this.pendingImportGroups = ''
     this.importReplaceExisting = false
   }
 
@@ -3233,9 +3399,12 @@ export struct ConnectionPage {
         validCount++
       }
     })
-    if (validCount <= 0) {
+    if (validCount <= 0 || validCount !== payload.connections.length) {
       throw new Error('备份中没有有效连接')
     }
+    if (!this.savedConnectionsCurrent()) throw new Error('Stale connection preview')
+    this.pendingImportVersion = this.savedConnectionsVersion
+    this.pendingImportGroups = this.savedGroupsBaseline
     this.pendingImportPayload = payload
     this.importPreviewGroupCount = payload.groups.length
     this.importPreviewConnectionCount = validCount
@@ -3246,10 +3415,18 @@ export struct ConnectionPage {
   }
 
   async importPreparedBackup(): Promise<void> {
-    if (this.backupBusy || this.pendingImportPayload === undefined) {
+    if (this.backupBusy || this.savingConnection || this.pendingImportPayload === undefined) {
+      return
+    }
+    if (!this.savedConnectionsCurrent() || this.pendingImportVersion !== this.savedConnectionsVersion ||
+      this.pendingImportGroups !== RustDeskNapi.getOption('saved-connection-groups')) {
+      this.closeBackupDialogs()
+      await this.loadSavedConnections()
+      promptAction.showToast({ message: translate('账号或本地数据已变化，请重新预览', this.uiLanguage) })
       return
     }
     this.backupBusy = true
+    this.savingConnection = true
     try {
       let importedCount: number = this.importReplaceExisting ?
         await this.replaceConnectionsFromBackup(this.pendingImportPayload) :
@@ -3258,70 +3435,96 @@ export struct ConnectionPage {
       this.closeBackupDialogs()
       this.savedConnectionsVersion++
       this.nextPeerOnlineRefreshAt = 0
-      this.refreshSavedConnectionOnlineStates(true)
+      try { this.refreshSavedConnectionOnlineStates(true) } catch (_refreshError) {}
       promptAction.showToast({ message: translate(`已导入 ${importedCount} 个连接`, this.uiLanguage) })
     } catch (_error) {
       this.backupBusy = false
+      // The native commit may have succeeded even though readback failed.
+      // Drop the stale preview and require a clean reload before another write.
+      let stale = true
+      try {
+        stale = !this.savedConnectionsCurrent() ||
+          this.pendingImportGroups !== RustDeskNapi.getOption('saved-connection-groups')
+      } catch (_readError) {}
+      if (stale) {
+        this.closeBackupDialogs()
+        if (this.savedConnectionsLoadState === 'ready') this.savedConnectionsLoadState = 'failed'
+      }
+      try { RustDeskNapi.appendDiagnosticLog('saved-connection', 'import_failed_or_stale') } catch (_logError) {}
       promptAction.showToast({ message: translate('导入失败，请检查备份后重试', this.uiLanguage) })
+    } finally {
+      this.savingConnection = false
     }
   }
 
   async replaceConnectionsFromBackup(payload: ConnectionBackupPayload): Promise<number> {
-    let oldConnections: SavedConnectionInfo[] = this.cloneSavedConnections(this.savedConnections)
-    let imported: NormalizedImportData = this.normalizeImportedData(payload, [], [])
-    // Restoring an older backup must not turn an existing secure entry into a plaintext entry.
+    const imported = this.normalizeImportedData(payload, [], [])
+    const matched = new Set<string>()
     for (const item of imported.connections) {
-      const old = oldConnections.find((r: SavedConnectionInfo) => SavedConnectionEditing.sameEndpoint(r.remoteId, item.remoteId) &&
-        (r.serverScope === undefined || item.serverScope === undefined || r.serverScope === item.serverScope))
-      if (old && item.linkedDeviceId !== undefined && old.linkedDeviceId !== item.linkedDeviceId) throw new Error('关联设备 ID 与本机记录不同，请先核对连接')
-      if (old?.linkedDeviceId !== undefined) {
-        item.linkedDeviceId = old.linkedDeviceId
-        item.serverScope = item.serverScope ?? old.serverScope
+      const old = SavedConnectionEditing.restoreMatch(this.savedConnections, item.id, item.remoteId, item.serverScope)
+      if (this.savedConnections.some((row: SavedConnectionInfo) => row.id === item.id && row.id !== old?.id)) {
+        throw new Error('Conflicting local identity')
       }
+      if (!old) continue
+      if (matched.has(old.id) || old.serverScope === 'network-invalid' ||
+        (item.linkedDeviceId !== undefined && item.linkedDeviceId !== old.linkedDeviceId)) {
+        throw new Error('Conflicting linked device')
+      }
+      matched.add(old.id)
+      item.linkedDeviceId = old.linkedDeviceId
+      // A metadata-only backup must not clear a matched local password or
+      // transfer it to the server from which the backup was exported.
+      if (!payload.includesPasswords) {
+        item.password = old.password
+        item.serverScope = old.serverScope
+      }
+      // OS credentials never leave this device. Retain their local record ID
+      // only for the same verified server, endpoint and linked peer.
+      if (SavedConnectionEditing.sameNetwork(old.serverScope, item.serverScope ?? '')) item.id = old.id
     }
-    for (let item of oldConnections) {
-      await CredentialStore.remove(item.id)
-      await RemoteSecurityStore.remove(item.id)
-    }
-    for (let item of imported.connections) {
-      await CredentialStore.save(item.id, item.password)
-    }
-    this.connectionGroups = imported.groups
-    this.savedConnections = imported.connections
-    this.persistConnectionGroups()
-    this.persistSavedConnections(imported.connections)
+    await this.commitImportedConnections(imported)
     this.clearConnectionForm()
     return imported.connections.length
   }
 
   async mergeConnectionsFromBackup(payload: ConnectionBackupPayload): Promise<number> {
-    let existingConnections: SavedConnectionInfo[] = this.cloneSavedConnections(this.savedConnections)
-    let imported: NormalizedImportData = this.normalizeImportedData(payload,
-      this.cloneConnectionGroups(this.connectionGroups), existingConnections)
-    for (let item of imported.connections) {
-      let existing: SavedConnectionInfo | undefined = existingConnections.find(
-        (current: SavedConnectionInfo) => current.id === item.id)
-      if (existing === undefined || existing.password !== item.password) {
-        await CredentialStore.save(item.id, item.password)
-      }
+    const imported = this.normalizeImportedData(payload, this.connectionGroups, this.savedConnections)
+    await this.commitImportedConnections(imported)
+    return imported.importedCount
+  }
+
+  async commitImportedConnections(imported: NormalizedImportData): Promise<void> {
+    const generation = this.savedConnectionsLoadGeneration
+    const revision = this.savedConnectionsVersion
+    const rows = this.encodeSavedConnections(imported.connections)
+    const groups = JSON.stringify(imported.groups)
+    const aliases = await LocalConnectionImport.commit(this.cloneSavedConnections(this.savedConnections),
+      imported.connections, rows, groups, (): boolean => this.savedConnectionsCurrent() &&
+        generation === this.savedConnectionsLoadGeneration && revision === this.savedConnectionsVersion)
+    CloudSyncService.markLocalChanged()
+    if (generation !== this.savedConnectionsLoadGeneration ||
+      RustDeskNapi.getOption('saved-connections') !== rows || RustDeskNapi.getOption('saved-connection-groups') !== groups ||
+      RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION) !== aliases) {
+      await this.loadSavedConnections()
+      return
     }
+    this.savedConnectionsBaseline = rows
+    this.savedGroupsBaseline = groups
+    this.savedCredentialAliases = aliases
     this.connectionGroups = imported.groups
     this.savedConnections = imported.connections
-    this.persistConnectionGroups()
-    this.persistSavedConnections(imported.connections)
-    return imported.importedCount
   }
 
   normalizeImportedData(payload: ConnectionBackupPayload, baseGroups: SavedConnectionGroup[],
     baseConnections: SavedConnectionInfo[]): NormalizedImportData {
     let groups: SavedConnectionGroup[] = this.cloneConnectionGroups(baseGroups)
-    let groupIdMap: Record<string, string> = {}
+    const groupIdMap = new Map<string, string>()
     payload.groups.forEach((source: ConnectionBackupGroup) => {
       let name: string = source.name.trim().substring(0, 100)
       let sameName: SavedConnectionGroup | undefined = groups.find((group: SavedConnectionGroup) =>
         group.name.toLowerCase() === name.toLowerCase())
       if (sameName !== undefined) {
-        groupIdMap[source.id] = sameName.id
+        groupIdMap.set(source.id, sameName.id)
         return
       }
       let id: string = source.id.trim()
@@ -3329,40 +3532,48 @@ export struct ConnectionPage {
         id = `group-${Date.now()}-${groups.length}`
       }
       groups.push({ id: id, name: name, expanded: true })
-      groupIdMap[source.id] = id
+      groupIdMap.set(source.id, id)
     })
 
     let connections: SavedConnectionInfo[] = this.cloneSavedConnections(baseConnections)
+    // Match against the pre-import snapshot only. Separate records in the
+    // same backup may share an endpoint after a relay migration.
+    const localRows = connections.slice()
+    const sourceIds = new Set<string>()
+    const updated = new Set<string>()
     let importedCount: number = 0
     payload.connections.forEach((source: ConnectionBackupItem) => {
       let remoteId: string = this.normalizeRemoteId(source.remoteId)
-      if (remoteId.length <= 0) {
-        return
+      if (!remoteId || !CredentialStore.validConnectionId(source.id) || sourceIds.has(source.id)) {
+        throw new Error('Invalid import endpoint')
       }
+      sourceIds.add(source.id)
       const importedScope = SavedConnectionEditing.validScope(source.serverScope)
-      let existingIndex: number = connections.findIndex((item: SavedConnectionInfo) => item.remoteId === remoteId &&
-        (importedScope === undefined || SavedConnectionEditing.sameNetwork(item.serverScope, importedScope)))
-      let groupId: string = groupIdMap[source.groupId] ?? ''
+      if (importedScope === 'network-invalid') throw new Error('Invalid connection network')
+      const existing = SavedConnectionEditing.restoreMatch(localRows, source.id, remoteId, importedScope)
+      let groupId: string = groupIdMap.get(source.groupId) ?? ''
       let preset: string = this.normalizePerformancePreset(source.performancePreset)
       let name: string = source.name.trim().length > 0 ? source.name.trim().substring(0, 200) : remoteId
-      if (existingIndex >= 0) {
-        let existing: SavedConnectionInfo = connections[existingIndex]
+      if (existing) {
+        if (updated.has(existing.id) || existing.serverScope === 'network-invalid') throw new Error('Ambiguous import')
+        updated.add(existing.id)
         if (source.linkedDeviceId !== undefined && existing.linkedDeviceId !== source.linkedDeviceId) throw new Error('关联设备 ID 与本机记录不同，请先核对连接')
-        connections[existingIndex] = {
+        const importPassword = !existing.password && payload.includesPasswords && source.password.length > 0
+        connections[connections.indexOf(existing)] = {
           id: existing.id,
           name: name,
           remoteId: remoteId,
-          password: existing.password.length > 0 ? existing.password :
-            (payload.includesPasswords ? source.password : ''),
+          password: importPassword ? source.password : existing.password,
           performancePreset: preset,
           groupId: groupId,
-          serverScope: importedScope ?? existing.serverScope, linkedDeviceId: existing.linkedDeviceId ?? source.linkedDeviceId
+          serverScope: importPassword ? importedScope : existing.serverScope, linkedDeviceId: existing.linkedDeviceId
         }
       } else {
-        let id: string = source.id.trim()
+        let id: string = source.id
         if (id.length === 0 || connections.some((item: SavedConnectionInfo) => item.id === id)) {
           id = this.makeConnectionId(remoteId)
         }
+        updated.add(id)
         connections.push({
           id: id,
           name: name,
@@ -3388,6 +3599,7 @@ export struct ConnectionPage {
   }
 
   buildBackupPayload(includesPasswords: boolean): ConnectionBackupPayload {
+    if (!this.savedConnectionsCurrent()) throw new Error('Connections not loaded')
     let groups: ConnectionBackupGroup[] = []
     this.connectionGroups.forEach((group: SavedConnectionGroup) => {
       groups.push({ id: group.id, name: group.name })
@@ -3458,10 +3670,7 @@ export struct ConnectionPage {
     this.closeConnectionEditor()
     const generation = this.editingConnectionGeneration
     const scope = this.currentConnectionScope()
-    if (!SavedConnectionEditing.sameNetwork(item.serverScope, scope)) {
-      promptAction.showToast({ message: translate('此连接属于其他网络，请切换服务器后重试', this.uiLanguage) })
-      return
-    }
+    if (!this.ensureSavedNetwork(item, (bound: SavedConnectionInfo) => { this.editSavedConnection(bound) })) return
     this.editingConnectionId = item.id
     this.editingConnectionOriginal = this.cloneSavedConnections([item])[0]
     this.editingConnectionScope = scope
@@ -3533,70 +3742,106 @@ export struct ConnectionPage {
 
   async loadSavedConnections(): Promise<void> {
     const generation = ++this.savedConnectionsLoadGeneration
+    this.savedConnectionsLoadState = 'loading'
     const cloudRevision = this.savedConnectionsCloudRevision
     const parentOpId = CloudSyncService.getLastRestoreOperationId()
     CloudSyncService.recordUi('home_reload_start', { loadGeneration: generation, cloudRevision: cloudRevision, parentOpId: parentOpId })
-    let raw: string = RustDeskNapi.getOption('saved-connections')
-    if (raw.length <= 0) {
-      this.savedConnections = []
-      this.savedConnectionsVersion++
-      CloudSyncService.recordUi('home_reload_empty', { loadGeneration: generation, cloudRevision: cloudRevision,
-        parentOpId: parentOpId, connections: 0 })
-      return
-    }
     try {
-      let rows: Record<string, string>[] = JSON.parse(raw) as Record<string, string>[]
+      // A restore/import can change both lists. Never normalize a new list
+      // against the group membership from the previous snapshot.
+      this.loadConnectionGroups()
+      if (this.savedGroupsInvalid) throw new Error('Groups not loaded')
+      const raw = RustDeskNapi.getOption('saved-connections')
+      const aliases = RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION)
+      const current = (): boolean => generation === this.savedConnectionsLoadGeneration &&
+        this.savedGroupsBaseline === RustDeskNapi.getOption('saved-connection-groups') &&
+        raw === RustDeskNapi.getOption('saved-connections') && aliases === RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION)
+      const rows = JSON.parse(raw || '[]') as Record<string, string>[]
+      if (!Array.isArray(rows)) throw new Error('Invalid saved rows')
+      const ids = new Set<string>()
       let list: SavedConnectionInfo[] = []
       for (let row of rows) {
         let remoteId: string = this.normalizeRemoteId(row['remoteId'] ?? '')
-        if (remoteId.length > 0) {
-          let id: string = row['id'] ?? this.makeConnectionId(remoteId)
-          let savedPassword: string = await CredentialStore.load(id)
-          if (generation !== this.savedConnectionsLoadGeneration || raw !== RustDeskNapi.getOption('saved-connections')) {
-            CloudSyncService.recordUi('home_reload_stale', { loadGeneration: generation, cloudRevision: cloudRevision, parentOpId: parentOpId })
-            return
+        if (!remoteId) throw new Error('Invalid saved endpoint')
+        let id: string = row['id'] ?? this.makeConnectionId(remoteId)
+        if (!CredentialStore.validConnectionId(id) || ids.has(id)) throw new Error('Invalid saved identity')
+        ids.add(id)
+        let savedPassword: string = await CredentialStore.loadStrict(id)
+        if (generation !== this.savedConnectionsLoadGeneration) throw new Error('Stale list')
+        let legacyPassword: string = row['passwordEnc'] ?? row['password'] ?? ''
+        if (savedPassword.length === 0 && legacyPassword.length > 0) {
+          if (!current()) throw new Error('Stale list')
+          await CredentialStore.migrateInline(id, legacyPassword)
+          savedPassword = await CredentialStore.loadStrict(id)
+          if (!current() || savedPassword !== legacyPassword) {
+            RustDeskNapi.appendDiagnosticLog('saved-connection', 'legacy_credential=deferred')
+            throw new Error('Credential migration deferred')
           }
-          let legacyPassword: string = row['passwordEnc'] ?? row['password'] ?? ''
-          if (savedPassword.length === 0 && legacyPassword.length > 0) {
-            savedPassword = legacyPassword
-            await CredentialStore.save(id, legacyPassword)
-          }
-          list.push({
-            id: id,
-            name: row['name'] ?? '',
-            remoteId: remoteId,
-            password: savedPassword, linkedDeviceId: row['linkedDeviceId'],
-            performancePreset: PerformanceSettings.normalize(row['performancePreset'] ?? 'smooth'),
-            groupId: this.validGroupId(row['groupId'] ?? ''),
-            serverScope: row['serverScope'] !== undefined && /^network-v1-[0-9a-f]{16}$/.test(row['serverScope']) ? row['serverScope'] : undefined
-          })
         }
+        let scope = SavedConnectionEditing.validScope(row['serverScope'])
+        if (scope !== undefined && SavedConnectionEditing.legacyScope(scope)) {
+          const previous = RemoteSecurityStore.previousNetwork(RemoteSecurityStore.serverBinding(id), scope)
+          if (previous) scope = previous
+        }
+        list.push({
+          id: id,
+          name: row['name'] ?? '',
+          remoteId: remoteId,
+          password: savedPassword, linkedDeviceId: row['linkedDeviceId'],
+          performancePreset: PerformanceSettings.normalize(row['performancePreset'] ?? 'smooth'),
+          groupId: this.validGroupId(row['groupId'] ?? ''),
+          serverScope: scope
+        })
       }
-      if (generation !== this.savedConnectionsLoadGeneration || raw !== RustDeskNapi.getOption('saved-connections')) {
-        CloudSyncService.recordUi('home_reload_stale', { loadGeneration: generation, cloudRevision: cloudRevision, parentOpId: parentOpId })
-        return
-      }
+      if (!current()) throw new Error('Stale list')
+      this.savedCredentialAliases = aliases
+      if (raw.length > 0) this.persistSavedConnections(list, false, raw)
+      else this.savedConnectionsBaseline = ''
       this.savedConnections = this.cloneSavedConnections(list)
       this.savedConnectionsVersion++
-      this.persistSavedConnections(list, false)
-      CloudSyncService.recordUi('home_reload_complete', { loadGeneration: generation, cloudRevision: cloudRevision,
+      this.savedConnectionsLoadState = 'ready'
+      CloudSyncService.recordUi(raw.length > 0 ? 'home_reload_complete' : 'home_reload_empty', { loadGeneration: generation, cloudRevision: cloudRevision,
         parentOpId: parentOpId, connections: list.length })
-      RustDeskNapi.setOption('password', '')
-      this.nextPeerOnlineRefreshAt = 0
-      this.refreshSavedConnectionOnlineStates(true)
+      if (raw.length > 0 && RustDeskNapi.getOption('password')) RustDeskNapi.setOption('password', '')
     } catch (_e) {
-      if (generation !== this.savedConnectionsLoadGeneration || raw !== RustDeskNapi.getOption('saved-connections')) {
+      if (generation !== this.savedConnectionsLoadGeneration) {
         CloudSyncService.recordUi('home_reload_stale', { loadGeneration: generation, cloudRevision: cloudRevision, parentOpId: parentOpId })
         return
       }
       CloudSyncService.recordUi('home_reload_failed', { loadGeneration: generation, cloudRevision: cloudRevision,
         parentOpId: parentOpId }, _e as Object)
-      this.savedConnections = []
-      this.savedConnectionsVersion++
+      this.savedConnectionsLoadState = 'failed'
+      return
     }
+    this.nextPeerOnlineRefreshAt = 0
+    this.refreshSavedConnectionOnlineStates(true)
   }
 
-  persistSavedConnections(list: SavedConnectionInfo[], markChanged: boolean = true): void {
+  persistSavedConnections(list: SavedConnectionInfo[], markChanged: boolean = true, migrating?: string): void {
+    if (migrating === undefined && !this.savedConnectionsCurrent()) {
+      throw new ConnectionSaveConflict('连接列表尚未就绪，请刷新后重试')
+    }
+    const expected = migrating ?? this.savedConnectionsBaseline
+    const encoded = this.encodeSavedConnections(list)
+    if (encoded !== expected) {
+      const aliases = this.savedCredentialAliases
+      const groups = this.savedGroupsBaseline
+      const result = RustDeskNapi.commitCloudRestore(['saved-connections', CREDENTIAL_ALIASES_OPTION, 'saved-connection-groups'],
+        [expected, aliases, groups], [encoded, aliases, groups])
+      if (result !== 0 || RustDeskNapi.getOption('saved-connections') !== encoded) throw new Error('Connection readback failed')
+    }
+    this.savedConnectionsBaseline = encoded
+    if (markChanged) CloudSyncService.markLocalChanged()
+  }
+
+  savedConnectionsCurrent(): boolean {
+    return this.savedConnectionsLoadState === 'ready' && !this.savedGroupsInvalid &&
+      this.savedGroupsBaseline === RustDeskNapi.getOption('saved-connection-groups') &&
+      this.savedConnectionsBaseline === RustDeskNapi.getOption('saved-connections') &&
+      this.savedCredentialAliases === RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION)
+  }
+
+  encodeSavedConnections(list: SavedConnectionInfo[]): string {
     let rows: SavedConnectionRow[] = []
     list.forEach((item: SavedConnectionInfo) => {
       rows.push({
@@ -3609,10 +3854,7 @@ export struct ConnectionPage {
         serverScope: item.serverScope, linkedDeviceId: item.linkedDeviceId
       })
     })
-    RustDeskNapi.setOption('saved-connections', JSON.stringify(rows))
-    if (markChanged) {
-      CloudSyncService.markLocalChanged()
-    }
+    return JSON.stringify(rows)
   }
 
   refreshSavedConnectionOnlineStates(force: boolean = false): void {
@@ -3621,7 +3863,8 @@ export struct ConnectionPage {
     }
     let peerIds: string[] = []
     this.savedConnections.forEach((item: SavedConnectionInfo) => {
-      if (!this.isDirectPeerEndpoint(item.remoteId) && !peerIds.includes(item.remoteId)) {
+      if (this.peerStateScope && item.serverScope === this.peerStateScope &&
+        !this.isDirectPeerEndpoint(item.remoteId) && !peerIds.includes(item.remoteId)) {
         peerIds.push(item.remoteId)
       }
     })
@@ -3641,6 +3884,7 @@ export struct ConnectionPage {
     }
     let result: number = RustDeskNapi.queryPeerOnlineStates(peerIds, this.peerStateServer)
     if (result === 0) {
+      this.queryingScope = this.peerStateScope
       // Diagnostic only: do not delay the query for the platform network snapshot.
       ConnectionService.recordNetworkSnapshot('online_state').catch(() => {})
     }
@@ -3677,7 +3921,7 @@ export struct ConnectionPage {
     this.peerOnlineQueryInFlight = false
     try {
       let result: PeerOnlineResult = JSON.parse(raw) as PeerOnlineResult
-      if (result.server !== this.peerStateServer) {
+      if (result.server !== this.peerStateServer || this.queryingScope !== this.peerStateScope) {
         this.nextPeerOnlineRefreshAt = 0
         return
       }
@@ -3692,7 +3936,8 @@ export struct ConnectionPage {
       })
       result.peers.forEach((peer: PeerOnlineState) => {
         if (typeof peer.id === 'string' && !this.isDirectPeerEndpoint(peer.id) &&
-          this.savedConnections.some((item: SavedConnectionInfo) => item.remoteId === peer.id) &&
+          this.savedConnections.some((item: SavedConnectionInfo) => item.remoteId === peer.id &&
+            item.serverScope === this.peerStateScope) &&
           typeof peer.online === 'boolean') {
           states[peer.id] = peer.online ? PEER_STATE_ONLINE : PEER_STATE_OFFLINE
         }
@@ -3727,8 +3972,9 @@ export struct ConnectionPage {
       (endpoint.includes('.') && /^[\d.]+$/.test(endpoint))
   }
 
-  peerOnlineStateColor(remoteId: string): ResourceColor {
+  peerOnlineStateColor(remoteId: string, scope: string = ''): ResourceColor {
     if (!this.peerOnlineQueryEnabled) return this.isDarkMode ? '#697386' : '#A5ADBA'
+    if (scope !== this.peerStateScope) return RustDeskTheme.WARNING
     let state: number = this.isDirectPeerEndpoint(remoteId) ? PEER_STATE_UNKNOWN :
       (this.peerOnlineStates[remoteId] ?? PEER_STATE_CHECKING)
     if (state === PEER_STATE_ONLINE) {
@@ -3740,8 +3986,9 @@ export struct ConnectionPage {
     return RustDeskTheme.WARNING
   }
 
-  peerOnlineStateHint(remoteId: string): string {
+  peerOnlineStateHint(remoteId: string, scope: string = ''): string {
     if (!this.peerOnlineQueryEnabled) return '在线查询已关闭，仍可尝试连接'
+    if (scope !== this.peerStateScope) return '待确认'
     if (this.isDirectPeerEndpoint(remoteId)) return '直连地址 · 状态未知，请尝试连接'
     const state: number = this.peerOnlineStates[remoteId] ?? PEER_STATE_CHECKING
     if (state === PEER_STATE_ONLINE) return '在线'
@@ -3771,16 +4018,138 @@ export struct ConnectionPage {
     })
   }
 
-  connectSavedConnection(item: SavedConnectionInfo): void {
+  offerSavedChoices(matches: SavedConnectionInfo[], action: string): void {
+    this.savedChoiceRevision = this.savedConnectionsVersion
+    this.savedChoiceScope = this.currentConnectionScope()
+    this.savedChoiceAction = action
+    this.savedChoices = matches.map((item: SavedConnectionInfo, index: number): SavedConnectionChoice => {
+      const group = item.groupId ? this.groupNameForId(item.groupId) : translate('未分组', this.uiLanguage)
+      const route = item.linkedDeviceId ? item.remoteId + ' → ' + item.linkedDeviceId : item.remoteId
+      const pending = SavedConnectionEditing.legacyScope(item.serverScope) ? ' · ' + translate('待确认', this.uiLanguage) : ''
+      return { id: item.id, label: (index + 1).toString() + '. ' + (item.name || item.remoteId),
+        detail: group + ' · ' + route + pending }
+    })
+  }
+
+  chooseSavedConnection(id: string): void {
+    if (!this.savedChoices.some((choice: SavedConnectionChoice) => choice.id === id)) return
+    this.savedChoices = []
+    const item = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === id)
+    if (!item || !this.savePageActive || this.savingConnection || !this.savedConnectionsCurrent() ||
+      this.savedChoiceRevision !== this.savedConnectionsVersion || this.savedChoiceScope !== this.currentConnectionScope() ||
+      !SavedConnectionEditing.sameEndpoint(item.remoteId, this.remoteId)) {
+      promptAction.showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
+      return
+    }
+    if (this.savedChoiceAction === 'save') this.showDuplicateConnection(item)
+    else this.connectQuickChoice(item, this.savedChoiceAction === 'files')
+  }
+
+  connectQuickChoice(item: SavedConnectionInfo, fileOnly: boolean): void {
+    const send = (selected: SavedConnectionInfo): void => {
+      if (!SavedConnectionEditing.sameEndpoint(selected.remoteId, this.remoteId)) return
+      const request = this.requestForSavedConnection(selected)
+      if (this.passwordEditMode !== 'keep' || this.password.trim().length > 0) {
+        request.draft.passwordMode = this.passwordEditMode
+        request.draft.password = this.passwordEditMode === 'clear' ? '' : this.password.trim()
+      }
+      this.onConnect(fileOnly, request)
+    }
+    if (this.ensureSavedNetwork(item, send)) send(item)
+  }
+
+  quickEndpointReady(fileOnly: boolean): boolean {
+    const peer = this.normalizeRemoteId(this.remoteId)
+    const matches = SavedConnectionEditing.candidates(this.savedConnections, peer, this.currentConnectionScope())
+    if (matches.length > 1) {
+      this.offerSavedChoices(matches, fileOnly ? 'files' : 'connect')
+      return false
+    }
+    if (matches.length === 1 && SavedConnectionEditing.legacyScope(matches[0].serverScope)) {
+      this.connectQuickChoice(matches[0], fileOnly)
+      return false
+    }
+    // Do not turn a linked address into an unverified IP request on a different server.
+    if (!matches.length && this.savedConnections.some((entry: SavedConnectionInfo) =>
+      entry.linkedDeviceId !== undefined && SavedConnectionEditing.sameEndpoint(entry.remoteId, peer))) {
+      promptAction.showToast({ message: translate('此连接属于其他网络，请切换服务器后重试', this.uiLanguage) })
+      return false
+    }
+    return true
+  }
+
+  ensureSavedNetwork(item: SavedConnectionInfo, ready: (entry: SavedConnectionInfo) => void,
+    separate: boolean = false): boolean {
+    if (!this.savedConnectionsCurrent()) return false
+    const scope = this.currentConnectionScope()
+    if (SavedConnectionEditing.sameNetwork(item.serverScope, scope)) return true
+    if (!SavedConnectionEditing.legacyScope(item.serverScope) ||
+      (RemoteSecurityStore.serverBinding(item.id) && !RemoteSecurityStore.isCurrentServer(item.id))) {
+      RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=blocked phase=select')
+      promptAction.showToast({ message: translate('此连接属于其他网络，请切换服务器后重试', this.uiLanguage) })
+      return false
+    }
+    const baseline = RustDeskNapi.getOption('saved-connections')
+    const version = this.savedConnectionsVersion
+    const configVersion = this.serverConfigVersion
+    const server = RustDeskNapi.getOption('custom-rendezvous-server').trim() || translate('公共网络', this.uiLanguage)
+    RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_confirmation')
+    this.getUIContext().showAlertDialog({
+      title: translate(separate ? '保留两条独立连接' : '确认旧连接的服务器', this.uiLanguage),
+      message: item.remoteId + ' → ' + server + '\n' +
+        translate(separate ? '当前网络已有同地址的连接。确认后两条记录分别保留，每次快捷连接时需要选择。' :
+          '旧版未记录完整的服务器身份。仅在确认 ID 服务器和公钥未更换时，才绑定此连接并使用已保存的密码。取消将保留原记录。', this.uiLanguage),
+      primaryButton: { value: translate('取消', this.uiLanguage), action: () => {} },
+      secondaryButton: { value: translate('确认绑定', this.uiLanguage), action: () => {
+        try {
+          if (!this.savePageActive || this.savingConnection || this.preparingAccount ||
+            configVersion !== this.serverConfigVersion || version !== this.savedConnectionsVersion ||
+            scope !== this.currentConnectionScope() || baseline !== RustDeskNapi.getOption('saved-connections')) {
+            throw new Error('stale')
+          }
+          const rows = JSON.parse(baseline) as SavedConnectionRow[]
+          const matches = rows.filter((row: SavedConnectionRow) => row.id === item.id)
+          if (matches.length !== 1 || matches[0].serverScope !== item.serverScope ||
+            matches[0].remoteId !== item.remoteId || matches[0].linkedDeviceId !== item.linkedDeviceId) throw new Error('changed')
+          if (!separate && this.findDuplicateConnection(item.remoteId, scope, item.id)) {
+            this.ensureSavedNetwork(item, ready, true)
+            return
+          }
+          const list = this.cloneSavedConnections(this.savedConnections)
+          const bound = list.find((entry: SavedConnectionInfo) => entry.id === item.id)
+          if (!bound || bound.serverScope !== item.serverScope) throw new Error('removed')
+          bound.serverScope = scope
+          this.persistSavedConnections(list, false)
+          this.savedConnections = list
+          this.savedConnectionsVersion++
+          this.nextPeerOnlineRefreshAt = 0
+          CloudSyncService.markLocalChanged()
+          RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_bound')
+          ready(bound)
+        } catch (_error) {
+          RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_aborted')
+          promptAction.showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
+        }
+      } }
+    })
+    return false
+  }
+
+  connectSavedConnection(item: SavedConnectionInfo, fileOnly: boolean = false): void {
     const current = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === item.id && entry.remoteId === item.remoteId)
-    if (current !== undefined) this.onConnect(false, this.requestForSavedConnection(current))
+    if (current !== undefined && this.ensureSavedNetwork(current,
+      (bound: SavedConnectionInfo) => { this.connectSavedConnection(bound, fileOnly) })) {
+      this.onConnect(fileOnly, this.requestForSavedConnection(current))
+    }
   }
 
   savedConnectionForPassword(): SavedConnectionInfo | undefined {
+    if (!this.savedConnectionsCurrent()) return undefined
     const peerId: string = this.normalizeRemoteId(this.remoteId)
-    return this.savedConnections.find((item: SavedConnectionInfo) =>
-      SavedConnectionEditing.sameEndpoint(item.remoteId, peerId) &&
-      SavedConnectionEditing.sameNetwork(item.serverScope, this.currentConnectionScope()))
+    const scope = this.currentConnectionScope()
+    const matches = SavedConnectionEditing.candidates(this.savedConnections, peerId, scope)
+    return matches.length === 1 && SavedConnectionEditing.sameNetwork(matches[0].serverScope, scope) ?
+      matches[0] : undefined
   }
 
   hasSavedConnectionPassword(): boolean {
@@ -3863,7 +4232,13 @@ export struct ConnectionPage {
   }
 
   async saveCurrentConnection(): Promise<boolean> {
+    if (!this.savedConnectionsCurrent()) throw new ConnectionSaveConflict('连接列表尚未就绪，请刷新后重试')
     const draft = this.requestForCurrentForm().draft
+    const matches = SavedConnectionEditing.candidates(this.savedConnections, draft.remoteId, this.currentConnectionScope())
+    if (matches.length > 1) {
+      this.offerSavedChoices(matches, 'save')
+      return false
+    }
     const duplicate = this.findDuplicateConnection(draft.remoteId, this.currentConnectionScope())
     if (duplicate !== undefined) {
       this.showDuplicateConnection(duplicate)
@@ -3885,7 +4260,7 @@ export struct ConnectionPage {
 
   currentConnectionScope(): string {
     return SavedConnectionEditing.network(RustDeskNapi.getOption('custom-rendezvous-server'),
-      RustDeskNapi.getOption('relay-server'))
+      RustDeskNapi.getOption('key'))
   }
 
   connectionFormSignature(): string {
@@ -3896,6 +4271,7 @@ export struct ConnectionPage {
   }
 
   onRemoteIdChanged(value: string): void {
+    this.savedChoices = []
     const normalized = this.normalizeRemoteId(value)
     if (!SavedConnectionEditing.sameEndpoint(normalized, this.remoteId)) {
       if (this.lastSavedHomepageId.length > 0 && this.remoteId === this.lastSavedHomepageId) this.connectionName = ''
@@ -3915,9 +4291,13 @@ export struct ConnectionPage {
   }
 
   findDuplicateConnection(remoteId: string, scope: string, excludedId: string = ''): SavedConnectionInfo | undefined {
-    return this.savedConnections.find((entry: SavedConnectionInfo) => entry.id !== excludedId &&
+    const exact = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id !== excludedId &&
+      SavedConnectionEditing.sameNetwork(entry.serverScope, scope) &&
+      SavedConnectionEditing.sameEndpoint(entry.remoteId, remoteId))
+    if (exact || excludedId.length > 0) return exact
+    return this.savedConnections.find((entry: SavedConnectionInfo) => SavedConnectionEditing.legacyScope(entry.serverScope) &&
       SavedConnectionEditing.sameEndpoint(entry.remoteId, remoteId) &&
-      SavedConnectionEditing.sameNetwork(entry.serverScope, scope))
+      (!RemoteSecurityStore.serverBinding(entry.id) || RemoteSecurityStore.isCurrentServer(entry.id)))
   }
 
   showDuplicateConnection(item: SavedConnectionInfo): void {
@@ -3947,7 +4327,7 @@ export struct ConnectionPage {
 
   requestForSavedConnection(item: SavedConnectionInfo): SavedConnectionRequest {
     const options = RemoteSecurityStore.options(item.id)
-    return { savedId: item.id, serverScope: item.serverScope ?? this.currentConnectionScope(), draft: {
+    return { savedId: item.id, serverScope: item.serverScope ?? '', draft: {
       linkedDeviceId: item.linkedDeviceId, remoteId: item.remoteId, name: item.name, groupId: item.groupId, performancePreset: item.performancePreset,
       password: item.password, passwordMode: 'keep', lockAfterDisconnect: options.lockAfterDisconnect,
       privacyMode: options.privacyMode, autoUnlock: options.autoUnlock, osPassword: '', clearOsPassword: false,
@@ -3958,6 +4338,7 @@ export struct ConnectionPage {
   async saveConnectionDraft(draft: SavedConnectionDraft, originalId: string = '', action: string = 'new',
     expected: SavedConnectionInfo | undefined = undefined, scope: string = this.currentConnectionScope(),
     expectedEditorGeneration: number = -1): Promise<void> {
+    if (!this.savedConnectionsCurrent()) throw new ConnectionSaveConflict('连接列表尚未就绪，请刷新后重试')
     const peerId = SavedConnectionEditing.endpoint(draft.remoteId)
     if (draft.linkedDeviceId !== undefined && (!SavedConnectionEditing.addressEntry(peerId) ||
       !SavedConnectionEditing.validDeviceId(draft.linkedDeviceId))) throw new ConnectionSaveConflict('关联设备 ID 无效，请修改连接')
@@ -3974,7 +4355,7 @@ export struct ConnectionPage {
     const identityChanged = original !== undefined && !SavedConnectionEditing.sameEndpoint(original.remoteId, peerId)
     if (action === 'update' && identityChanged) throw new ConnectionSaveConflict('远端 ID 已改变，请另存为新连接')
     const keepOriginal = original !== undefined && (action === 'update' || action === 'replace')
-    if (this.findDuplicateConnection(peerId, scope, keepOriginal ? originalId : '') !== undefined) {
+    if ((!keepOriginal || identityChanged) && this.findDuplicateConnection(peerId, scope) !== undefined) {
       throw new ConnectionSaveConflict('此连接已保存，请从列表修改已有连接')
     }
     if (draft.passwordMode === 'replace' && draft.password.trim().length === 0) {
@@ -3989,13 +4370,13 @@ export struct ConnectionPage {
     const baseline = RustDeskNapi.getOption('saved-connections')
     const editorGeneration = expectedEditorGeneration >= 0 ? expectedEditorGeneration : this.editingConnectionGeneration
     const check = (): void => {
-      if (scope !== this.currentConnectionScope() || baseline !== RustDeskNapi.getOption('saved-connections') ||
+      if (!this.savedConnectionsCurrent() || scope !== this.currentConnectionScope() || baseline !== RustDeskNapi.getOption('saved-connections') ||
         ((originalId.length > 0 || expectedEditorGeneration >= 0) && editorGeneration !== this.editingConnectionGeneration)) {
         throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
       }
     }
     check()
-    const oldPassword = await CredentialStore.load(targetId)
+    const oldPassword = await CredentialStore.loadStrict(targetId)
     const oldOsPassword = await RemoteSecurityStore.loadOsPassword(targetId)
     const oldOptions = RemoteSecurityStore.options(targetId)
     const oldBinding = RemoteSecurityStore.serverBinding(targetId)
@@ -4011,13 +4392,12 @@ export struct ConnectionPage {
     let wrotePassword = false
     let wroteOsPassword = false
     let wroteOptions = false
-    let wroteRows = false
-    let expectedRows = ''
+    const aliasesBefore = this.savedCredentialAliases
     try {
       if (oldPassword !== password) {
         wrotePassword = true
         await CredentialStore.save(targetId, password)
-        if (await CredentialStore.load(targetId) !== password) throw new Error('Credential verification failed')
+        if (await CredentialStore.loadStrict(targetId) !== password) throw new Error('Credential verification failed')
       }
       check()
       const clearOsPassword = draft.clearOsPassword || (identityChanged && draft.osPassword.length === 0)
@@ -4039,27 +4419,21 @@ export struct ConnectionPage {
       let list = this.cloneSavedConnections(this.savedConnections)
       if (keepOriginal) list = list.map((entry: SavedConnectionInfo) => entry.id === targetId ? next : entry)
       else list.unshift(next)
-      // Read back the same serialized rows before declaring success or scheduling cloud sync.
-      const rows: SavedConnectionRow[] = list.map((entry: SavedConnectionInfo): SavedConnectionRow => {
-        return { id: entry.id, name: entry.name, remoteId: entry.remoteId, credentialAlias: entry.id,
-          performancePreset: entry.performancePreset, groupId: entry.groupId, serverScope: entry.serverScope, linkedDeviceId: entry.linkedDeviceId }
-      })
-      expectedRows = JSON.stringify(rows)
-      wroteRows = true
       this.persistSavedConnections(list, false)
-      if (RustDeskNapi.getOption('saved-connections') !== expectedRows) throw new Error('Connection readback failed')
       this.savedConnections = list
       this.savedConnectionsVersion++
       CloudSyncService.markLocalChanged()
     } catch (error) {
-      // Roll back only values still owned by this attempt, never a newer cloud/editor write.
-      if (wroteRows && RustDeskNapi.getOption('saved-connections') === expectedRows) RustDeskNapi.setOption('saved-connections', baseline)
+      // The native row commit is atomic. A stale writer must not roll back
+      // another restore's rows or write its cached password to a new alias.
+      if (aliasesBefore !== RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION)) throw error as Error
       const actualPassword = await CredentialStore.load(targetId)
-      if (wrotePassword && (actualPassword === password ||
+      if (wrotePassword && aliasesBefore === RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION) && (actualPassword === password ||
         (actualPassword.length === 0 && baseline === RustDeskNapi.getOption('saved-connections')))) {
         await CredentialStore.save(targetId, oldPassword)
       }
       const actualOsPassword = await RemoteSecurityStore.loadOsPassword(targetId)
+      if (aliasesBefore !== RustDeskNapi.getOption(CREDENTIAL_ALIASES_OPTION)) throw error as Error
       if (wroteOsPassword && (actualOsPassword === (draft.osPassword || '') ||
         (actualOsPassword.length === 0 && baseline === RustDeskNapi.getOption('saved-connections')))) {
         await RemoteSecurityStore.saveOsPassword(targetId, oldOsPassword)
@@ -4075,12 +4449,20 @@ export struct ConnectionPage {
   }
 
   async deleteSavedConnection(id: string): Promise<void> {
+    if (this.savingConnection || !this.savedConnectionsCurrent()) return
     let list: SavedConnectionInfo[] = []
     this.savedConnections.forEach((item: SavedConnectionInfo) => {
       if (item.id !== id) {
         list.push(item)
       }
     })
+    if (list.length === this.savedConnections.length) return
+    try {
+      this.persistSavedConnections(list)
+    } catch (_error) {
+      promptAction.showToast({ message: translate('保存失败，请重试', this.uiLanguage) })
+      return
+    }
     this.savedConnections = this.cloneSavedConnections(list)
     this.savedConnectionsVersion++
     if (this.selectedConnectionId === id) {
@@ -4088,7 +4470,6 @@ export struct ConnectionPage {
     }
     await CredentialStore.remove(id)
     await RemoteSecurityStore.remove(id)
-    this.persistSavedConnections(list)
     this.nextPeerOnlineRefreshAt = 0
     this.refreshSavedConnectionOnlineStates(true)
   }
@@ -4112,7 +4493,9 @@ export struct ConnectionPage {
   }
 
   makeConnectionId(remoteId: string): string {
-    return `${remoteId}-${util.generateRandomUUID(true)}`
+    const uuid = util.generateRandomUUID(true)
+    const id = `${remoteId}-${uuid}`
+    return CredentialStore.validConnectionId(id) ? id : `peer-${uuid}`
   }
 
   normalizeRemoteId(remoteId: string): string {

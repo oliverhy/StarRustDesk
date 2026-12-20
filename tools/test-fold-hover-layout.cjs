@@ -17,13 +17,16 @@ assert.equal(foldHoverLayout(690, 658, { x: 330, y: 0, width: 18, height: 658 })
 assert.equal(foldHoverLayout(690, 280, { x: 0, y: 155, width: 690, height: 12 }), undefined);
 assert.equal(foldHoverLayout(690, 658, { x: 100, y: 301, width: 720, height: 12 }), undefined);
 assert.equal(foldHoverLayout(690, 658, { x: 0, y: NaN, width: 690, height: 12 }), undefined);
-assert(isFoldHoverPosture(true, true, [91], false));
-assert(isFoldHoverPosture(true, true, [], false));
-assert(isFoldHoverPosture(true, true, [114], true));
-assert(!isFoldHoverPosture(true, true, [114], false));
-assert(!isFoldHoverPosture(true, true, [90, 90], false));
-assert(!isFoldHoverPosture(false, true, [90], true));
-assert(!isFoldHoverPosture(true, false, [90], true));
+for (const angle of [1, 45, 75, 90, 110, 120, 124.9]) {
+  assert(isFoldHoverPosture(true, true, [angle]), 'enter at ' + angle);
+}
+for (const angle of [-1, 0, 125, 125.1, 135, 180, NaN, Infinity]) {
+  assert(!isFoldHoverPosture(true, true, [angle]), 'do not split at ' + angle);
+}
+assert(isFoldHoverPosture(true, true, []));
+assert(!isFoldHoverPosture(true, true, [120, 120]));
+assert(!isFoldHoverPosture(false, true, [120]));
+assert(!isFoldHoverPosture(true, false, [120]));
 assert.equal(manualSplitKeyboardLayout(360, 740, 450).top, 290);
 assert.equal(manualSplitKeyboardLayout(690, 658, 100, layout).lowerStart, 317);
 assert.equal(manualSplitKeyboardLayout(210, 740, 0), undefined);
@@ -43,6 +46,9 @@ let avoidMode = '';
 let localPreference = '';
 const TouchType = { Down: 0, Up: 1, Move: 2, Cancel: 3 };
 const sandbox = { TouchType, ConnectionStatus: { CONNECTED: 1 }, VIRTUAL_MODIFIER_CTRL: 17,
+  isFoldHoverPosture,
+  display: { FoldStatus: { FOLD_STATUS_HALF_FOLDED: 1 }, getFoldStatus: () => 1,
+    FoldDisplayMode: { FOLD_DISPLAY_MODE_FULL: 1 }, getFoldDisplayMode: () => 1 },
   manualSplitKeyboardLayout, MANUAL_SPLIT_KEYBOARD_OPTION, KeyboardAvoidMode: { NONE: 'none' },
   Date: { now: () => now },
   setTimeout: (callback, delay) => { timers.set(++nextTimer, callback); dueAt.set(nextTimer, now + delay); return nextTimer; },
@@ -57,7 +63,7 @@ const functions = ['applyFoldHoverLayout', 'releaseFoldHoverInputs', 'releaseFol
   'finishFoldPadGesture', 'clearFoldPadTap', 'canClickFoldPad', 'flushFoldPadTap', 'tapFoldPad', 'beginFoldPadContact',
   'canUseManualSplitKeyboard', 'getSplitInputPageHeight', 'readManualSplitKeyboardLayout', 'toggleManualSplitKeyboard',
   'closeManualSplitKeyboard',
-  'refreshFoldHoverLayout'];
+  'readFoldHoverLayout', 'refreshFoldHoverLayout'];
 const constants = page.match(/^const FOLD_PAD_[A-Z_]+: number = \d+;/gm).join('\n');
 vm.runInNewContext(ts.transpile(constants + '\nclass FoldPage {' + functions.map(method).join('\n') +
   '} globalThis.FoldPage = FoldPage;'), sandbox);
@@ -66,7 +72,7 @@ const p = Object.assign(new sandbox.FoldPage(), {
   foldPadButtonTouchId: -1, foldPadTapTimer: -1,
   remoteSplitInputMode: 'none', remotePageVisible: true, foldHoverTimer: -1, pageWidth: 690, pageHeight: 658,
   keyboardLayoutHeight: 0, controlMenuKeyboardInset: 0, isHandheldDevice: () => true,
-  readFoldHoverLayout: () => undefined, readHorizontalFoldLayout: () => undefined, setControlMenu() {},
+  foldHoverListening: true, foldAngles: [90], readHorizontalFoldLayout: () => layout, setControlMenu() {},
   getUIContext: () => ({ setKeyboardAvoidMode: mode => { avoidMode = mode; } }),
   openRemoteKeyboard() { imeOpenRequests++; this.showKeyboardPanel = true; },
   zoomScale: 1, connectionStatus: 1, lastAbsX: 30, lastAbsY: 20, updatePointerFromDelta() {},
@@ -112,7 +118,32 @@ const pair = () => {
   advance(35);
   p.handleFoldPadTouch(e('Down', [a, b], [b]));
 };
-p.applyFoldHoverLayout(layout);
+function foldTo(angle) {
+  p.foldAngles = [angle];
+  p.refreshFoldHoverLayout();
+}
+foldTo(125);
+advance(500);
+assert.equal(p.remoteSplitInputMode, 'none', '125 degrees is excluded');
+foldTo(124.9);
+advance(299);
+assert.equal(p.remoteSplitInputMode, 'none');
+foldTo(125);
+advance(300);
+assert.equal(p.remoteSplitInputMode, 'none', 'returning to 125 cancels pending entry');
+foldTo(90);
+advance(300);
+assert.equal(p.remoteSplitInputMode, 'hover');
+assert.equal(p.foldHoverTop, layout.top);
+assert.equal(p.foldHoverLowerStart, layout.lowerStart);
+foldTo(45);
+assert.equal(p.remoteSplitInputMode, 'hover', 'a smaller angle keeps the keyboard open');
+foldTo(125);
+assert.equal(p.remoteSplitInputMode, 'none', 'exit at the same threshold');
+assert.equal(p.connectionStatus, 1);
+foldTo(124.9);
+advance(300);
+assert.equal(p.remoteSplitInputMode, 'hover', 're-enter just below 125');
 p.handleFoldHoverKey('A');
 p.handleFoldHoverKey('Ctrl');
 p.handleFoldHoverKey('C');
@@ -190,10 +221,11 @@ p.handleFoldPadButton(2, e('Up', [], [a]));
 assert.deepEqual(events.splice(0), [0, 3, 4]);
 p.setFoldHoverPadOpen(true);
 p.handleFoldPadButton(2, e('Down', [a]));
-p.applyFoldHoverLayout(undefined);
+foldTo(180);
 assert.deepEqual(events.splice(0), [0, 3, 4]);
 assert.equal(p.foldHoverTop, 0);
 assert.equal(p.connectionStatus, 1);
+p.readHorizontalFoldLayout = () => undefined;
 p.toggleManualSplitKeyboard();
 assert.equal(p.remoteSplitInputMode, 'manual');
 assert.equal(p.foldHoverTop, 329);
@@ -210,17 +242,16 @@ p.handleFoldPadTouch(e('Down', [a]));
 p.handleFoldPadTouch(e('Up', [], [a]));
 advance(260);
 assert.deepEqual(events.splice(0), [0, 1, 2], 'manual lower pane is an exposed touchpad');
-p.readFoldHoverLayout = () => layout;
-p.refreshFoldHoverLayout();
+p.readHorizontalFoldLayout = () => layout;
+foldTo(120);
 assert.equal(p.remoteSplitInputMode, 'manual', 'do not switch before the posture stabilizes');
-const callback = timers.get(p.foldHoverTimer);
-timers.delete(p.foldHoverTimer); callback();
+advance(300);
 assert.equal(p.remoteSplitInputMode, 'hover', 'stable physical posture wins');
 p.toggleManualSplitKeyboard();
 assert.equal(localPreference, '1', 'automatic hover cannot change the manual preference');
-p.readFoldHoverLayout = () => undefined;
-p.refreshFoldHoverLayout();
+foldTo(125);
 assert.equal(p.remoteSplitInputMode, 'manual');
+p.readHorizontalFoldLayout = () => undefined;
 assert.equal(imeOpenRequests, 1);
 p.closeManualSplitKeyboard();
 assert.equal(p.remoteSplitInputMode, 'none');

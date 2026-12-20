@@ -59,6 +59,7 @@ console.log('Generated', keys.length, 'translations and', inventory.templates.le
 const resourceFile = path.join(root, 'entry/src/main/resources/base/element/string.json');
 const resources = JSON.parse(fs.readFileSync(resourceFile, 'utf8'));
 const resourceChinese = {
+  permission_pc_clipboard_reason: '在前台远控窗口同步您复制的文字。仅在您开启文件剪贴板并主动粘贴时读取所选文件。',
   permission_voice_call_reason: '用于您主动发起并经远端接听的语音通话；通话期间可在后台继续采集，挂断或后台任务被系统停止后结束采集',
   module_desc: '芝麻远控 - 远程桌面客户端', EntryAbility_desc: '远程桌面应用',
   permission_microphone_reason: '用于您主动发起并经远端接听的语音通话',

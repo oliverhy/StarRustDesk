@@ -1,6 +1,10 @@
 {
   "string": [
     {
+      "name": "permission_pc_clipboard_reason",
+      "value": "Sync copied text while the remote window is active. Selected files are read only when file clipboard is enabled and you request a paste."
+    },
+    {
       "name": "permission_voice_call_reason",
       "value": "Used for voice calls you initiate and the remote user accepts. Capture may continue in the background during the call, and stops when you hang up or the system stops the background task."
     },

@@ -5,21 +5,35 @@ const root=path.resolve(__dirname,'..');
 const read=p=>fs.readFileSync(path.join(root,p),'utf8').replace(/\r/g,'');
 const source=read('entry/src/main/ets/pages/ConnectionPage.ets');
 const editor=read('entry/src/main/ets/widget/SavedConnectionEditorDialog.ets');
-const model=read('entry/src/main/ets/model/SavedConnectionEditing.ets').replace(/export /g,'');
+const model=read('entry/src/main/ets/model/SavedConnectionEditing.ets').replace(/^import .*$/gm,'').replace(/export /g,'');
+const cryptoFramework={createMd(name) {
+  const md=require('node:crypto').createHash(name);
+  return { updateSync:({data})=>md.update(data), digestSync:()=>({data:md.digest()}) };
+}};
+const publicScope='network-v2-'+require('node:crypto').createHash('sha256').update(JSON.stringify(['network-v2','',''])).digest('hex');
 function method(s,name){const start=s.search(new RegExp(`\\n  (?:private )?(?:async )?${name}\\(`));assert(start>=0,name);return s.slice(start,s.indexOf('\n  }',start)+4);}
 const names=['saveCurrentConnection','currentConnectionScope','findDuplicateConnection','showDuplicateConnection',
+  'offerSavedChoices','chooseSavedConnection','quickEndpointReady','connectQuickChoice','groupNameForId',
   'requestForCurrentForm','requestForSavedConnection','saveConnectionDraft','cloneSavedConnections','persistSavedConnections',
-  'savedConnectionForPassword','hasSavedConnectionPassword','connectionPasswordForUse','connectSavedConnection',
+  'encodeSavedConnections','savedConnectionsCurrent','loadConnectionGroups','cloneConnectionGroups',
+  'savedConnectionForPassword','hasSavedConnectionPassword','connectionPasswordForUse','connectSavedConnection','ensureSavedNetwork',
   'clearConnectionForm','normalizeRemoteId','rememberVerifiedConnectionPassword','saveEditedConnection','readEditorGameMode','onRemoteIdChanged','closeConnectionEditor','openNewSavedConnection','connectionFormSignature','loadSavedConnections'];
 function compile(s,ctx){const out=ts.transpileModule(s,{compilerOptions:{target:ts.ScriptTarget.ES2021},reportDiagnostics:true});assert.equal(out.diagnostics.length,0);vm.runInContext(out.outputText,ctx);}
-const row=(id,remoteId,name='Office',password='old-secret')=>({id,remoteId,name,password,performancePreset:'smooth',groupId:'work'});
+const row=(id,remoteId,name='Office',password='old-secret')=>({id,remoteId,name,password,performancePreset:'smooth',groupId:'work',serverScope:publicScope});
 function fixture(rows=[]){
   const options=new Map(),secrets=new Map(),osSecrets=new Map(),security=new Map(),bindings=new Map(),logs=[],gamePrefs=new Map();
   let dirty=0, dialog, failRows=false, failSecret=false, failOs=false, pause;
   for(const r of rows)if(r.password)secrets.set(r.id,r.password);
   const context=vm.createContext({
+    cryptoFramework,util:{TextEncoder:class { encodeInto(value){return new TextEncoder().encode(value);} }},
     RemotePeerPreferences:class { constructor(server,peer){this.key=`${server || ''}:${peer}`;} get(){return gamePrefs.get(this.key)||'';} set(_key,value){gamePrefs.set(this.key,value);return true;} flush(){return true;} dispose(){} },
-    RustDeskNapi:{getOption:k=>options.get(k)||'',setOption:(k,v)=>{if(k==='saved-connections'&&failRows)return -1;options.set(k,v);return 0;},appendDiagnosticLog:(...a)=>logs.push(a)},
+    CREDENTIAL_ALIASES_OPTION:'credential-aliases-v1',
+    RustDeskNapi:{getOption:k=>options.get(k)||'',setOption:(k,v)=>{if(k==='saved-connections'&&failRows)return -1;options.set(k,v);return 0;},appendDiagnosticLog:(...a)=>logs.push(a),
+      commitCloudRestore:(keys,before,after)=>{
+        if(failRows)return -2;
+        if(keys.some((k,i)=>(options.get(k)||'')!==before[i]))return -3;
+        keys.forEach((k,i)=>options.set(k,after[i]));return 0;
+      }},
     CredentialStore:{load:async id=>secrets.get(id)||'',save:async(id,p)=>{if(pause)await pause;if(failSecret){failSecret=false;secrets.delete(id);return;}if(p)secrets.set(id,p);else secrets.delete(id);}},
     RemoteSecurityStore:{options:id=>security.get(id)||{lockAfterDisconnect:false,privacyMode:false,autoUnlock:false},
       saveOptions:(id,o)=>security.set(id,o),loadOsPassword:async id=>osSecrets.get(id)||'',
@@ -30,11 +44,21 @@ function fixture(rows=[]){
     promptAction:{showToast:()=>{}},Date,Math
   });
   compile(model+`\nclass ConnectionSaveConflict extends Error {}\nclass Page {${names.map(n=>method(source,n)).join('\n')}} globalThis.Page=Page; globalThis.Editing=SavedConnectionEditing;`,context);
-  const p=Object.assign(new context.Page(),{savedConnections:rows.map(r=>({...r})),savedConnectionsVersion:0,selectedConnectionId:'',
+  const p=Object.assign(new context.Page(),{savedConnections:rows.map(r=>({...r})),savedChoices:[],savedConnectionsVersion:0,selectedConnectionId:'',
+    savedConnectionsLoadState:'ready',savedConnectionsBaseline:'',savedCredentialAliases:'',savedGroupsBaseline:'',
     remoteId:'',connectionName:'',password:'',passwordEditMode:'keep',selectedGroupId:'work',performancePreset:'smooth',
     lockAfterDisconnect:false,privacyMode:false,autoUnlock:false,osPasswordDraft:'',clearOsPassword:false,hasStoredOsPassword:false,
     editingConnectionGeneration:1,editingConnectionId:'',creatingSavedConnection:false,connectionGroups:[],lastSavedHomepageId:'',savePageActive:true,savingConnection:false,uiLanguage:'zh-Hans',savedConnectionsLoadGeneration:0,savedConnectionsCloudRevision:0});
   p.makeConnectionId=remoteId=>`${remoteId}-${Date.now()}-${p.savedConnectionsVersion}`;
+  const os=read('entry/src/main/ets/service/RemoteSecurityStore.ets');
+  const osCode=os.replace(/^import .*$/gm,'').replace('export class RemoteSecurityStore', 'class ActualStore');
+  compile(osCode+'\nglobalThis.RealStore=ActualStore;',context);
+  context.RemoteSecurityStore.previousNetwork=context.RealStore.previousNetwork;
+  context.RemoteSecurityStore.currentServer=context.RealStore.currentServer;
+  context.RemoteSecurityStore.isCurrentServer=context.RealStore.isCurrentServer;
+  context.CredentialStore.loadStrict=context.CredentialStore.load;
+  context.CredentialStore.validConnectionId=id=>!!id;
+  context.CredentialStore.migrateInline=context.CredentialStore.save;
   p.validGroupId=id=>['work','home'].includes(id)?id:'';
   p.refreshSavedConnectionOnlineStates=()=>{};
   p.getUIContext=()=>({showAlertDialog:d=>{dialog=d;}});
@@ -49,6 +73,134 @@ const draft=(f,r)=>({...f.context.Editing.empty(),remoteId:r.remoteId,name:r.nam
 let count=0;
 async function test(name,fn){await fn();count++;console.log('PASS '+name);}
 (async()=>{
+ await test('old inline passwords survive deferred system-store writes and are removed only after verification',async()=>{
+   const f=fixture(),r={...row('inline','456'),serverScope:undefined};
+   const original=JSON.stringify([r]);f.options.set('saved-connections',original);f.failSecret();
+   await f.p.loadSavedConnections();assert.equal(f.options.get('saved-connections'),original);
+   await f.p.loadSavedConnections();assert.equal(f.secrets.get('inline'),'old-secret');
+   assert(!f.options.get('saved-connections').includes('old-secret'));assert(!JSON.stringify(f.logs).includes('old-secret'));
+ });
+ await test('loading, unreadable and partially migrated lists cannot be saved over; retry keeps every record',async()=>{
+   for(const mode of ['pending','read','migration','write']){
+     const a=row('a','123456'),b=row('b','654321'),f=fixture([a,b]),p=f.p,c=f.context.CredentialStore;
+     if(mode==='migration'||mode==='write'){
+       const saved=JSON.parse(f.options.get('saved-connections'));saved[1].passwordEnc='dummy-inline';
+       f.options.set('saved-connections',JSON.stringify(saved));f.secrets.delete('b');
+       if(mode==='migration')f.failSecret();
+     }
+     const raw=f.options.get('saved-connections'),original=c.loadStrict,commit=f.context.RustDeskNapi.commitCloudRestore;
+     p.savedConnections=[];p.remoteId='777777';
+     let release;const block=new Promise(resolve=>release=resolve);
+     c.loadStrict=async id=>{
+       if(id==='b'&&mode==='pending')await block;
+       if(id==='b'&&mode==='read')throw Error('locked');
+       return original(id);
+     };
+     if(mode==='write')f.context.RustDeskNapi.commitCloudRestore=()=>-2;
+     const loading=p.loadSavedConnections();
+     if(mode!=='pending')await loading;
+     assert.equal(p.savedConnectionsLoadState,mode==='pending'?'loading':'failed');
+     await assert.rejects(p.saveCurrentConnection(),/尚未就绪/);
+     await assert.rejects(p.saveConnectionDraft(draft(f,row('c','777777'))),/尚未就绪/);
+     assert.equal(f.options.get('saved-connections'),raw);assert.equal(f.dirty,0);
+     release();await loading;c.loadStrict=original;f.context.RustDeskNapi.commitCloudRestore=commit;
+     await p.loadSavedConnections();assert.equal(p.savedConnectionsLoadState,'ready');
+     assert.equal(await p.saveCurrentConnection(),true);
+     assert.deepEqual(JSON.parse(f.options.get('saved-connections')).map(r=>r.remoteId).sort(),['123456','654321','777777']);
+     assert(!f.options.get('saved-connections').includes('dummy-inline'));assert.equal(f.dirty,1);
+     assert.equal(f.secrets.get('b'),mode==='migration'||mode==='write'?'dummy-inline':'old-secret');
+   }
+ });
+ await test('a newer credential alias or list invalidates the page before a write or password lookup',async()=>{
+   for(const key of ['saved-connections','credential-aliases-v1']){
+     const f=fixture([row('a','123456')]);f.p.remoteId='123456';
+     f.options.set(key,'[]');assert.equal(f.p.connectionPasswordForUse(),'');
+     f.p.remoteId='654321';await assert.rejects(f.p.saveCurrentConnection(),/尚未就绪/);
+     assert.equal(f.options.get(key),'[]');assert.equal(f.dirty,0);
+   }
+ });
+ await test('a v1 peer after a relay switch is offered for confirmation instead of silently duplicating it',async()=>{
+   const f=fixture(),p=f.p;
+   f.options.set('custom-rendezvous-server','id.example');f.options.set('relay-server','new.example');
+   const r={...row('legacy','123456'),serverScope:f.context.Editing.legacyNetwork('id.example','old.example')};
+   f.secrets.set(r.id,r.password);p.persistSavedConnections([r],false);await p.loadSavedConnections();p.remoteId=r.remoteId;
+   assert.equal(await p.saveCurrentConnection(),false);assert.equal(p.savedConnections.length,1);
+   await assert.rejects(p.saveConnectionDraft(draft(f,r)),/已保存/);
+   f.dialog.buttons[0].action();assert.equal(p.connectionRequest,undefined);
+   f.dialog.secondaryButton.action();assert.equal(p.savedConnections.length,1);
+   assert.equal(p.connectionRequest.savedId,r.id);assert.equal(p.connectionRequest.draft.password,r.password);
+ });
+ await test('relay edit, removal and default ports preserve passwords; ID port and case-sensitive keys isolate them',async()=>{
+   const f=fixture(),opts=f.options,p=f.p,E=f.context.Editing;
+   opts.set('key','Key-A');opts.set('custom-rendezvous-server',' HBBS.example ');
+   const scope=p.currentConnectionScope();
+   assert.equal(scope,E.network('hbbs.example:21116','Key-A'));
+   assert.equal(E.network('2001:db8::1','x'),E.network('[2001:db8::1]:21116','x'));
+   assert.notEqual(scope,E.network('hbbs.example:21117','Key-A'));
+   assert.notEqual(E.network('wss://host.example/Foo','k'),E.network('wss://host.example/foo','k'));
+   assert.notEqual(scope,E.network('hbbs.example','key-A'));
+   const device={...row('keep','123456'),serverScope:scope};p.savedConnections=[device];
+   p.persistSavedConnections([device],false);f.secrets.set('keep',device.password);
+   p.remoteId=device.remoteId;
+   for(const relay of ['relay-a.example','relay-b.example:41117','']){
+     opts.set('relay-server',relay);await p.loadSavedConnections();
+     assert.equal(p.savedConnections[0].serverScope,scope);assert.equal(p.connectionPasswordForUse(),'old-secret');
+     p.connectSavedConnection(device,true);assert.equal(p.connectionRequest.savedId,'keep');assert.equal(p.requestFileOnly,true);
+   }
+   p.connectionRequest=undefined;
+   for(const [server,key] of [['other','Key-A'],['hbbs.example','Key-B'],['hbbs.example','']]){
+     opts.set('custom-rendezvous-server',server);opts.set('key',key);
+     assert.equal(p.connectionPasswordForUse(),'');p.connectSavedConnection(device);
+     assert.equal(p.connectionRequest,undefined);assert.equal(f.dialog,undefined);
+   }
+   assert.equal(f.secrets.get('keep'),'old-secret');
+   assert.doesNotMatch(JSON.stringify(f.logs),/secret|example|Key-|123456/);
+ });
+ await test('legacy rows only bind with one explicit consent and keep the physical credential, link and group',async()=>{
+   for(const version of ['v1','unscoped']){
+     const f=fixture(),p=f.p,opts=f.options;
+     opts.set('custom-rendezvous-server','id.example');opts.set('relay-server','new.example');opts.set('key','Key-A');
+     const legacy=version==='v1'?f.context.Editing.legacyNetwork('id.example','old.example'):undefined;
+     const r={...row('legacy','192.0.2.9'),serverScope:legacy,linkedDeviceId:'My-ID'};
+     p.persistSavedConnections([r],false);f.secrets.set(r.id,r.password);await p.loadSavedConnections();p.remoteId=r.remoteId;
+     const baseline=opts.get('saved-connections');assert.equal(p.connectionPasswordForUse(),'');
+     p.connectSavedConnection(r);assert.equal(p.connectionRequest,undefined);
+     f.dialog.primaryButton.action();assert.equal(opts.get('saved-connections'),baseline);
+     p.connectSavedConnection(r,true);f.dialog.secondaryButton.action();
+     assert.equal(p.connectionRequest.draft.password,'old-secret');assert.equal(p.requestFileOnly,true);
+     assert.equal(p.connectionRequest.draft.linkedDeviceId,'My-ID');
+     assert.deepEqual(JSON.parse(opts.get('saved-connections')),[{...JSON.parse(baseline)[0],serverScope:p.currentConnectionScope()}]);
+     assert.equal(f.secrets.get('legacy'),'old-secret');assert.equal(f.dirty,1);
+     opts.set('relay-server','next.example');await p.loadSavedConnections();
+     assert.equal(p.connectionPasswordForUse(),'old-secret');
+     assert.doesNotMatch(JSON.stringify(f.logs),/secret|example|Key-|192\.0/);
+   }
+ });
+ await test('cancel, write failure, racing changes and invalid scopes never send or lose a legacy password',()=>{
+   for(const mode of ['changed','write','rows','invalid','duplicate']){
+     const r={...row('old','123456'),serverScope:mode==='invalid'?'network-v9-corrupt':undefined};
+     const f=fixture(mode==='duplicate'?[r,row('other','123456')]:[r]),p=f.p;
+     p.connectSavedConnection(r);
+     if(mode==='changed')f.options.set('key','different');
+     if(mode==='write')f.failRows();
+     if(mode==='rows')f.options.set('saved-connections','[]');
+     const before=f.options.get('saved-connections');
+     if(mode==='invalid')assert.equal(f.dialog,undefined);else f.dialog.secondaryButton.action();
+     assert.equal(f.options.get('saved-connections'),before);assert.equal(p.connectionRequest,undefined);
+     assert.equal(f.secrets.get('old'),'old-secret');
+   }
+ });
+ await test('a matching old OS binding proves the original ID and public key even after switching relay',async()=>{
+   const f=fixture(),E=f.context.Editing,p=f.p,opts=f.options;
+   const r={...row('legacy','123456'),serverScope:E.legacyNetwork('id.example','old.example')};
+   p.persistSavedConnections([r],false);f.secrets.set(r.id,r.password);
+   f.bindings.set(r.id,JSON.stringify(['id.example','old.example','Key-A']));
+   opts.set('custom-rendezvous-server','id.example');opts.set('relay-server','new.example');opts.set('key','Key-A');
+   await p.loadSavedConnections();p.remoteId=r.remoteId;
+   assert.equal(p.connectionPasswordForUse(),'old-secret');assert.equal(f.context.RemoteSecurityStore.isCurrentServer(r.id),true);
+   opts.set('key','Key-B');assert.equal(p.connectionPasswordForUse(),'');
+   assert.equal(f.context.RemoteSecurityStore.isCurrentServer(r.id),false);
+ });
  await test('control and file-only dispatch only the linked ID with mandatory verification; malformed links do not dial',async()=>{
    const f=fixture([{...row('a','192.0.2.1'),linkedDeviceId:'VerifiedID'}]), calls=[];
    Object.assign(f.context,{AppStorage:{setOrCreate(){}},router:{pushUrl(){}},ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
@@ -61,6 +213,46 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    }
    f.p.isConnecting=false;const r=f.p.requestForSavedConnection(f.p.savedConnections[0]);r.draft.linkedDeviceId='192.0.2.2';
    await f.context.dial.call(f.p,false,r);assert.equal(calls.length,2);
+ });
+ await test('old relay duplicates require an explicit selection and stay independently editable',async()=>{
+   for(const reverse of [true,false]){
+     const f=fixture(),p=f.p,E=f.context.Editing,ip='192.0.2.9';
+     f.options.set('custom-rendezvous-server','id.example');f.options.set('key','Key-A');
+     const rows=['relay-A','relay-B'].map((relay,i)=>{
+       const r={...row('old'+i,ip,'same name','secret'+i),linkedDeviceId:'Device'+i,
+         serverScope:E.legacyNetwork('id.example',relay)};
+       f.secrets.set(r.id,r.password);f.bindings.set(r.id,JSON.stringify(['id.example',relay,'Key-A']));
+       return r;
+     });
+     p.persistSavedConnections(reverse?rows.reverse():rows,false);await p.loadSavedConnections();p.remoteId=ip;
+     assert.equal(p.savedConnections.length,2);assert.equal(p.connectionPasswordForUse(),'');
+     assert.equal(p.quickEndpointReady(true),false);assert.equal(p.connectionRequest,undefined);
+     assert.equal(p.savedChoices.length,2);assert(!JSON.stringify(p.savedChoices).includes('secret'));
+     p.chooseSavedConnection('old1');assert.equal(p.requestFileOnly,true);
+     assert.equal(p.connectionRequest.draft.password,'secret1');assert.equal(p.connectionRequest.draft.linkedDeviceId,'Device1');
+     p.connectionRequest=undefined;p.quickEndpointReady(false);p.savedConnectionsVersion++;
+     p.chooseSavedConnection('old0');assert.equal(p.connectionRequest,undefined);
+     const old=p.savedConnections.find(r=>r.id==='old0');
+     await p.saveConnectionDraft({...draft(f,old),name:'changed',linkedDeviceId:old.linkedDeviceId},old.id,'update',old);
+     assert.equal(f.secrets.get('old0'),'secret0');assert.equal(f.secrets.get('old1'),'secret1');
+     assert.equal(await p.saveCurrentConnection(),false);p.chooseSavedConnection('old1');
+     f.dialog.buttons[1].action();assert.equal(p.openedEditor,'old1');
+   }
+ });
+ await test('typed legacy linked IP waits for confirmation; file transfers and control stay verified',async()=>{
+   for(const files of [false,true]){
+     const ip='192.0.2.5',r={...row('ip',ip),linkedDeviceId:'Linked',serverScope:undefined};
+     const f=fixture([r]),p=f.p,calls=[];
+     Object.assign(f.context,{AppStorage:{setOrCreate(){}},router:{pushUrl(){}},
+       ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
+       RustDeskTheme:{ERROR:0,WARNING:1},ConnectionService:{connect:async(...args)=>{calls.push(args);return 1;}}});
+     compile('class RealPage {'+method(source,'onConnect')+'} globalThis.dial=RealPage.prototype.onConnect;',f.context);
+     p.syncConnectionState=()=>0;p.onConnect=f.context.dial;p.onRemoteIdChanged(ip);
+     await p.onConnect(files);assert.equal(calls.length,0);f.dialog.primaryButton.action();assert.equal(calls.length,0);
+     await p.onConnect(files);f.dialog.secondaryButton.action();
+     assert.equal(calls.length,1);assert.equal(calls[0][0],'Linked');assert.equal(calls[0][3],files);assert.equal(calls[0][8],true);
+     f.options.set('key','changed');p.isConnecting=false;await p.onConnect(files);assert.equal(calls.length,1);
+   }
  });
  await test('linked IP retains original endpoint and strict identity after save, reload and quick connect',async()=>{
    const a=row('a','192.0.2.1'), f=fixture([a]), d=draft(f,a);
@@ -162,11 +354,19 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    for(const action of ['copy','replace'])await assert.rejects(f.p.saveConnectionDraft(d,'a',action,{...a}),/已保存/);
    assert.equal(f.p.savedConnections.length,2);assert.equal(f.secrets.get('a'),'old-secret');assert.equal(f.secrets.get('b'),'other-secret');assert.equal(f.dirty,0);
  });
+ await test('changing a destination cannot hide a legacy match and exact bound duplicates take priority',async()=>{
+   const a=row('a','123456'),old={...row('legacy','654321'),serverScope:undefined}
+   const f=fixture([a,old]),d=draft(f,a);d.remoteId=old.remoteId
+   await assert.rejects(f.p.saveConnectionDraft(d,'a','replace',{...a}),/已保存/)
+   assert.equal(f.dirty,0);assert.equal(f.secrets.get('legacy'),'old-secret')
+   const exact=row('verified','654321'),g=fixture([old,exact])
+   assert.equal(g.p.findDuplicateConnection(old.remoteId,publicScope).id,exact.id)
+ });
  await test('same ID on a different known network is not globally deduplicated; old rows remain conservative',async()=>{
    const f=fixture();const a=row('a','123456');a.serverScope=f.context.Editing.network('other.example:21116','');f.p.savedConnections=[a];f.p.persistSavedConnections([a],false);
    f.p.remoteId='123456';assert.equal(await f.p.saveCurrentConnection(),true);assert.equal(f.p.savedConnections.length,2);
    assert.notEqual(f.p.savedConnections[0].serverScope,a.serverScope);
-   const legacy=fixture([row('legacy','123456')]);legacy.p.remoteId='123456';assert.equal(await legacy.p.saveCurrentConnection(),false);
+   const legacy=fixture([{...row('legacy','123456'),serverScope:undefined}]);legacy.p.remoteId='123456';assert.equal(await legacy.p.saveCurrentConnection(),false);
  });
  await test('saved password replace, clear and empty replacement preserve staged behavior',async()=>{
    const r=row('a','123456');const f=fixture([r]);let d=draft(f,r);d.passwordMode='replace';
@@ -271,7 +471,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    const a=row('a','123456');const f=fixture([a]);a.serverScope=f.p.currentConnectionScope();const clones=f.p.cloneSavedConnections([a]);f.p.persistSavedConnections(clones,false);
    const stored=JSON.parse(f.options.get('saved-connections'));assert.equal(stored[0].serverScope,a.serverScope);assert(!('password' in stored[0]));
    for(const name of ['buildBackupPayload','normalizeImportedData','loadSavedConnections'])assert(method(source,name).includes('serverScope'));
-   const cloud=read('entry/src/main/ets/service/CloudSyncService.ets');assert(cloud.includes('serverScope: row.serverScope'));assert(cloud.includes('serverScope: item.serverScope'));
+   const cloud=read('entry/src/main/ets/service/CloudSyncService.ets');assert(cloud.includes('serverScope: row.serverScope'));assert(cloud.includes('serverScope: restoredScope'));
    assert(!JSON.stringify(f.logs).includes('secret'));assert(!a.serverScope.includes('example'));
  });
  console.log(`Saved connection editing: ${count} scenario groups passed`);

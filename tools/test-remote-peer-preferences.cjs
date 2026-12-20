@@ -203,7 +203,8 @@ function pageHarness(h, server, id, pc = false) {
     'resetViewportTransform', 'setInputMode', 'setLocalCursorPreference', 'saveToolbarOrder'];
   const constants = ['CONTROL_TOOLBAR_DEFAULT_ORDER', 'KEYBOARD_TOOLBAR_DEFAULT_ORDER', 'KEYBOARD_MORE_DEFAULT_ORDER']
     .map(name => pageSource.match(new RegExp(`const ${name}: string\\[\\] = \\[[\\s\\S]*?\\];`))[0]).join('\n');
-  Object.assign(h.context, { INPUT_MODE_MOUSE: 'mouse', INPUT_MODE_TOUCH: 'touch', ConnectionStatus: { CONNECTED: 2 } });
+  Object.assign(h.context, { INPUT_MODE_MOUSE: 'mouse', INPUT_MODE_TOUCH: 'touch', ConnectionStatus: { CONNECTED: 2 },
+    RemoteDisplayControlInfo: class {} });
   vm.runInNewContext(ts.transpile(constants + '\nclass Page {' + names.map(method).join('\n') + '} exports.Page = Page;'), h.context);
   return Object.assign(new h.context.exports.Page(), {
     peerPreferences: h.make(server, id), peerPreferenceServer: server, connectedPeerId: id,
@@ -346,10 +347,14 @@ test('page lifecycle captures identity before loading and flushes only the old o
 (async () => {
   const h = harness(), storage = new Map(), routes = [];
   const connectionPage = read('entry/src/main/ets/pages/ConnectionPage.ets');
-  const start = connectionPage.indexOf('\n  async onConnect(');
-  assert(start >= 0);
-  const connectMethod = connectionPage.slice(start, connectionPage.indexOf('\n  }', start) + 4);
+  const connectMethod = ['async onConnect', 'savedConnectionsCurrent', 'quickEndpointReady'].map(name => {
+    const start = connectionPage.indexOf('\n  ' + name + '(');
+    assert(start >= 0, name);
+    return connectionPage.slice(start, connectionPage.indexOf('\n  }', start) + 4);
+  }).join('\n');
   Object.assign(h.context, {
+    CREDENTIAL_ALIASES_OPTION: 'credential-aliases-v1',
+    SavedConnectionEditing: require('./address-book-fixture.cjs').editing().SavedConnectionEditing,
     AppStorage: {
       set(key, value) { if (!storage.has(key)) return false; storage.set(key, value); return true; },
       setOrCreate(key, value) { storage.set(key, value); }, get: key => storage.get(key)
@@ -363,6 +368,7 @@ test('page lifecycle captures identity before loading and flushes only the old o
   });
   vm.runInNewContext(ts.transpile('class ConnectPage {' + connectMethod + '} exports.ConnectPage = ConnectPage;'), h.context);
   const p = Object.assign(new h.context.exports.ConnectPage(), {
+    savedConnectionsLoadState: 'loading', savedConnectionsBaseline: '', savedGroupsBaseline: '', savedCredentialAliases: '',
     remoteId: '123456789', normalizeRemoteId: value => value.replace(/\s/g, ''),
     syncConnectionState: () => 0, connectionPasswordForUse: () => 'test-only',
     currentConnectionScope: () => 'network-test',
@@ -373,6 +379,9 @@ test('page lifecycle captures identity before loading and flushes only the old o
     savedConnections: [], autoUnlock: false, lockAfterDisconnect: false, privacyMode: false
   });
   assert.equal(storage.has('connectedPeerId'), false);
+  await p.onConnect();
+  assert.equal(storage.has('connectedPeerId'), false, 'pending saved list must not start a quick connection');
+  p.savedConnectionsLoadState = 'ready';
   await p.onConnect();
   const a = h.make('srv', storage.get('connectedPeerId')); a.set('keyboard-compat', '1'); a.dispose();
   assert.equal(h.make('srv', '123456789').get('keyboard-compat'), '1');

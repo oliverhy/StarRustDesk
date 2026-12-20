@@ -24,9 +24,15 @@ class ApiFailure extends Error {
 }
 const timers = [];
 let customIdServer = '';
+const options = new Map();
+const native = {
+  getOption: key => key === 'custom-rendezvous-server' ? customIdServer : options.get(key) || '',
+  setOption: (key, value) => { options.set(key, value); return 0; }
+};
+const ApiConnectionPolicy = require('./api-connection-policy-fixture.cjs')(native);
 const context = { ApiFailure, setTimeout: (fn, delay) => { timers.push({ fn, delay }); return timers.length; },
   RustDeskApiService: { PUBLIC_API: 'https://admin.rustdesk.com' },
-  RustDeskNapi: { getOption: () => customIdServer } };
+  RustDeskNapi: native, ApiConnectionPolicy };
 vm.runInNewContext(compiled, context);
 vm.runInNewContext(compiledPolicy, context);
 const Harness = context.DialogHarness;
@@ -110,6 +116,64 @@ async function runTimer(expectedDelay) {
   await policy.selectLoginMode('pro'); assert.equal(policy.server, 'https://synthetic-custom.test');
   await policy.selectLoginMode('thirdParty'); assert.equal(policy.server, 'https://edited-third.test');
   policy.busy = true; await policy.selectLoginMode('public'); assert.equal(policy.loginMode, 'thirdParty');
+  policy.busy = false;
+  const key = Buffer.from(Array.from({ length: 32 }, (_, i) => i)).toString('base64');
+  options.set('key', key);
+  customIdServer = 'desk.test:21116';
+  policy.proServerDraft = 'https://desk.test:21114/api/';
+  options.set('api-server', 'https://desk.test:21114');
+  await policy.selectLoginMode('pro');
+  assert.equal(policy.authorizationForLogin(), true, 'eligible first Pro login');
+  policy.changeAuthorization(true);
+  assert(!options.has('api-pro-connection-choices-v1'), 'programmatic checkbox events do not grant consent');
+  policy.changeAuthorization(false);
+  policy.refreshAuthorization(); assert.equal(policy.authorizationForLogin(), false);
+  await policy.selectLoginMode('thirdParty');
+  assert.equal(policy.authorizationForLogin(), false);
+  policy.changeAuthorization(true);
+  await policy.selectLoginMode('pro'); assert.equal(policy.authorizationForLogin(), false);
+  policy.changeAuthorization(true);
+  policy.refreshAuthorization(); assert.equal(policy.authorizationForLogin(), true);
+  const persisted = options.get('api-pro-connection-choices-v1');
+  assert.match(persisted, /^1[a-f0-9]{64}$/);
+  await policy.selectLoginMode('thirdParty'); assert.equal(policy.authorizationForLogin(), false);
+  await policy.selectLoginMode('pro'); assert.equal(policy.authorizationForLogin(), true);
+  options.set('key', Buffer.alloc(32, 8).toString('base64'));
+  assert.throws(() => policy.authorizationForLogin(), /配置已改变/);
+  assert.equal(policy.authorizeConnections, false, 'a different valid key requires explicit consent');
+  options.set('key', key);
+  customIdServer = 'desk.test:22116';
+  policy.refreshAuthorization(); assert.equal(policy.authorizeConnections, false);
+  customIdServer = 'desk.test:21116';
+  policy.refreshAuthorization(); assert.equal(policy.authorizeConnections, true);
+  options.delete('api-server');
+  options.delete('api-pro-connection-choices-v1');
+  const check = (server, expected, http = false) => {
+    policy.server = server; policy.allowHttp = http; policy.refreshAuthorization();
+    assert.equal(policy.authorizationForLogin(), expected, server);
+  };
+  for (const value of ['http://desk.test', 'https://desk.test.evil.test', 'https://other.test',
+    'https://desk.test@other.test', 'https://other@desk.test', 'https://desk.test/a',
+    'https://desk.test?redirect=1', 'https://desk.test:0', 'https://desk.test:70000', '']) check(value, false);
+  check('https://desk.test', false, true);
+  check('https://DESK.test/api', true);
+  for (const invalid of ['', 'malformed', 'A'.repeat(43) + '=', 'B'.repeat(43) + '=']) {
+    options.set('key', invalid); check('https://desk.test', false);
+  }
+  options.set('key', key);
+  for (customIdServer of ['', 'desk.test:0', 'desk.test:65536', 'desk.test/path', 'user@desk.test', 'sub.desk.test']) {
+    check('https://desk.test', false);
+  }
+  customIdServer = '[2001:db8::1]:21116'; check('https://[2001:db8::1]:21114', true);
+  customIdServer = 'admin.rustdesk.com'; check('https://admin.rustdesk.com', false);
+  for (customIdServer of ['a..foo', 'bad-.test', '-desk.test', 'desk.test.']) check('https://' + customIdServer, false);
+  customIdServer = 'desk.test';
+  check('https://desk.test:', false);
+  options.set('api-server', 'https://other.test'); check('https://desk.test', false);
+  options.set('api-server', 'https://desk.test');
+  options.set('api-pro-connection-choices-v1', 'broken');
+  check('https://desk.test', false);
+  console.log('PASS Pro secure defaults, opt-out, provider isolation, IPv6, digest-only preferences and stale networks');
   for (const label of ['官方公共服务器', '自建 Server Pro', '第三方 rustdesk-api']) assert(source.includes(`label: '${label}'`));
   console.log('PASS OIDC retry, recovery, fatal errors, cancellation, bounded delay and provider UI');
 })().catch(error => { console.error(error); process.exitCode = 1; });

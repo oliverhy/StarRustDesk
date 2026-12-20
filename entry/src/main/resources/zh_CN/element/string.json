@@ -1,6 +1,10 @@
 {
   "string": [
     {
+      "name": "permission_pc_clipboard_reason",
+      "value": "在前台远控窗口同步您复制的文字。仅在您开启文件剪贴板并主动粘贴时读取所选文件。"
+    },
+    {
       "name": "permission_voice_call_reason",
       "value": "用于您主动发起并经远端接听的语音通话；通话期间可在后台继续采集，挂断或后台任务被系统停止后结束采集"
     },

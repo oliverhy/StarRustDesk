@@ -4,6 +4,21 @@ use super::{
 use hbb_common::message_proto::{key_event, ControlKey, KeyboardMode};
 
 #[test]
+fn only_screen_interactions_arm_the_idle_video_probe() {
+    use super::{may_change_screen, MouseEvent, PeerMessage};
+    let mut msg = PeerMessage::new();
+    assert!(!may_change_screen(&msg));
+    for mask in [0, 5, 10, 18, 3, 9, 17] {
+        msg.set_mouse_event(MouseEvent { mask, ..Default::default() });
+        assert_eq!(may_change_screen(&msg), matches!(mask, 3 | 9 | 17));
+    }
+    for (down, press) in [(false, false), (true, false), (false, true)] {
+        msg.set_key_event(hbb_common::message_proto::KeyEvent { down, press, ..Default::default() });
+        assert_eq!(may_change_screen(&msg), down || press);
+    }
+}
+
+#[test]
 fn ime_edit_keeps_the_peer_protocol_order_and_single_line_contract() {
     use super::{build_ime_edit_messages, MAX_IME_BACKSPACES, MAX_IME_TEXT_BYTES};
     use hbb_common::message_proto::message;

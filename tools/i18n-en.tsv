@@ -541,6 +541,11 @@ UDP 延迟持续过高，正在尝试 TCP 或中继	UDP latency stayed high; try
 无法读取备份，请确认文件格式正确	Cannot read backup; check the file format
 备份中没有有效连接	No valid connections in the backup
 导入失败，请检查备份后重试	Import failed; check the backup and retry
+连接列表尚未就绪，请刷新后重试	Saved connections are not ready. Refresh and try again.
+连接列表读取失败，原数据已保留	Unable to load saved connections. Your data has been kept.
+正在读取已保存的连接…	Loading saved connections…
+覆盖后将替换连接和分组，保留匹配连接的本机密码。	Existing connections and groups will be replaced. Local passwords for matching connections will be kept.
+备份的连接身份不明确，本机数据未改动	The backup contains ambiguous connections. Local data was not changed.
 未选择保存位置	No save location selected
 在线查询已关闭，仍可尝试连接	Online checks are off; you can still connect
 直连地址 · 状态未知，请尝试连接	Direct address · Status unknown; try connecting
@@ -974,6 +979,34 @@ API 地址，例如 https://api.example.com	API URL, e.g. https://api.example.co
 账号密码	Account password
 记住登录（仅令牌保存在本机安全存储）	Remember login (only token stored securely on this device)
 用于当前自建 ID 服务器的连接权限认证（需公钥）	Authenticate connections to the current custom ID server (public key required)
+当前 Server Pro 账号仅用于地址簿。重新登录并勾选连接认证后，才能用账号申请连接权限。	This Server Pro account is only used for the address book. Sign in again and select connection authentication to request access with this account.
+保持现状	Keep current settings
+前往验证	Verify account
+重新验证	Verify again
+请重新登录验证。验证完成前，原账号和连接权限保持不变。	Sign in again to verify. Your existing account and connection permissions stay unchanged until verification succeeds.
+地址簿	Address book
+连接权限认证	Connection authentication
+ID 服务器公钥	ID server public key
+服务器配置已改变	Server settings changed
+本机未接受认证配置	Authentication settings rejected locally
+仅地址簿	Address book only
+已启用，连接时验证	Enabled, verified when connecting
+未启用	Not enabled
+请核对当前服务器和公钥	Check the current server and key
+使用内置公钥	Built-in public key
+请核对公钥和账号	Check the key and account
+已填写	Configured
+未填写	Not configured
+已获取列表	List retrieved
+读取失败	Could not load
+正在获取…	Retrieving…
+本机未能启用连接认证，请核对 ID 服务器和公钥，再重新验证账号。	Could not enable connection authentication on this device. Check the ID server and public key, then verify your account again.
+未能验证远端设备的身份，已停止连接，未回退到明文	Could not verify the remote device. The connection stopped without falling back to plaintext.
+验证并加密连接后，才会向 ID 服务器发送账号令牌。远端仍可能要求输入密码。	The ID server receives your token only over a verified, encrypted connection. The remote device may still require a password.
+官方账号不能用于自建服务器的连接认证	Public RustDesk accounts cannot authenticate connections to self-hosted servers.
+服务器配置已改变，请核对连接认证选项后重新登录	Server settings changed. Check connection authentication and sign in again.
+未能保存连接认证偏好，请在下次登录时核对	Could not save your connection authentication preference. Check it next time you sign in.
+当前 Server Pro 账号仍仅用于地址簿。如需连接认证，请在「设置 → API 账号」重新登录并勾选连接认证。	Your Server Pro account still only syncs the address book. To use it for connections, sign in again under Settings > Server account and select connection authentication.
 官方公共网络登录后自动用于官方连接；自建网络需勾选上方连接认证。账号密码不是远端设备密码。	Official network login applies to official connections automatically. Custom networks require the authentication option above. Account passwords are not remote device passwords.
 获取网页登录方式	Get web login methods
 通过 {0} 登录	Sign in with {0}
@@ -983,7 +1016,15 @@ API 地址，例如 https://api.example.com	API URL, e.g. https://api.example.co
 已登录：{0}	Signed in: {0}
 选择个人或共享地址簿	Select personal or shared address book
 预览双向同步	Preview two-way sync
-手动同步本地全部 ID 连接与当前地址簿，请确认它们属于同一服务器。IP 直连、密码及服务器密钥不参与同步。删除及冲突会先列出，不会自动执行。	Manually sync all local ID connections with this address book; ensure they use the same server. Direct IP entries, passwords and keys are excluded. Deletions and conflicts are previewed, not automatic.
+请选择已保存的连接	Choose a saved connection
+同一地址有多条记录，请核对设备和分组。不会自动合并或删除。	Multiple records use this address. Check the device and group. None will be merged or deleted automatically.
+保留两条独立连接	Keep both connections
+当前网络已有同地址的连接。确认后两条记录分别保留，每次快捷连接时需要选择。	A connection with this address already exists on this network. Keep both and choose a record each time you use Quick Connect?
+本地地址簿保存未确认，请刷新后重新预览	Could not verify the saved address book. Refresh and preview again.
+已跳过待确认或重复的连接，其他连接无需变更	Skipped unconfirmed or duplicate connections. No other changes are needed.
+已跳过待确认或重复的连接	Skipped unconfirmed or duplicate connections.
+本次同时同步 IP 直连地址与备注	Include direct IP addresses and notes for this sync only
+默认仅同步当前网络的设备 ID、备注和标签。待确认、重复记录、密码及密钥不参与同步。请核对变更后再确认。	By default, only device IDs, notes and tags on this network are synced. Unconfirmed or duplicate entries, passwords and keys are excluded. Review the changes before confirming.
 冲突时使用本地版本（不选则使用服务器版本）	Prefer local version on conflict (otherwise use server version)
 确认执行上述变更（含删除）	Confirm changes (including deletions)
 取消同步	Cancel sync
@@ -1237,6 +1278,30 @@ ID 服务器拒绝了连接请求	ID server rejected the connection request
 等待被控端确认连接	Waiting for the remote device to approve the connection
 未能提交连接密码，请重试	Could not submit the connection password. Try again.
 连接成功，但未能保存密码	Connected, but the password could not be saved.
+2.0.23（2000023）· 鸿蒙 PC 被控与连接管理	2.0.23 (2000023) · HarmonyOS PC hosting and saved connections
+鸿蒙 PC 新增「允许控制本机（Beta）」，默认关闭。支持临时协助、固定 ID 和可信设备后台控制。	HarmonyOS PCs now offer “Allow remote control (Beta)”. Off by default, it supports one-time assistance, a fixed ID and background control by a trusted device.
+仅更换中继服务器时可继续使用已保存的连接和密码。旧记录无法自动确认时会提示核对服务器。	Changing only the relay keeps saved connections and passwords available. If an older entry cannot be verified, you will be asked to confirm its server.
+同一地址有多条记录时可手动选择，避免误用其他设备的密码。	Choose between saved entries at the same address to avoid using the wrong device password.
+优化地址簿同步、分组保存和备份恢复。IP 直连地址默认不参与双向同步，可按次勾选。	Improved address book sync, group saving and backup recovery. Direct IP addresses are excluded from two-way sync unless you opt in for that sync.
+折叠屏悬停分屏角度调整为小于 125°，方便边看画面边操作。	On supported foldables, split view activates below 125° in hover mode.
+2.0.22（2000022）· 复制粘贴与画面恢复	2.0.22 (2000022) · Clipboard and display recovery
+修复鸿蒙 PC 切回远控窗口后首次粘贴偶尔无效的问题，确保粘贴和回车按顺序执行。	Fixed an issue where the first paste could be missed after switching back to the remote window on HarmonyOS PC. Paste now precedes Enter.
+优化快捷键识别，减少连续复制粘贴时的漏贴和重复粘贴。	Improved shortcut handling to reduce missed or duplicate pastes when copying and pasting in quick succession.
+优化窗口大小变化和全屏切换后的画面恢复，减少远控画面卡住的情况。	Improved display recovery after resizing the window or switching full-screen mode to reduce video freezes.
+完善脱敏诊断日志，方便排查粘贴延迟和画面卡顿问题。	Improved privacy-preserving diagnostics for paste delays and video stalls.
+2.0.21（2000021）· 连接密码与远端确认	2.0.21 (2000021) · Connection passwords and remote approval
+修复未保存密码时部分设备连接超时的问题，支持输入密码或等待对方接受。	Fixed connection timeouts on some devices without a saved password. Enter the password or wait for remote approval.
+已保存的密码失效时，重新输入后可在登录成功时更新密码。	If a saved password no longer works, you can update it after signing in successfully.
+优化密码框的键盘输入，切换应用再返回时保留本次已输入的内容。	Improved keyboard focus in the password field. Your draft is preserved when you switch apps and return to the same prompt.
+2.0.20（2000020）· 账号认证与地址簿连接	2.0.20 (2000020) · Account authentication and address book connections
+自建 Server Pro 在满足安全条件时默认勾选连接认证，并记住你的选择。	For eligible self-hosted Server Pro configurations, connection authentication is preselected and your choice is remembered.
+从首页连接设备时，可使用个人地址簿中已保存的凭证，减少重复输入密码。	Connections from the home screen can use saved credentials from your personal address book, reducing password prompts.
+地址簿未保存密码时也能发起连接，按远端要求输入密码或等待确认。	Connect even if the address book has no saved password. Enter a password or wait for approval when required by the remote device.
+新增账号认证状态和重新验证入口，方便排查登录、权限和公钥配置问题。	View the account authentication status and verify again to troubleshoot sign-in, access and public key settings.
+2.0.19（2000019）· 跨设备复制粘贴	2.0.19 (2000019) · Cross-device copy and paste
+优化鸿蒙 PC 与 Mac 之间的双向文字同步，减少复制后等待的时间。	Improved two-way text sync between HarmonyOS PCs and Macs to reduce delays after copying.
+修复快速使用复制、粘贴快捷键时偶尔失效或重复触发的问题。	Fixed missed or repeated copy and paste shortcuts when keys are pressed in quick succession.
+切换窗口或剪贴板内容变化时，取消待执行的粘贴，避免误贴旧内容。	Pending pastes are cancelled when switching windows or changing clipboard contents to avoid pasting stale text.
 2.0.18（2000018）· 登录与阔直屏适配	2.0.18 (2000018) · Sign-in and wide-screen layout
 自建服务器先校验账号，只有被控端要求时才提示输入连接密码；密码输错可在当前连接重试。	Self-hosted servers verify the account first. Enter a device password only if requested by the remote device, and retry on the same connection if needed.
 区分仅登录地址簿与已授权远控连接，改进账号校验提示，保留加密和二次验证。	Improved account messages distinguish address book sign-in from remote connection authorization without changing encryption or two-factor authentication.
@@ -1882,6 +1947,19 @@ StarRustDesk 正式更名为“芝麻远控”，更新应用名称、远控窗�
 保存三指切屏设置失败，请重试	Could not save the display swipe setting. Please try again.
 屏幕切换失败，请重试	Could not switch displays. Please try again.
 同步本机文字到远端	Sync local text to remote
+允许自动读取剪贴板	Allow automatic clipboard access
+请在系统「隐私与安全」允许读取剪贴板，或使用手动同步	Allow clipboard access in Privacy & Security, or sync manually
+剪贴板为空或内容不支持，未发送粘贴	Clipboard empty or format unsupported. Paste cancelled.
+剪贴板正在准备，请稍候	Preparing the clipboard. Please wait.
+按键状态已变化，请重新输入	Modifier keys changed. Please type again.
+远端未允许剪贴板同步，未发送粘贴	Clipboard sync is disabled on the remote device. Paste cancelled.
+剪贴板状态已变化，请重试	Clipboard state changed. Please try again.
+剪贴板正在同步，请再按一次粘贴	Clipboard sync is in progress. Try pasting again.
+无法自动读取剪贴板，请到「输入」手动同步后再粘贴	Cannot read the clipboard automatically. Sync manually under Input, then paste.
+剪贴板同步失败，未发送粘贴	Clipboard sync failed. Paste cancelled.
+粘贴按键发送失败，请重试	Failed to send the paste shortcut. Please retry.
+远端未允许剪贴板同步	Clipboard sync is disabled on the remote device.
+这是文件，请使用「文件剪贴板」	Use File clipboard to transfer files.
 请先允许远端文字输入	Allow remote text input first.
 剪贴板内容已变化，请重新同步	The clipboard changed. Please sync again.
 剪贴板没有可同步的文字	There is no text to sync in the clipboard.

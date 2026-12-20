@@ -370,8 +370,12 @@ test('composite-keyboard dialog requires a completed capture and forwards both c
 });
 test('native key events forward the identified device through the real keyboard mapper', () => {
   const h = harness(), ctx = h.context; ctx.ConnectionStatus={CONNECTED:2}; ctx.isNavigationControlKey=()=>false;
-  vm.runInContext(ts.transpile('class Page {'+method('pages/RemotePage','handleNativeKeyInput')+'} exports.InputPage=Page;'),ctx);
+  ctx.RemoteSessionBackgroundTask = { isAppBackground: () => false };
+  vm.runInContext(ts.transpile('class Page {'+['handleNativeKeyInput','handlePcClipboardPasteKey',
+    'clipboardCanAccess','recordClipboardDiagnostic'].map(n=>method('pages/RemotePage',n)).join('\n')+
+    '} exports.InputPage=Page;'),ctx);
   const page = Object.assign(new ctx.exports.InputPage(), {connectionStatus:2,desktopWindowActive:true,
+    remotePageVisible:true, isPcDevice:()=>true, clipboardSyncEnabled:false,
     secondaryHeldKeys:[], mapControlKeyCode:code=>code===2045?18:0,
     mapHarmonyKeyCodeToUsbHidCode:()=>6,mapHarmonyKeyCodeToLetter:()=> 'c'});
   h.S.configureHardwareKeyboardLayout(false,[{deviceId:7,swap:true,calibrated:true},{deviceId:9,swap:false,calibrated:false}]); h.clear();
@@ -379,6 +383,13 @@ test('native key events forward the identified device through the real keyboard 
   page.handleNativeKeyInput({source:1,deviceId:7,keyCode:2019,action:0,modifierValid:true,modifierMask:4,capsLockValid:false});
   assert(h.keys().some(k=>k[0]===91&&k[1]===0));
   assert.equal(h.calls.find(c=>c[0]==='sendPhysicalKeyEvent')[3],8);
+  page.handleNativeKeyInput({source:1,deviceId:7,keyCode:2019,action:1,modifierValid:true,modifierMask:4,capsLockValid:false});
+  h.clear(); page.clipboardSyncEnabled = true;
+  for (const action of [0, 1]) {
+    page.handleNativeKeyInput({source:1,deviceId:7,keyCode:2019,action,modifierValid:true,modifierMask:4,capsLockValid:false});
+  }
+  assert.deepEqual(h.calls.filter(c=>c[0]==='sendPrintableShortcutKey'), [['sendPrintableShortcutKey',67,8]]);
+  assert(!h.calls.some(c=>c[0]==='sendPhysicalKeyEvent'));
   assert(h.logs.every(entry=>!entry.join(' ').includes('2045') && !entry.join(' ').includes('deviceId')));
 });
 test('UI has an independent input-settings entrance and blocks all remote routes during calibration', () => {

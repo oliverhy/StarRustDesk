@@ -10,6 +10,7 @@ export interface ApiSession {
   allowHttp: boolean;
   boundRendezvous?: string;
   boundKey?: string;
+  connectionChoiceVersion?: number;
 }
 interface SessionManifest { parts: number; }
 

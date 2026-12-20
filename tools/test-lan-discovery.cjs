@@ -177,9 +177,18 @@ async function main() {
   assert.match(handler, /savedId: ''/);
   assert(!/requestForSavedConnection|connectionPasswordForUse|loadOsPassword/.test(handler));
   assert.match(page, /request\.lanDiscovery === true && !await this\.lanDiscovery\.isCurrentNetwork\(\)/);
-  assert.match(page, /this\.pendingConnectionRequest\?\.draft\.remoteId/);
+  // The peer challenge now belongs to the active RemotePage session, not
+  // the removed pre-connection home form. It must follow the discovered ID.
+  assert.match(page, /let peerId: string = this\.normalizeRemoteId\(request\.draft\.remoteId\)/);
+  assert.match(page, /AppStorage\.setOrCreate<string>\('connectedPeerId', linked \?\? peerId\)/);
+  assert.match(page, /security, osPassword, request\.lanDiscovery === true/);
   assert.match(page, /if \(!this\.homeTabActive\) this\.stopLanDiscovery\(\)/);
-  assert.match(page, /pendingConnectionRequest\?\.lanDiscovery === true\) this\.closeConnectionPasswordDialog\(\)/);
+  assert.match(page, /stopLanDiscovery\(\): void \{[^}]*this\.lanDiscovery\.cancel\(\)[^}]*this\.lanPeers = \[\]/);
+  const remotePage = read('entry/src/main/ets/pages/RemotePage.ets');
+  assert.match(remotePage, /this\.connectedPeerId = AppStorage\.get<string>\('connectedPeerId'\)/);
+  assert.match(remotePage, /clearPeerPasswordInput\(\): void \{\s*this\.peerPasswordAttemptId = -1/);
+  assert.match(read('entry/src/main/ets/service/ConnectionService.ets'),
+    /attempt !== ConnectionService\.peerPasswordAttempt\(\) \|\|\s*ConnectionService\.sessionSettings !== ConnectionService\.authNetworkSnapshot\(\)/);
   assert.match(read('entry/src/main/ets/pages/HomePage.ets'), /onPageHide\(\): void \{ this\.homePageVisible = false/);
   assert.match(read('entry/src/main/rust/src/lib.rs'), /INSECURE_DIRECT_ENDPOINT/);
   console.log('PASS RustDesk discovery wire and real UDP loopback');

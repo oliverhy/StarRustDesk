@@ -340,6 +340,9 @@ export struct RemoteGlassMenu {
     }, (key: string) => key)
     if (this.state.clipboard && this.state.items.includes('clipboard')) {
       Column({ space: 4 }) {
+        if (this.state.desktop && this.state.offerClipboardPermission) {
+          this.fileClipboardButton('clipboard-request-access', '允许自动读取剪贴板')
+        }
         Text(translate('同步本机文字到远端', this.language)).fontFamily(Style.FONT).fontSize(12)
           .fontColor(this.textColor()).width('100%').wordBreak(WordBreak.BREAK_ALL)
         // This system security component grants a temporary read only on a

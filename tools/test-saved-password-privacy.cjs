@@ -15,7 +15,7 @@ assert(editor.includes("password: string = ''"));
 assert(editor.includes("osPassword: string = ''"));
 assert(editor.includes("this.password = ''")&&editor.includes("this.osPassword = ''"));
 assert.match(source,/SavedConnectionEditing\.sameEndpoint\(item\.remoteId, peerId\)/);
-assert.match(source,/SavedConnectionEditing\.sameNetwork\(item\.serverScope, this\.currentConnectionScope\(\)\)/);
+assert.match(source,/const scope = this\.currentConnectionScope\(\)[\s\S]*SavedConnectionEditing\.sameNetwork\(item\.serverScope, scope\)/);
 assert.match(source,/password: includesPasswords \? item\.password : ''/);
 assert.doesNotMatch(slice('  buildBackupPayload(', '  async saveBackupFile('), /osPassword|RemoteSecurityStore/);
 assert(!slice('  private async rememberVerifiedConnectionPassword(', '  closeBackupDialogs(').includes('this.password = password'));

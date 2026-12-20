@@ -94,7 +94,8 @@ function environment(config = {}) {
     cloudSync: { FileSync, SyncState: states }, fileIo,
     cryptoFramework: { createMd: () => {
       const hash = crypto.createHash('sha256')
-      return { update: async ({ data }) => { hash.update(data) }, digest: async () => ({ data: new Uint8Array(hash.digest()) }) }
+      return { update: async ({ data }) => { hash.update(data) }, digest: async () => ({ data: new Uint8Array(hash.digest()) }),
+        updateSync: ({ data }) => hash.update(data), digestSync: () => ({ data: new Uint8Array(hash.digest()) }) }
     } },
     util: { generateRandomUUID: () => config.uuids?.length ? config.uuids.shift() : `00000000-0000-4000-8000-${String(++uuid).padStart(12, '0')}`,
       TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text) } },
@@ -163,6 +164,7 @@ function environment(config = {}) {
   load(source('service/CloudSyncTask.ets'), 'CloudSyncTask.ets')
   load(source('service/CloudSyncSnapshotStore.ets'), 'CloudSyncSnapshotStore.ets')
   load(source('service/CredentialStore.ets'), 'CredentialStore.ets')
+  load(source('model/SavedConnectionEditing.ets'), 'SavedConnectionEditing.ets')
   load(source('service/CloudSyncService.ets'), 'CloudSyncService.ets')
   const context = { cloudFileDir: config.noCloudDir ? '' : '/cloud', filesDir: '/local' }
   const cloudPath = '/cloud/StarRustDesk/cloud-sync-v1.srdsync'
@@ -185,6 +187,32 @@ function environment(config = {}) {
   const latestContent = () => JSON.parse(JSON.parse(files.get(cloudSnapshots().at(-1))).content)
   return { config, clock, logs, drivers, files, options, credentials, context, cloudPath, tick, wait, load, sandbox, handles, operations, cloudSnapshots, latestContent,
     service: sandbox.CloudSyncService, setLastSync: v => { lastSync = v }, stats: () => ({ cloudWrites, starts }) }
+}
+
+// Exercise the real page, aliases, cloud service and local import together,
+// including a reload through the same asset store after the commit.
+function importPage(e) {
+  e.load(source('service/RemoteSecurityStore.ets'), 'RemoteSecurityStore.ets')
+  e.load(source('service/LocalConnectionImport.ets'), 'LocalConnectionImport.ets')
+  const code = source('pages/ConnectionPage.ets').replace(/\r/g, '')
+  const methods = ['loadSavedConnections', 'persistSavedConnections', 'savedConnectionsCurrent', 'encodeSavedConnections',
+    'commitImportedConnections', 'replaceConnectionsFromBackup', 'mergeConnectionsFromBackup', 'normalizeImportedData',
+    'loadConnectionGroups','cloneConnectionGroups','cloneSavedConnections','normalizePerformancePreset','normalizeRemoteId',
+    'savedConnectionForPassword','connectionPasswordForUse','currentConnectionScope','clearConnectionForm','makeConnectionId',
+    'prepareImportPreview','importPreparedBackup','closeBackupDialogs','validGroupId','ensureSavedNetwork','connectSavedConnection','requestForSavedConnection']
+  const body = methods.map(name => {
+    const start = code.search(new RegExp('\\n  (?:async )?'+name+'\\('))
+    assert(start >= 0, name)
+    return code.slice(start, code.indexOf('\n  }',start)+4)
+  }).join('\n')
+  const notices = []
+  Object.assign(e.sandbox, { PerformanceSettings:{normalize:x=>x}, translate:x=>x,
+    promptAction:{showToast:({message})=>notices.push(message)} })
+  const {Page} = e.load('export class Page { '+body+' }','BackupImportPage')
+  return Object.assign(new Page(),{notices,savedConnections:[],savedConnectionsVersion:0,savedConnectionsLoadGeneration:0,
+    savedConnectionsCloudRevision:0,connectionGroups:[],password:'',passwordEditMode:'keep',savePageActive:true,
+    getUIContext(){return {showAlertDialog:d=>{this.dialog=d}}},onConnect(_file,r){this.request=r},
+    refreshSavedConnectionOnlineStates(){}})
 }
 
 let passed = 0
@@ -565,6 +593,213 @@ async function confirmLatest(e) {
     const result = await complete(e, e.service.restore(e.context, preview.preview.ticket))
     return { preview: preview.preview, result }
   }
+  await test('only a verified match keeps local security and OS binding across a changed record ID',async()=>{
+    for(const mode of ['merge','replace','cloud'])for(const encrypted of [true,false]){
+      const e=localEnvironment({encrypted}),p=importPage(e),scope=p.currentConnectionScope()
+      const ip='192.0.2.9',old={...localRow('same',ip),linkedDeviceId:'DeviceA',serverScope:scope}
+      e.options.set('saved-connections',JSON.stringify([old]))
+      e.options.set('remote-security-options',JSON.stringify({same:{lockAfterDisconnect:true,autoUnlock:true,privacyMode:true}}))
+      e.options.set('remote-os-password-server-binding',JSON.stringify({same:scope}))
+      const data=payload(e.clock.now-1000,['new-record-id'])
+      delete data.serverConfig
+      data.includesPasswords=encrypted
+      Object.assign(data.connections[0],{remoteId:ip,serverScope:scope,linkedDeviceId:'DeviceA',password:encrypted?'NEW_PASSWORD':''})
+      await p.loadSavedConnections()
+      if(mode==='cloud')assert.equal((await restoreFixture(e,data)).result.success,true)
+      else await p[mode+'ConnectionsFromBackup'](data)
+      await p.loadSavedConnections()
+      const record=p.savedConnections[0],security=e.sandbox.RemoteSecurityStore
+      assert.equal(record.id,'same');assert.equal(record.linkedDeviceId,'DeviceA')
+      assert.equal(record.password,encrypted&&mode!=='merge'?'NEW_PASSWORD':'OLD_PASSWORD')
+      assert.equal(security.isCurrentServer(record.id),true)
+      for(const field of ['lockAfterDisconnect','privacyMode','autoUnlock'])assert.equal(security.options(record.id)[field],true)
+    }
+  })
+  await test('real backup parser, local and cloud restore all reject blank and invisible endpoints before commit',async()=>{
+    for(const value of ['  ','\u200B\u200D\uFEFF']){
+      const e=localEnvironment(),p=importPage(e),data=payload(e.clock.now-1000,['same','second'])
+      delete data.serverConfig;data.connections[1].remoteId=value
+      await p.loadSavedConnections()
+      const before=new Map(e.options),assets=new Map(e.credentials)
+      await assert.rejects(p.replaceConnectionsFromBackup(data))
+      assert.equal((await restoreFixture(e,data)).result.success,false)
+      assert.deepEqual(e.options,before);assert.deepEqual(e.credentials,assets)
+      Object.assign(e.sandbox.util,{TextDecoder:class {},Base64Helper:class {}})
+      const backup=e.load(source('service/ConnectionBackupService.ets'),'RealBackup').ConnectionBackupService
+      const full=backup.createPayload(data.groups,data.connections,false)
+      assert.throws(()=>backup.parsePlainText(JSON.stringify(full)),/无效/)
+      full.connections[1].remoteId='987654321'
+      assert.equal(backup.parsePlainText(backup.createPlainText(full)).connections.length,2)
+    }
+  })
+  await test('distinct row IDs at one endpoint round-trip independently on a clean device',async()=>{
+    for(const mode of ['merge','replace','cloud']){
+      const e=localEnvironment({encrypted:true,options:{'saved-connections':'[]'}}),p=importPage(e)
+      const data=payload(e.clock.now-1000,['first','second']);delete data.serverConfig;data.includesPasswords=true
+      data.connections.forEach((r,i)=>Object.assign(r,{remoteId:'192.0.2.9',linkedDeviceId:'Device'+i,
+        serverScope:p.currentConnectionScope(),password:'PASSWORD_'+i}))
+      await p.loadSavedConnections()
+      if(mode==='cloud')assert.equal((await restoreFixture(e,data)).result.success,true)
+      else await p[mode+'ConnectionsFromBackup'](data)
+      await p.loadSavedConnections();p.remoteId='192.0.2.9'
+      assert.equal(p.savedConnections.length,2);assert.equal(p.connectionPasswordForUse(),'')
+      p.savedConnections.forEach((r,i)=>{assert.equal(r.linkedDeviceId,'Device'+i);assert.equal(r.password,'PASSWORD_'+i)})
+    }
+  })
+  await test('old metadata restores keep linked-ID enforcement and local credentials, even if row IDs differ',async()=>{
+    const ip='192.0.2.9'
+    for(const method of ['cloud','merge','replace']) for(const kind of ['v1','none']){
+      const e=localEnvironment(),p=importPage(e),E=e.sandbox.SavedConnectionEditing,scope=p.currentConnectionScope()
+      const original={...localRow('same',ip),linkedDeviceId:'RemoteA',serverScope:scope}
+      e.options.set('saved-connections',JSON.stringify([original]))
+      const data=payload(e.clock.now-1000,['different'])
+      Object.assign(data.connections[0],{remoteId:ip,serverScope:kind==='v1'?E.legacyNetwork('old-server.invalid','other-relay.invalid'):undefined})
+      delete data.serverConfig
+      await p.loadSavedConnections()
+      if(method==='cloud')assert.equal((await restoreFixture(e,data)).result.success,true)
+      else await p[method+'ConnectionsFromBackup'](data)
+      await p.loadSavedConnections();p.remoteId=ip
+      assert.equal(p.savedConnectionsLoadState,'ready')
+      assert.equal(p.savedConnections.length,1)
+      const r=p.savedConnections[0]
+      assert.equal(r.linkedDeviceId,'RemoteA');assert.equal(r.serverScope,scope)
+      assert.equal(p.connectionPasswordForUse(),'OLD_PASSWORD')
+      p.connectSavedConnection(r);assert.equal(p.request.draft.linkedDeviceId,'RemoteA')
+    }
+  })
+  await test('rotated key in an encrypted v1 backup never borrows the old OS trust, including after restart',async()=>{
+    for(const mode of ['cloud','replace','merge']){
+      const host='old-server.invalid',relay='old-relay.invalid',keyA='OLD_SERVER_KEY',keyB='NEW_SERVER_KEY'
+      const e=localEnvironment({encrypted:true}),p=importPage(e),E=e.sandbox.SavedConnectionEditing
+      const binding='remote-os-password-server-binding',security='remote-security-options'
+      e.options.set(binding,JSON.stringify({same:JSON.stringify([host,relay,keyA])}))
+      e.options.set(security,JSON.stringify({same:{autoUnlock:true,lockAfterDisconnect:true}}))
+      e.options.set('saved-connections',JSON.stringify([{...localRow(),serverScope:E.network(host,keyA)}]))
+      if(mode==='merge')e.credentials.delete('same') // merge only fills a missing secret
+      const data=payload(e.clock.now-1000,['same']);data.includesPasswords=true
+      data.serverConfig={idServer:host,relayServer:relay,apiServer:'',serverKey:keyB}
+      const v1=E.legacyNetwork(host,relay)
+      Object.assign(data.connections[0],{serverScope:v1,password:'BACKUP_PASSWORD'})
+      await p.loadSavedConnections()
+      if(mode==='cloud')assert.equal((await restoreFixture(e,data)).result.success,true)
+      else await p[mode+'ConnectionsFromBackup'](data)
+      const restarted=environment({options:Object.fromEntries(e.options),credentials:Object.fromEntries(e.credentials)})
+      const page=importPage(restarted);await page.loadSavedConnections();page.remoteId='123456789'
+      assert.equal(page.savedConnections[0].serverScope,v1)
+      assert.equal(await restarted.sandbox.CredentialStore.load('same'),'BACKUP_PASSWORD')
+      assert.equal(restarted.sandbox.RemoteSecurityStore.options('same').autoUnlock,false)
+      assert.equal(restarted.sandbox.RemoteSecurityStore.serverBinding('same'),'')
+      for(const key of [keyB,keyA]){
+        restarted.options.set('key',key)
+        assert.equal(page.connectionPasswordForUse(),'')
+        page.connectSavedConnection(page.savedConnections[0])
+        assert.equal(page.request,undefined);assert.ok(page.dialog)
+      }
+      assert.ok(e.logs.every(l=>!/BACKUP_PASSWORD|SERVER_KEY|server\.invalid/.test(l)))
+    }
+  })
+  await test('failed local import never reports success, clears old passwords or publishes partial rows',async()=>{
+    for(const replace of [true,false]) for(const fault of ['password','rows','group','stale']){
+      const e=localEnvironment(),p=importPage(e),data=payload(e.clock.now-1000,['first','second'])
+      data.includesPasswords=true
+      data.connections.forEach((r,i)=>{r.remoteId='123450'+i;r.password='NEW_PASSWORD'})
+      await p.loadSavedConnections()
+      const before=new Map(e.options),creds=new Map(e.credentials)
+      if(fault==='password')e.config.failStagedAddAt=2
+      if(fault==='rows')e.config.ignoreWriteKey='saved-connections'
+      if(fault==='group')e.config.ignoreWriteKey='saved-connection-groups'
+      if(fault==='stale')e.config.beforeCommit=opts=>opts.set('saved-connection-groups','[ ]')
+      p.prepareImportPreview(data);p.importReplaceExisting=replace
+      await p.importPreparedBackup()
+      assert.equal(p.notices.length,1);assert.match(p.notices[0],/失败/)
+      assert.equal(p.savedConnections.length,1);assert.equal(p.savedConnections[0].id,'same')
+      assert.equal(p.backupBusy,false);assert.equal(p.savingConnection,false)
+      if(fault==='stale')before.set('saved-connection-groups','[ ]')
+      assert.deepEqual(e.options,before);assert.deepEqual(e.credentials,creds)
+      assert.ok(e.logs.every(l=>!/OLD_PASSWORD|NEW_PASSWORD|PRIVATE_NAME/.test(l)))
+    }
+  })
+  await test('local encrypted import exposes the staged credential only after a verified commit',async()=>{
+    for(const replace of [true,false]){
+      const e=localEnvironment(),p=importPage(e),data=payload(e.clock.now-1000,['incoming'])
+      data.includesPasswords=true
+      Object.assign(data.connections[0],{remoteId:'123450',password:'NEW_PASSWORD',serverScope:p.currentConnectionScope()})
+      await p.loadSavedConnections()
+      e.config.beforeCommit=opts=>assert.equal(JSON.parse(opts.get('saved-connections')).length,1)
+      p.prepareImportPreview(data);p.importReplaceExisting=replace
+      await p.importPreparedBackup()
+      assert.match(p.notices.at(-1),/已导入/);assert.equal(p.savedConnections.length,replace?1:2)
+      const restarted=environment({options:Object.fromEntries(e.options),credentials:Object.fromEntries(e.credentials)})
+      const page=importPage(restarted);await page.loadSavedConnections()
+      page.remoteId='123450';assert.equal(page.connectionPasswordForUse(),'NEW_PASSWORD')
+      assert.equal(page.connectionGroups.length,1)
+      assert.ok(!e.options.get('saved-connections').includes('NEW_PASSWORD'))
+      if(!replace)assert.equal(await restarted.sandbox.CredentialStore.load('same'),'OLD_PASSWORD')
+    }
+  })
+  await test('ambiguous legacy endpoints and conflicting links preserve the original devices and passwords',async()=>{
+    const ip='192.0.2.9'
+    for(const mode of ['cloud','merge','replace'])for(const fault of ['ambiguous','conflict']){
+      const e=localEnvironment({credentials:{other:'OTHER_PASSWORD'}}),p=importPage(e),E=e.sandbox.SavedConnectionEditing
+      const a={...localRow('same',ip),serverScope:p.currentConnectionScope(),linkedDeviceId:'DeviceA'}
+      const b={...localRow('other',ip),serverScope:E.network('other.invalid','B'),linkedDeviceId:'DeviceB'}
+      e.options.set('saved-connections',JSON.stringify([a,b]));await p.loadSavedConnections()
+      const before=new Map(e.options),assets=new Map(e.credentials)
+      const data=payload(e.clock.now-1000,['new'])
+      delete data.serverConfig
+      Object.assign(data.connections[0],{remoteId:ip,serverScope:fault==='ambiguous'?E.legacyNetwork('old.invalid',''):a.serverScope})
+      if(fault==='conflict')data.connections[0].linkedDeviceId='DeviceB'
+      if(mode==='cloud')assert.equal((await restoreFixture(e,data)).result.success,false)
+      else await assert.rejects(p[mode+'ConnectionsFromBackup'](data))
+      assert.deepEqual(e.options,before);assert.deepEqual(e.credentials,assets)
+    }
+  })
+  await test('failed readback after a successful native import never discards the committed password',async()=>{
+    const e=localEnvironment(),p=importPage(e),data=payload(e.clock.now-1000,['incoming'])
+    data.includesPasswords=true
+    Object.assign(data.connections[0],{remoteId:'123450',password:'NEW_PASSWORD',serverScope:p.currentConnectionScope()})
+    await p.loadSavedConnections()
+    e.config.afterCommit=()=>{e.config.overrideRead=k=>k==='credential-aliases-v1'?'':undefined}
+    p.prepareImportPreview(data);await p.importPreparedBackup()
+    assert.equal(p.savedConnectionsLoadState,'failed');assert.equal(p.pendingImportPayload,undefined)
+    delete e.config.overrideRead;delete e.config.afterCommit
+    await p.loadSavedConnections()
+    assert.equal(p.savedConnectionsLoadState,'ready');assert.equal(p.savedConnections[1].groupId,'group')
+    p.remoteId='123450';assert.equal(p.connectionPasswordForUse(),'NEW_PASSWORD')
+  })
+  await test('stale previews and partial invalid backups cannot replace newer local connections',async()=>{
+    for(const fault of ['reload','group','before-preview','invalid']){
+      const e=localEnvironment(),p=importPage(e),data=payload(e.clock.now-1000,['incoming','bad'])
+      await p.loadSavedConnections()
+      if(fault==='before-preview'){
+        const changed = JSON.stringify([{id:'external',name:'another window'}])
+        e.options.set('saved-connection-groups',changed)
+        assert.throws(()=>p.prepareImportPreview(data))
+        await assert.rejects(p.mergeConnectionsFromBackup(data))
+        assert.equal(e.options.get('saved-connection-groups'),changed)
+      }else if(fault==='invalid'){
+        data.connections[1].remoteId=' '
+        assert.throws(()=>p.prepareImportPreview(data))
+        await assert.rejects(p.replaceConnectionsFromBackup(data))
+      }else{
+        p.prepareImportPreview(data);p.importReplaceExisting=true
+        if(fault==='reload')await p.loadSavedConnections()
+        else e.options.set('saved-connection-groups','[ ]')
+        await p.importPreparedBackup()
+        assert.equal(p.pendingImportPayload,undefined);assert.equal(p.savedConnectionsLoadState,'ready')
+      }
+      assert.equal(JSON.parse(e.options.get('saved-connections'))[0].id,'same')
+      assert.equal(await e.sandbox.CredentialStore.loadStrict('same'),'OLD_PASSWORD')
+    }
+  })
+  await test('unmigrated credentials block cloud upload and cannot overwrite a concurrently saved password',async()=>{
+    const e=localEnvironment({options:{'saved-connections':JSON.stringify([{...localRow(),passwordEnc:'OLD_INLINE'}])}})
+    const result=await complete(e,e.service.upload(e.context))
+    assert.equal(result.success,false);assert.equal(e.cloudSnapshots().length,0)
+    await assert.rejects(e.sandbox.CredentialStore.migrateInline('same','OLD_INLINE'))
+    assert.equal(await e.sandbox.CredentialStore.loadStrict('same'),'OLD_PASSWORD')
+    assert.ok(e.logs.every(l=>!/OLD_INLINE|OLD_PASSWORD/.test(l)))
+  })
   await test('encrypted upload never publishes a password snapshot changed while it was read', async () => {
     const e = localEnvironment({ options: { 'cloud-sync-include-secrets': '1' } }), store = e.sandbox.CredentialStore
     const load = store.loadStrict.bind(store)
@@ -666,6 +901,36 @@ async function confirmLatest(e) {
     const { result } = await restoreFixture(e, data)
     assert.equal(result.success, true); assert.equal(await e.sandbox.CredentialStore.load('same'), '')
     assert.equal(e.credentials.get('same'), 'OLD_PASSWORD')
+  })
+  await test('pre-upgrade and current cloud backups do not attach an old password to a new server', async () => {
+    const legacy = 'network-v1-' + 'a'.repeat(16), current = 'network-v2-' + 'b'.repeat(64)
+    for (const [before, incoming, encrypted] of [
+      [current, legacy, false], [legacy, current, false], [current, undefined, false],
+      [current, legacy, true], [current, undefined, true], [undefined, current, false]
+    ]) {
+      const e = localEnvironment({encrypted, options:{
+        'saved-connections':JSON.stringify([{...localRow(), serverScope:before}])
+      }})
+      const data = payload(e.clock.now - 1000, ['same'])
+      data.connections[0].serverScope = incoming
+      data.includesPasswords = encrypted
+      data.connections[0].password = encrypted ? 'BACKUP_PASSWORD' : ''
+      data.serverConfig = {idServer:'',relayServer:'',apiServer:'',serverKey:''}
+      const {result} = await restoreFixture(e, data)
+      assert.equal(result.success,true)
+      const row = JSON.parse(e.options.get('saved-connections'))[0]
+      assert.equal(row.serverScope, encrypted ? incoming : before)
+      assert.equal(await e.sandbox.CredentialStore.load('same'),encrypted ? 'BACKUP_PASSWORD' : 'OLD_PASSWORD')
+    }
+  })
+  await test('different v2 networks with the same record ID fail before credential staging', async () => {
+    const e = localEnvironment({options:{'saved-connections': JSON.stringify([{...localRow(),serverScope:'network-v2-'+'a'.repeat(64)}])}})
+    const data = payload(e.clock.now - 1000,['same'])
+    data.connections[0].serverScope='network-v2-'+'b'.repeat(64)
+    data.serverConfig={idServer:'',relayServer:'',apiServer:'',serverKey:''}
+    const {result}=await restoreFixture(e,data)
+    assert.equal(result.success,false)
+    assert.equal(await e.sandbox.CredentialStore.load('same'),'OLD_PASSWORD')
   })
   await test('plain restore copies a matched peer password to a new alias without sharing assets', async () => {
     const e = localEnvironment(), data = payload(e.clock.now - 1000, ['other-id'])
@@ -980,6 +1245,12 @@ async function confirmLatest(e) {
     assert.equal(e.cloudSnapshots().length, 31)
   })
   await test('malformed local connection/group data never becomes an uploaded empty backup', async () => {
+    for (const badRows of [[localRow('same', '\u200b\t')], [localRow(),localRow('same','other')]]) {
+      const e = localEnvironment({options:{'saved-connections':JSON.stringify(badRows)}})
+      const result = await complete(e,e.service.upload(e.context))
+      assert.equal(result.success,false)
+      assert.equal(e.options.get('saved-connections'),JSON.stringify(badRows))
+    }
     for (const key of ['saved-connections', 'saved-connection-groups']) {
       const e = environment(); e.options.set(key, '{')
       const result = await complete(e, e.service.syncNow(e.context))
@@ -990,23 +1261,19 @@ async function confirmLatest(e) {
   await test('late homepage loads cannot erase restored rows or clear them after an old error', async () => {
     for (const rejectOld of [false, true]) {
       const e = fresh()
-      const page = source('pages/ConnectionPage.ets')
-      const method = page.slice(page.indexOf('  async loadSavedConnections():'), page.indexOf('  persistSavedConnections('))
-      const { Page } = e.load(`export class Page { ${method} }`, 'CloudHomepageLoad')
-      e.sandbox.PerformanceSettings = { normalize: x => x }
+      const ui = importPage(e)
       let resolveOld, reject
       const oldPassword = new Promise((ok, fail) => { resolveOld = ok; reject = fail })
-      e.sandbox.CredentialStore.load = id => id === 'old' ? oldPassword : Promise.resolve('')
-      const ui = new Page()
-      Object.assign(ui, { savedConnectionsLoadGeneration: 0, savedConnectionsVersion: 0, normalizeRemoteId: x => x,
-        cloneSavedConnections: x => x, validGroupId: x => x, refreshSavedConnectionOnlineStates() {},
-        persistSavedConnections: rows => e.options.set('saved-connections', JSON.stringify(rows)) })
+      e.sandbox.CredentialStore.loadStrict = id => id === 'old' ? oldPassword : Promise.resolve('')
       e.options.set('saved-connections', JSON.stringify(payload(e.clock.now, ['old']).connections))
       const first = ui.loadSavedConnections()
+      e.options.set('saved-connection-groups', JSON.stringify([{id:'group',name:'Restored'}]))
       e.options.set('saved-connections', JSON.stringify(payload(e.clock.now, ['restored']).connections))
       await ui.loadSavedConnections()
       if (rejectOld) reject(new Error('old load failed')); else resolveOld('')
       await first
+      assert.equal(ui.savedConnectionsLoadState, 'ready')
+      assert.equal(ui.connectionGroups[0].name, 'Restored')
       assert.equal(ui.savedConnections[0].id, 'restored')
       assert.equal(JSON.parse(e.options.get('saved-connections'))[0].id, 'restored')
     }

@@ -28,7 +28,7 @@ assert.match(page, /keyboardToolsCollapsed/,
   'The shortcut bar must support a compact collapsed state');
 assert.match(page, /@State keyboardToolsCollapsed: boolean = true;/,
   'Remote sessions must start with the shortcut overlay collapsed');
-assert.match(page, /if \(this\.connectionStatus === ConnectionStatus\.CONNECTED && !this\.fileOnly && !this\.keyboardToolsCollapsed\) \{\s*this\.buildKeyboardShortcutOverlay\(\);\s*\}/,
+assert.match(page, /if \(this\.connectionStatus === ConnectionStatus\.CONNECTED && !this\.fileOnly &&\s*this\.foldHoverTop === 0 && !this\.keyboardToolsCollapsed\) \{\s*this\.buildKeyboardShortcutOverlay\(\);\s*\}/,
   'Shortcut access must not depend on opening the local software keyboard');
 assert.match(page, /this\.toggleControlMenu\(category\)/,
   'Unified keyboard button must open the paged shortcut popup without opening the IME');
@@ -65,13 +65,16 @@ for (const label of ['Ctrl+Shift+Esc', 'Ctrl+Shift+Del', 'Alt+F4', 'Ctrl+Alt+Del
 }
 assert.match(page, /KEYBOARD_CAPTURE_SENTINEL/,
   'The hidden input needs sentinel text so Backspace works when the field appears empty');
-assert.match(page, /sendKeyboardTextSegment\(text: string\)/,
+assert.match(page, /sendKeyboardTextSegment\(text: string, editId: number = 0\)/,
   'Committed text must be routed separately from control keys');
 assert.match(page, /modifierMask !== 0 && keyCode > 0/,
   'Printable soft-keyboard shortcuts must preserve latched toolbar modifiers');
-const textStart = page.indexOf('  sendKeyboardText(text: string):');
+const textStart = page.indexOf('  sendKeyboardText(text: string, editId: number = 0):');
+assert(textStart >= 0, 'Find the real IME text handler');
 const textEnd = page.indexOf('\n  }', textStart);
 const sendTextMethod = page.slice(textStart, textEnd);
+assert.match(sendTextMethod, /return this\.sendKeyboardTextSegment\(text, editId\)/,
+  'The editable text route must preserve the input method edit identifier');
 assert.match(sendTextMethod, /text\.includes\('\\n'\).*text\.includes\('\\r'\)/,
   'Text containing a newline must not be treated as manual Enter');
 assert.doesNotMatch(sendTextMethod, /sendControlKey\(13\)/,
@@ -134,8 +137,10 @@ for (const name of ['RemoteToolbar', 'KeyboardTools']) {
   }
 }
 console.log('PASS consistent floating-panel transitions and stable anchors');
+assert.match(page, /const FLOATING_LAUNCHER_HEIGHT: number = 46;/);
 for (const name of ['RemoteToolbar', 'KeyboardTools']) {
-  assert.match(page, new RegExp(`get${name}CollapsedSize\\(\\): number \\{\\s*return 54;`));
+  const size = name === 'RemoteToolbar' ? 'FLOATING_LAUNCHER_HEIGHT' : '54';
+  assert.match(page, new RegExp(`get${name}CollapsedSize\\(\\): number \\{\\s*return ${size};`));
   assert.match(page, new RegExp(`\\.width\\(this.get${name}CurrentWidth\\(\\)\\)`),
     'A persistent outer panel must animate its width instead of swapping two backgrounds');
 }

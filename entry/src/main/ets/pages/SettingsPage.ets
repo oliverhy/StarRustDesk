@@ -29,6 +29,7 @@ import { CloudBackupHistoryDialog } from '../widget/CloudBackupHistoryDialog'
 import { PeerOnlinePreference } from '../service/PeerOnlinePreference'
 import { ThemePreference } from '../service/ThemePreference'
 import { InsecureConsentStore } from '../service/InsecureConsentStore'
+import { PcHostDemo } from '../service/PcHostDemo'
 
 const QQ_GROUP_NUMBER: string = '221568948'
 const LANGUAGE_OPTIONS: SettingsChoice[] = [
@@ -99,6 +100,7 @@ function settingsCard(dark: boolean, compact: boolean) {
 @Component
 export struct SettingsPage {
   @StorageLink('sunshineTestAvailable') private sunshineAvailable: boolean = false
+  @StorageLink('pcHostAvailable') private pcHostAvailable: boolean = false
   @StorageLink('sunshineTestEnabled') private sunshineEnabled: boolean = false
   @StorageLink('uiLanguage') uiLanguage: string = 'zh-Hans'
   @StorageLink('uiLanguagePreference') uiLanguagePreference: string = 'system'
@@ -357,6 +359,21 @@ export struct SettingsPage {
   buildCategoryContent(category: string) {
     if (category === 'home') {
       this.buildCategoryGroup('常用设置', ['personal', 'remote', 'network'])
+      if (this.pcHostAvailable) {
+        Column() {
+          SettingsCategoryItem({
+            title: '允许控制本机（Beta）', description: '固定 ID、临时协助与可信设备 · 默认关闭', icon: 'screen',
+            compact: this.compact(), featured: true, itemId: 'settings-pc-host',
+            onAction: () => {
+              if (PcHostDemo.mayOpen()) {
+                this.getUIContext().getRouter().pushUrl({ url: 'pages/PcHostPage' }).catch(() => {
+                  this.getUIContext().getPromptAction().showToast({ message: '暂时无法打开本机控制，请重试' })
+                })
+              }
+            }
+          })
+        }.settingsCard(this.isDarkMode, this.compact())
+      }
       this.buildCategoryGroup('数据与支持', ['backup', 'diagnostics'])
       this.buildSunshineExperiment()
       this.buildAboutCard()

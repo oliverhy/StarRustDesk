@@ -23,11 +23,13 @@ export function manualSplitKeyboardLayout(width: number, height: number, imeInse
   return { top: Math.max(1, Math.min(line, height - inset)), lowerStart, lowerHeight: height - lowerStart };
 }
 
-export function isFoldHoverPosture(half: boolean, inner: boolean, angles: number[], active: boolean): boolean {
+const HOVER_ANGLE_LIMIT_DEGREES: number = 125;
+
+export function isFoldHoverPosture(half: boolean, inner: boolean, angles: number[]): boolean {
   if (!half || !inner || angles.length > 1) return false;
   if (angles.length === 0) return true;
   const angle = angles[0];
-  return Number.isFinite(angle) && angle >= (active ? 65 : 75) && angle <= (active ? 120 : 110);
+  return Number.isFinite(angle) && angle > 0 && angle < HOVER_ANGLE_LIMIT_DEGREES;
 }
 
 // All dimensions are window-local vp, projected from the physical fold.

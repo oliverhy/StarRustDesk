@@ -6,6 +6,8 @@ const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_module
 const root = path.resolve(__dirname, '..');
 const read = p => fs.readFileSync(path.join(root, p), 'utf8');
 const options = new Map();
+const state = new Map();
+const storageState = { get: key => state.get(key) ?? 0, setOrCreate: (key, value) => state.set(key, value) };
 let stored, sequence = 0, pending = [], calls = [], clearWait, loads = 0;
 const vault = {
   load: async () => { loads++; return stored; },
@@ -14,7 +16,7 @@ const vault = {
 };
 let transportContext = '';
 const diagnostics = [];
-const native = { getOption: key => options.get(key) || '', setOption: (key, value) => options.set(key, value), getDeviceName: () => 'test device',
+const native = { getOption: key => options.get(key) || '', setOption: (key, value) => { options.set(key, value); return 0; }, getDeviceName: () => 'test device',
   appendDiagnosticLog: (component, message) => diagnostics.push({ component, message }),
   setApiAccountContext: json => { transportContext = json; return 0; } };
 class Request {
@@ -44,9 +46,10 @@ const rcp = {
 function load(file, extra = {}) {
   const js = ts.transpileModule(read(file), { compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS } }).outputText;
   const context = {
-    exports: {}, Uint8Array, ArrayBuffer, AppStorage: { get: () => 0, setOrCreate: () => {} },
+    exports: {}, Uint8Array, ArrayBuffer, AppStorage: storageState,
+    setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
     require: name => {
-      if (name === '@kit.ArkTS') return { url: { URL }, util: { generateRandomUUID: () => `uuid-${++sequence}`, TextEncoder: class { encodeInto(text) { return new TextEncoder().encode(text); } }, TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) } } };
+      if (name === '@kit.ArkTS') return { url: { URL }, util: { generateRandomUUID: () => `uuid-${++sequence}`, TextEncoder: class { static create() { return new this(); } encodeInto(text) { return new TextEncoder().encode(text); } }, TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) } } };
       if (name === '@kit.RemoteCommunicationKit') return { rcp };
       if (name === './RustDeskNapi') return { RustDeskNapi: native };
       if (name === './ApiAccountStore') return { ApiAccountStore: vault };
@@ -58,7 +61,8 @@ function load(file, extra = {}) {
   vm.runInNewContext(js, context);
   return context.exports;
 }
-const exported = load('entry/src/main/ets/service/RustDeskApiService.ets');
+const policy = require('./api-connection-policy-fixture.cjs')(native, storageState);
+const exported = load('entry/src/main/ets/service/RustDeskApiService.ets', { './ApiConnectionPolicy': { ApiConnectionPolicy: policy } });
 const Api = exported.RustDeskApiService;
 function respond(body, path, status) { pending.push({ body, path, status }); }
 async function login(api, provider = 'official') {
@@ -194,7 +198,10 @@ async function login(api, provider = 'official') {
   respond({ type: 'access_token', access_token: 'not-remembered-token' });
   assert.equal(await oneTime.login('alice', 'password', false), true);
   assert.equal(stored, undefined, 'successful non-remembered login removes an older saved session');
-  const Import = load('entry/src/main/ets/service/ApiAddressBookImport.ets', { './RustDeskApiService': exported }).ApiAddressBookImport;
+  const fixture = require('./address-book-fixture.cjs');
+  native.commitCloudRestore = fixture.commit(options);
+  const Import = load('entry/src/main/ets/service/ApiAddressBookImport.ets', { './RustDeskApiService': exported,
+    '../model/SavedConnectionEditing': fixture.editing() }).ApiAddressBookImport;
   options.set('saved-connections', JSON.stringify([{ id: 'old', remoteId: '123', name: 'keep', credentialAlias: 'old' }]));
   assert.equal(Import.importSelected({ name: 'Team' }, [{ id: '123', name: 'overwrite' }, { id: '456', name: 'new' }]), 1);
   const savedRows = JSON.parse(options.get('saved-connections')); assert.equal(savedRows[0].name, 'keep'); assert.equal(savedRows[0].credentialAlias, 'old');
@@ -364,6 +371,189 @@ async function login(api, provider = 'official') {
   removalFails = false;
   const saving = Store.save(longSession); const clearing = Store.clear();
   await Promise.all([saving, clearing]); assert.equal(await Store.load(), undefined);
+
+  options.clear();
+  const server = 'https://same.test:21114';
+  const idServer = 'same.test:21116';
+  const key = Buffer.alloc(32, 7).toString('base64');
+  options.set('api-server', server); options.set('custom-rendezvous-server', idServer); options.set('key', key);
+  const old = { server, username: 'alice', provider: 'official', token: 'saved-only', allowHttp: false,
+    boundRendezvous: '', boundKey: '' };
+  const restoreAs = async snapshot => {
+    stored = { ...snapshot };
+    const api = new Api(); respond({ name: 'alice' }, '/api/currentUser');
+    assert.equal(await api.restore(), true); return api;
+  };
+  const notice = 'showProConnectionNotice';
+  await restoreAs({ ...old, provider: 'thirdParty' });
+  assert.equal(state.get(notice), false);
+  await restoreAs({ ...old, boundRendezvous: idServer, boundKey: key });
+  assert.equal(state.get(notice), false); assert.equal(JSON.parse(transportContext).token, old.token);
+  const restoredOnly = await restoreAs(old);
+  assert.equal(state.get(notice), true); assert.equal(transportContext, '');
+  assert.deepEqual(stored, old, 'restore does not migrate address book permissions');
+  assert.equal(options.has('api-pro-connection-notice-v1'), false, 'do not consume notice before display');
+  policy.noticeShown();
+  const scope = policy.proScope(server, false); assert(scope);
+  await restoredOnly.prepareConnection(); assert.equal(transportContext, '');
+  await restoreAs(old);
+  assert.equal(state.get(notice), false, 'old session prompted only once');
+  options.delete('api-pro-connection-notice-v1');
+  const fresh = new Api();
+  fresh.configure(server, 'official', false);
+  respond({ type: 'access_token', access_token: 'only-book' });
+  await fresh.login('alice', 'password', true, false);
+  assert.equal(policy.preselect(scope), false);
+  await restoreAs(stored); assert.equal(state.get(notice), false, 'fresh opt-out is not a migration');
+  assert.equal(transportContext, '');
+  assert.equal(policy.remember(scope, true), true);
+  await restoreAs(stored); assert.equal(transportContext, '', 'saved preference cannot upgrade a restored session');
+  fresh.configure(server, 'official', false);
+  respond({ type: 'tfa_check', secret: 'fake' });
+  assert.equal(await fresh.login('alice', 'password', false, true), false);
+  options.set('key', Buffer.alloc(32, 9).toString('base64'));
+  const beforeVerify = calls.length;
+  await assert.rejects(fresh.verify('123456'), /配置已改变/);
+  assert.equal(calls.length, beforeVerify, 'no new verification request to a changed network');
+  assert.equal(fresh.isLoggedIn(), false); assert.equal(transportContext, '');
+  assert.equal(stored.token, 'only-book');
+  options.set('key', key);
+  const loginWithBrowser = new Api();
+  loginWithBrowser.configure(server, 'official', false);
+  respond(['oidc/pro']); await loginWithBrowser.loginOptions();
+  respond({ code: 'fake', url: 'https://login.test/' });
+  await loginWithBrowser.startWebLogin('pro', false, policy.preselect(scope));
+  pending.push({ body: { type: 'access_token', access_token: 'must-not-bind' },
+    check: () => options.set('api-server', 'https://other.test') });
+  await assert.rejects(loginWithBrowser.pollWebLogin(), /配置已改变/);
+  assert.equal(transportContext, ''); assert.equal(stored.token, 'only-book');
+  assert.equal(options.get('api-server'), 'https://other.test');
+  options.set('api-server', server);
+  const noCrossBinding = new Api(); noCrossBinding.configure(Api.PUBLIC_API, 'official', false);
+  await assert.rejects(noCrossBinding.login('alice', 'password', false, true), /官方账号/);
+  assert.equal(transportContext, '');
+  fresh.configure(server, 'official', false);
+  respond({ type: 'access_token', access_token: 'new-session' });
+  await fresh.login('alice', 'password', false, policy.preselect(scope));
+  assert.equal(JSON.parse(transportContext).token, 'new-session');
+  respond({}); await fresh.logout();
+  assert.equal(stored, undefined); assert.equal(transportContext, '');
+  assert(policy.preselect(scope), 'remembering the checkbox is independent of remembering credentials');
+  assert.equal(options.get('api-pro-connection-choices-v1'), '1' + scope);
+  console.log('PASS one-time upgrade notice, explicit consent, restored sessions, changing key during 2FA and logout');
+  const interruptedRestore = new Api();
+  stored = { ...old, boundRendezvous: idServer, boundKey: key };
+  pending.push({ body: { name: 'alice' }, check: () => interruptedRestore.cancel() });
+  await assert.rejects(interruptedRestore.restore(), /取消/);
+  assert(!interruptedRestore.isLoggedIn());
+  assert.equal(transportContext, ''); assert.equal(stored.token, old.token);
+  const active = exported.AccountSession.getApi();
+  stored = { ...old };
+  respond({ name: 'alice' }); await active.restore();
+  assert.equal(active.connectionAuthorizationState(), 'book_only');
+  const draft = active.beginReverification();
+  draft.configure(server, 'official', false);
+  respond({}, '/api/login', 401);
+  await assert.rejects(draft.login('alice', 'wrong', true, true), /登录验证/);
+  assert(active.isLoggedIn()); assert.equal(transportContext, ''); assert.deepEqual(stored, old);
+  respond({ type: 'email_check', secret: 'challenge-fixture' });
+  assert(!await draft.login('alice', 'password', true, true));
+  assert.equal(exported.AccountSession.getApi(), active);
+  assert.equal(transportContext, ''); assert.deepEqual(stored, old);
+  respond({ type: 'access_token', access_token: 'fixture-reverified' });
+  assert(await draft.verify('654321'));
+  assert.equal(exported.AccountSession.getApi(), draft);
+  assert.equal(draft.connectionAuthorizationState(), 'ready');
+  assert(!active.isLoggedIn()); assert.equal(stored.boundKey, key);
+  const canceledLogin = draft.beginReverification();
+  canceledLogin.configure(server, 'official', false);
+  respond({ type: 'tfa_check', secret: 'challenge-fixture' });
+  assert(!await canceledLogin.login('alice', 'password', true, false));
+  canceledLogin.cancel();
+  assert.equal(JSON.parse(transportContext).token, 'fixture-reverified');
+  assert.equal(stored.boundRendezvous, idServer);
+  const setContext = native.setApiAccountContext;
+  native.setApiAccountContext = json => json ? -1 : setContext('');
+  await assert.rejects(draft.prepareConnection(), e => e.kind === 'transport_rejected');
+  assert.equal(draft.connectionAuthorizationState(), 'rejected');
+  assert.match(draft.connectionAuthorizationHint(), /本机.*公钥/);
+  assert(!draft.addressBookScopeCurrent(draft.sessionRevision()));
+  assert.equal(await draft.personalCredential('777001'), undefined);
+  assert.equal(transportContext, '');
+  native.setApiAccountContext = setContext;
+  await draft.prepareConnection();
+  assert.equal(draft.connectionAuthorizationState(), 'ready');
+  assert.equal(draft.warning, '');
+  console.log('PASS native rejection is not remote denial; upgrade preserves previous account until full verification');
+  // Use both real services; only the HTTP transport, secure store, and final native dial are fakes.
+  {
+    const dials = [];
+    const fixture = {
+      exports: {}, AccountSession: exported.AccountSession, ApiFailure: exported.ApiFailure,
+      RemotePeerPreferences: class { get() { return ''; } dispose() {} },
+      RemoteSessionBackgroundTask: { syncForConnectionStatus() {} },
+      ConnectionStatus: { CONNECTING: 1, CONNECTED: 2, WAITING_PASSWORD: 5 },
+      RustDeskNapi: { ...native, setGameMode() {}, setHighPerformance() {}, setPerformancePreset() {},
+        getConnectionTransport: () => 1, connectWithServer(...args) { dials.push(args); return 0; } }
+    };
+    const src = read('entry/src/main/ets/service/ConnectionService.ets').replace(/^import .*\r?\n/gm, '');
+    vm.runInNewContext(ts.transpileModule(src, { compilerOptions: {
+      target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS
+    } }).outputText, fixture);
+    const gate = fixture.exports.ConnectionService;
+    gate.resetTransientInputState = gate.recordNetworkSnapshot = () => {};
+    options.set('diagnostic-log-enabled', '1');
+    const hash = Buffer.alloc(32, 11).toString('base64');
+    const id = '777001';
+    const book = { guid: 'personal', legacy: false, shared: false };
+    const dial = (book, password = '', peer = id) => gate.connect(peer, password, 'smooth', false, undefined, '', false, book);
+    const queuePersonal = rows => {
+      respond({ guid: 'personal' }, '/api/ab/personal');
+      respond({ data: rows, total: rows.length }, '/api/ab/peers?current=1&pageSize=100&ab=personal');
+    };
+    const initial = calls.length;
+    await dial(undefined, 'typed-or-stored'); await dial(undefined, '', '192.0.2.9:21118');
+    assert.equal(calls.length, initial); assert.equal(dials[0][1], 'typed-or-stored');
+    assert(!dials[0].at(-1) && !dials[1].at(-1));
+    queuePersonal([{ id, hash }]); await dial();
+    assert.equal(dials.at(-1).at(-1).kind, 1); assert.equal(dials.at(-1).at(-1).value, hash);
+    assert.equal(dials.at(-1)[1], ''); assert(gate.verifiedIdOnly);
+    gate.observeSession(2); assert(!gate.addressBookCredential);
+    await dial(book); assert.equal(calls.length, initial + 2, 'warm personal hit skips repeated requests');
+    gate.observeSession(5); assert(!draft.personalHash);
+    queuePersonal([{ id }]); await dial(book);
+    assert.equal(dials.at(-1).at(-1), undefined); assert(gate.verifiedIdOnly);
+    assert.equal(dials.at(-1)[5], false, 'no insecure fallback for an explicit book without a password');
+    queuePersonal([]); await dial(); assert.equal(dials.at(-1).at(-1), undefined);
+    const count = dials.length;
+    queuePersonal([]); await assert.rejects(dial(book), /不可用/);
+    queuePersonal([{ id, same_server: false, hash }]); await assert.rejects(dial(), /不属于/);
+    queuePersonal([{ id, hash: 'invalid' }]); await assert.rejects(dial(), /没有可用/);
+    respond({}, '/api/ab/personal', 403); await assert.rejects(dial(), e => e.kind === 'permission_denied');
+    assert.equal(dials.length, count);
+    const beforeJoin = calls.length;
+    queuePersonal([{ id, hash }]);
+    const both = await Promise.all([draft.personalCredential(id), draft.personalCredential(id)]);
+    assert.equal(calls.length, beforeJoin + 2); assert(both.every(x => x.value === hash));
+    draft.personalHash.created -= 15001;
+    queuePersonal([{ id, hash }]); await dial(); assert.equal(calls.length, beforeJoin + 4);
+    respond({}, '/api/ab/peers?current=1&pageSize=100&ab=personal', 403);
+    await assert.rejects(draft.browsePeers(book), /权限/); assert(!draft.personalHash);
+    queuePersonal([{ id, hash }]); await dial();
+    const snapshot = JSON.stringify([...options.entries()]) + JSON.stringify(stored) + JSON.stringify(diagnostics);
+    assert(!snapshot.includes(hash) && !snapshot.includes('typed-or-stored'));
+    options.set('key', 'new-key'); draft.onNetworkChanged();
+    assert(!draft.personalHash); assert.equal(transportContext, '');
+    assert.equal(draft.connectionAuthorizationState(), 'changed');
+    assert.equal(await draft.personalCredential(id), undefined);
+    options.set('key', key); draft.onNetworkChanged();
+    queuePersonal([{ id, hash }]); await dial();
+    respond({}, '/api/ab/personal', 401);
+    await assert.rejects(draft.personalCredential('888002'), /过期/);
+    assert(!draft.isLoggedIn() && !draft.personalHash); assert.equal(transportContext, '');
+    assert.equal(pending.length, 0);
+    console.log('PASS real login and connection gates, password priority, personal-only cache and protected empty challenge');
+  }
   assert.equal(pending.length, 0);
   console.log('PASS official/third-party API login, 2FA, legacy/shared/pagination, HTTPS, redirects, tokens, cancellation and safe import');
 })().catch(error => { console.error(error); process.exitCode = 1; });

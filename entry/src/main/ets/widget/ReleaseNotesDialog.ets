@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.18'
-export const RELEASE_NOTES_BUILD: string = '2000018'
+export const RELEASE_NOTES_VERSION: string = '2.0.23'
+export const RELEASE_NOTES_BUILD: string = '2000023'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,35 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.0.23（2000023）· 鸿蒙 PC 被控与连接管理', [
+            '鸿蒙 PC 新增「允许控制本机（Beta）」，默认关闭。支持临时协助、固定 ID 和可信设备后台控制。',
+            '仅更换中继服务器时可继续使用已保存的连接和密码。旧记录无法自动确认时会提示核对服务器。',
+            '同一地址有多条记录时可手动选择，避免误用其他设备的密码。',
+            '优化地址簿同步、分组保存和备份恢复。IP 直连地址默认不参与双向同步，可按次勾选。',
+            '折叠屏悬停分屏角度调整为小于 125°，方便边看画面边操作。'
+          ])
+          this.buildSection('2.0.22（2000022）· 复制粘贴与画面恢复', [
+            '修复鸿蒙 PC 切回远控窗口后首次粘贴偶尔无效的问题，确保粘贴和回车按顺序执行。',
+            '优化快捷键识别，减少连续复制粘贴时的漏贴和重复粘贴。',
+            '优化窗口大小变化和全屏切换后的画面恢复，减少远控画面卡住的情况。',
+            '完善脱敏诊断日志，方便排查粘贴延迟和画面卡顿问题。'
+          ])
+          this.buildSection('2.0.21（2000021）· 连接密码与远端确认', [
+            '修复未保存密码时部分设备连接超时的问题，支持输入密码或等待对方接受。',
+            '已保存的密码失效时，重新输入后可在登录成功时更新密码。',
+            '优化密码框的键盘输入，切换应用再返回时保留本次已输入的内容。'
+          ])
+          this.buildSection('2.0.20（2000020）· 账号认证与地址簿连接', [
+            '自建 Server Pro 在满足安全条件时默认勾选连接认证，并记住你的选择。',
+            '从首页连接设备时，可使用个人地址簿中已保存的凭证，减少重复输入密码。',
+            '地址簿未保存密码时也能发起连接，按远端要求输入密码或等待确认。',
+            '新增账号认证状态和重新验证入口，方便排查登录、权限和公钥配置问题。'
+          ])
+          this.buildSection('2.0.19（2000019）· 跨设备复制粘贴', [
+            '优化鸿蒙 PC 与 Mac 之间的双向文字同步，减少复制后等待的时间。',
+            '修复快速使用复制、粘贴快捷键时偶尔失效或重复触发的问题。',
+            '切换窗口或剪贴板内容变化时，取消待执行的粘贴，避免误贴旧内容。'
+          ])
           this.buildSection('2.0.18（2000018）· 登录与阔直屏适配', [
             '自建服务器先校验账号，只有被控端要求时才提示输入连接密码；密码输错可在当前连接重试。',
             '区分仅登录地址簿与已授权远控连接，改进账号校验提示，保留加密和二次验证。',

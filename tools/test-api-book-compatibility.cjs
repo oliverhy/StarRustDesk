@@ -2,17 +2,22 @@ const fs = require('node:fs'), path = require('node:path'), vm = require('node:v
 const assert = require('node:assert/strict');
 const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
 const options = new Map(), cache = new Map();
+const fixture = require('./address-book-fixture.cjs'), editing = fixture.editing();
 let sequence = 0, localWrites = 0;
 const native = {
+  commitCloudRestore: fixture.commit(options, { afterCommit: () => { localWrites++; } }),
   getOption: key => options.get(key) || '',
   setOption: (key, value) => { localWrites++; options.set(key, value); },
   appendDiagnosticLog() {},
-  setApiAccountContext() {}
+  setApiAccountContext() { return 0; }
 };
 function load(name) {
   if (cache.has(name)) return cache.get(name);
-  const context = { exports: {}, AppStorage: { get: () => 0, setOrCreate() {} }, require: id => {
+  const context = { exports: {}, setTimeout: (cb, ms) => setTimeout(cb, ms).unref(), clearTimeout,
+    AppStorage: { get: () => 0, setOrCreate() {} }, require: id => {
+    if (id === './ApiConnectionPolicy') return { ApiConnectionPolicy: require('./api-connection-policy-fixture.cjs')(native) };
     if (id === './RustDeskNapi') return { RustDeskNapi: native };
+    if (id === '../model/SavedConnectionEditing') return editing;
     if (id === './CloudSyncService') return { CloudSyncService: { markLocalChanged() {} } };
     if (id === './ApiAccountStore') return { ApiAccountStore: {} };
     if (id === '@kit.RemoteCommunicationKit') return { rcp: {} };
@@ -39,7 +44,8 @@ const ids = [ '123456789', 'device-name_1', 'device.example', '192.168.1.2', '19
   '[::ffff:192.0.2.1]:65535', '1:2:3:4:5:6:7:8' ];
 for (const id of ids) {
   assert(Api.validPeerId(id), `valid endpoint: ${id}`);
-  assert(Sync.syncableId(id), `syncable endpoint: ${id}`);
+  assert(Sync.syncableId(id, true), `syncable endpoint: ${id}`);
+  if (id.includes(':') || id.startsWith('192.')) assert(!Sync.syncableId(id), 'IP sync requires opt-in');
 }
 for (const id of ['', 'a'.repeat(65), 'bad id', '256.0.0.1', '192.168.1', '192.168.01.1',
   '[2001:db8::1', '2001:db8::1]', '[192.168.1.1]', '[gggg::1]:21118', '[::1]:0', '[::1]:65536',
@@ -89,7 +95,7 @@ async function fetch(replies, strict, count) {
   // Reproduce the data-loss bug through production preview/apply, not only peers().
   const api = new Api(); api.server = 'https://test.invalid'; api.username = 'test';
   const key = Sync.key(api, book);
-  options.set('saved-connections', JSON.stringify([{ remoteId: '123', name: '123' }, { remoteId: '456', name: '456' }]));
+  options.set('saved-connections', JSON.stringify([{ remoteId: '123', name: '123',serverScope:'scope-test' }, { remoteId: '456', name: '456',serverScope:'scope-test' }]));
   options.set(key, JSON.stringify([peer('123'), peer('456')]));
   const saved = options.get('saved-connections'), baseline = options.get(key);
   api.request = async () => ({ total: 2, data: [{ id: '123' }] });
@@ -118,28 +124,32 @@ async function fetch(replies, strict, count) {
     if (method === 'DELETE') { const ids = JSON.parse(body); remote = remote.filter(p => !ids.includes(p.id)); return {}; }
     throw Error(`unexpected route ${route}`);
   };
-  options.set('saved-connections', JSON.stringify([{ remoteId: ipv4, name: 'IPv4 local', credentialAlias: 'private-alias', groupId: 'keep' }]));
-  let next = await Sync.preview(api, book);
+  options.set('saved-connections', JSON.stringify([{ remoteId: ipv4, name: 'IPv4 local', credentialAlias: 'private-alias', groupId: 'keep',serverScope:'scope-test' }]));
+  const excluded = await Sync.preview(api, book);
+  assert.equal(excluded.changes.length, 0);
+  assert.equal(excluded.remote.length, 0, 'default preview omits IPs in both directions');
+  let next = await Sync.preview(api, book, true);
   assert.deepEqual(Array.from(next.changes, c => c.kind).sort(), ['download', 'upload']);
   await Sync.apply(api, book, next, false);
-  assert.equal((await Sync.preview(api, book)).changes.length, 0, 'IP sync converges');
+  assert.equal((await Sync.preview(api, book, true)).changes.length, 0, 'IP sync converges');
   assert.equal(JSON.parse(options.get('saved-connections')).length, 2);
   assert(!payloads.join('').includes('private-alias'), 'credentials stay local');
   remote.find(p => p.id === ipv4).alias = 'renamed remotely';
-  await Sync.apply(api, book, await Sync.preview(api, book), false);
+  await Sync.apply(api, book, await Sync.preview(api, book, true), false);
   const row = JSON.parse(options.get('saved-connections')).find(p => p.remoteId === ipv4);
   assert.equal(row.name, 'renamed remotely'); assert.equal(row.credentialAlias, 'private-alias'); assert.equal(row.groupId, 'keep');
   let local = JSON.parse(options.get('saved-connections'));
   local.find(p => p.remoteId === ipv6).name = 'renamed locally';
   options.set('saved-connections', JSON.stringify(local));
-  await Sync.apply(api, book, await Sync.preview(api, book), true);
+  await Sync.apply(api, book, await Sync.preview(api, book, true), true);
   assert.equal(remote.find(p => p.id === ipv6).alias, 'renamed locally');
   remote = remote.filter(p => p.id !== ipv4);
-  await Sync.apply(api, book, await Sync.preview(api, book), false);
+  assert.equal((await Sync.preview(api, book)).changes.length, 0, 'previous opt-in never causes implicit IP deletions');
+  await Sync.apply(api, book, await Sync.preview(api, book, true), false);
   assert.equal(JSON.parse(options.get('saved-connections')).length, 1);
   options.set('saved-connections', '[]');
-  await Sync.apply(api, book, await Sync.preview(api, book), true);
-  assert.equal(remote.length, 0); assert.equal((await Sync.preview(api, book)).changes.length, 0);
+  await Sync.apply(api, book, await Sync.preview(api, book, true), true);
+  assert.equal(remote.length, 0); assert.equal((await Sync.preview(api, book, true)).changes.length, 0);
   console.log('PASS address-book compatibility: IPv4/IPv6 validation, safe pagination, no partial-list deletion, bidirectional IP convergence and credential preservation');
 
   // Match the official personal/legacy and shared response shapes. Never
@@ -151,6 +161,7 @@ async function fetch(replies, strict, count) {
   account.configure('https://api.example.test', 'official', false);
   account.token = 'fixture-token';
   account.bindTransport(true);
+  account.publishTransport();
   const own = { guid: 'personal', legacy: false }, legacy = { guid: '', legacy: true };
   const shared = { guid: 'shared', legacy: false };
   const ownHash = Buffer.alloc(32, 23).toString('base64');
@@ -176,6 +187,30 @@ async function fetch(replies, strict, count) {
   assert(!('note' in (await account.peers(own, true))[0]));
   sharedPeer = { id: '123', hash: ownHash };
   assert.equal((await account.addressBookCredential(shared, '123')).value, 'shared-default');
+  const explicit = { ...shared, shared: true };
+  profile = { guid: 'shared', rule: 1 };
+  assert.equal(await account.addressBookCredential(explicit, '123'), undefined,
+    'missing password waits for a peer challenge, even if the personal book contains the same ID');
+  profile = { guid: 'different', rule: 1, info: { password: 'other' } };
+  await assert.rejects(account.addressBookCredential(explicit, '123'), /权限或网络/);
+  profile = { guid: 'shared', rule: 1, info: { password: 'changed' } };
+  const originalRequest = account.request;
+  let requests = 0;
+  account.request = async (...args) => { requests++; return originalRequest(...args); };
+  const simultaneous = await Promise.all([account.addressBookCredential(explicit, '123'),
+    account.addressBookCredential(explicit, '123')]);
+  assert.equal(requests, 3, 'only one lookup for concurrent shared requests');
+  assert(simultaneous.every(v => v.value === 'changed' && v.kind === 2));
+  assert.equal(account.lookup, undefined);
+  assert(!JSON.stringify(account).includes('changed'), 'no shared password cache');
+  profile.info.password = 'updated';
+  assert.equal((await account.addressBookCredential(explicit, '123')).value, 'updated');
+  assert.equal(requests, 6);
+  account.request = originalRequest;
+  personal = { guid: 'shared' };
+  await assert.rejects(account.addressBookCredential(explicit, '123'), /权限或网络/);
+  personal = { guid: 'personal' };
+  console.log('PASS explicit shared book isolation, removed book, no credentials, concurrent deduplication and no plaintext cache');
   sharedPeer = { id: '123', password: 'x'.repeat(512) };
   await assert.rejects(account.addressBookCredential(shared, '123'), /没有可用/);
   sharedPeer = { id: '123', same_server: false };

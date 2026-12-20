@@ -231,7 +231,8 @@ function pageFixture(ids = ['123', '192.168.1.2'], onlineQueryEnabled = true) {
     RustDeskTheme: { SUCCESS: 'green', WARNING: 'amber' }
   });
   vm.runInContext(pageJs, context);
-  const page = Object.assign(new context.Page(), { savedConnections: ids.map(remoteId => ({ remoteId })),
+  const page = Object.assign(new context.Page(), { savedConnections: ids.map(remoteId => ({ remoteId, serverScope:'a' })),
+    peerStateScope:'a', queryingScope:'a',
     peerOnlineStates: {}, peerOnlineStatesVersion: 0, peerOnlineQueryInFlight: false,
     peerOnlineQueryEnabled: onlineQueryEnabled,
     customServerHint: 'server', peerStateServer: 'server' });
@@ -280,7 +281,7 @@ test('IP-only list makes no hbbs call and has helpful unknown text', () => {
   const f = pageFixture(['192.168.1.2', '[::1]:21118']); f.page.refreshSavedConnectionOnlineStates();
   assert.equal(f.queries.length, 0); assert.equal(f.page.peerOnlineQueryInFlight, false);
   assert.equal(f.page.nextPeerOnlineRefreshAt, 31000);
-  assert.match(f.page.peerOnlineStateHint('192.168.1.2'), /直连地址.*未知.*连接/);
+  assert.match(f.page.peerOnlineStateHint('192.168.1.2', 'a'), /直连地址.*未知.*连接/);
   f.page.peerOnlineStates['192.168.1.2'] = 2;
   assert.equal(f.page.peerOnlineStateColor('192.168.1.2'), 'amber');
 });
@@ -306,7 +307,21 @@ test('server mismatch, worker error, malformed data and rejected query never inv
   }
   f.setQueryReturn(-3); f.page.refreshSavedConnectionOnlineStates();
   assert.equal(f.page.peerOnlineStates['123'], 3); assert.equal(f.page.peerOnlineQueryInFlight, false);
-  assert.match(f.page.peerOnlineStateHint('123'), /未知.*尝试连接/);
+  assert.match(f.page.peerOnlineStateHint('123', 'a'), /未知.*尝试连接/);
+});
+test('unbound, foreign and stale same-host key results never leak between networks', () => {
+  const f = pageFixture(['123']);
+  f.page.savedConnections.push({ remoteId:'123', serverScope:'b' }, {remoteId:'456', serverScope:'b'}, {remoteId:'old'});
+  f.page.refreshSavedConnectionOnlineStates(true);
+  assert.deepEqual(f.queries, [[['123'], 'server']]);
+  f.page.peerOnlineStates['123'] = 1;
+  assert.equal(f.page.peerOnlineStateColor('123', 'a'), 'green');
+  assert.equal(f.page.peerOnlineStateColor('123', 'b'), 'amber');
+  f.page.peerStateScope='b';
+  f.page.markAllPeerStatesUnknown();
+  f.setRaw(JSON.stringify({server:'server',error:'',peers:[{id:'123',online:true}]}));
+  f.page.pollPeerOnlineStates();
+  assert.equal(f.page.peerOnlineStates['123'],3);
 });
 (async () => {
   for (const [name, fn] of tests) { await fn(); console.log(`PASS ${name}`); }

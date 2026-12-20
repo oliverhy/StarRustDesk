@@ -7,6 +7,7 @@
   "license": "",
   "dependencies": {
     "libentry.so": "file:./src/main/cpp/types/libentry",
+    "libsesame_lan_host.so": "file:./src/main/cpp/types/libsesame_lan_host",
     "libsunshine_stream_exp.so": "file:./src/main/cpp/types/libsunshine_stream_exp"
   }
 }

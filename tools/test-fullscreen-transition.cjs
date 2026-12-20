@@ -29,6 +29,7 @@ function pageHarness(overrides = {}) {
     ConnectionService: { sendHardwareControlKey: (code, action) => navigationPackets.push([code, action]) },
     KEYBOARD_CAPTURE_SENTINEL: '1'.repeat(60),
     RustDeskNapi: {
+      getVideoFrame: () => ({ generation: nativeGeneration }),
       appendDiagnosticLog: (category, message) => logs.push([category, message]),
       prepareSurfaceRebind: () => { calls.push('prepare'); return 0; },
       rebindSurface: id => { calls.push(['rebind', id]); return 0; },
@@ -44,11 +45,13 @@ function pageHarness(overrides = {}) {
   const names = ['requestFullscreen', 'enterFullScreen', 'exitFullScreen', 'restoreFullscreenOnLeave',
     'bindSurfaceIfReady', 'scheduleSurfaceRebindIfSizeChanged', 'rebindSurfaceAfterLayoutChange',
     'readCurrentSurfaceId', 'getDisplayWidth', 'getDisplayHeight', 'requestVideoRefreshAfterSurfaceRebind',
+    'videoTaskCurrent',
     'releaseRemoteNavigationKeys', 'resetKeyboardCaptureBuffer'];
   const navigationModel = read('entry/src/main/ets/model/RemoteNavigationKeys.ets').replace(/^export /gm, '');
   vm.runInContext(ts.transpile(navigationModel + '\nclass Page {' + names.map(method).join('\n') +
     '} globalThis.Page = Page; globalThis.RemoteNavigationKeys = RemoteNavigationKeys;'), context);
   let target = 'surface-a';
+  let nativeGeneration = 3;
   const page = Object.assign(new context.Page(), {
     componentWidth: 1318, componentHeight: 800, remoteWidth: 2560, remoteHeight: 1440,
     surfaceId: target, lastBoundSurfaceId: target, lastSurfaceWidth: 1318, lastSurfaceHeight: 741.375,
@@ -56,7 +59,7 @@ function pageHarness(overrides = {}) {
     surfaceRebindTimer: -1, surfaceRebindForced: false, connectionStatus: 2,
     isFullScreen: false, fullscreenTransitioning: false, fullscreenRequestId: 0,
     remoteToolbarCollapsed: false, remoteToolbarOffsetX: 0, remoteToolbarOffsetY: 0,
-    remotePageVisible: true, isLeavingAfterDisconnect: false,
+    remotePageVisible: true, isLeavingAfterDisconnect: false, currentDisplay:0, videoSessionGeneration:3,
     navigationKeys: new context.RemoteNavigationKeys(), keyboardComposing: false,
     xComponentController: { getXComponentSurfaceId: () => target },
     showFileToast: message => calls.push(['toast', message]),
@@ -66,7 +69,8 @@ function pageHarness(overrides = {}) {
     const entry = [...timers].find(([, t]) => t.ms === ms);
     assert(entry, 'expected timer ' + ms); timers.delete(entry[0]); entry[1].fn();
   };
-  return { page, timers, calls, logs, windows, navigationPackets, runTimer, target: id => { target = id; } };
+  return { page, timers, calls, logs, windows, navigationPackets, runTimer, target: id => { target = id; },
+    newSession: () => nativeGeneration++ };
 }
 function policyHarness(deviceType = 'phone', initialStatus = (deviceType === 'phone' || deviceType === 'tablet') ? 1 : 4) {
   const calls = [], logs = [], dockCalls = [];
@@ -179,6 +183,24 @@ function policyHarness(deviceType = 'phone', initialStatus = (deviceType === 'ph
     const h = pageHarness(); h.target('surface-b'); h.page.scheduleSurfaceRebindIfSizeChanged(); h.runTimer(180);
     assert.equal(h.page.lastBoundSurfaceId, 'surface-b');
     assert.deepEqual(h.calls[1], ['rebind', 'surface-b']);
+  });
+  await test('stale rebind and delayed keyframe cannot run against a new display or native session', () => {
+    for (const stage of [180,700]) for (const change of ['native','session','display','hidden','leaving','pip']) {
+      const h=pageHarness();
+      h.page.scheduleSurfaceRebindIfSizeChanged(true);
+      if(stage===700) h.runTimer(180);
+      const before=h.calls.length;
+      if(change==='native') h.newSession();
+      if(change==='session') h.page.videoSessionGeneration++;
+      if(change==='display') h.page.currentDisplay++;
+      if(change==='hidden') h.page.desktopWindowVisible=false;
+      if(change==='leaving') h.page.isLeavingAfterDisconnect=true;
+      if(change==='pip') h.page.pipSurfaceOwned=true;
+      h.runTimer(stage);
+      assert.equal(h.calls.length,before,change);
+      assert.equal(h.page.surfaceRebindTimer,-1);
+      assert.equal(h.page.surfaceRebindForced,false);
+    }
   });
   await test('onLoad of a replacement XComponent preserves old target until hardware rebind', () => {
     const h = pageHarness(); h.target('surface-b'); h.page.surfaceId = 'surface-b';

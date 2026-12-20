@@ -4,6 +4,7 @@ import { common } from '@kit.AbilityKit';
 import { router } from '@kit.ArkUI';
 import { ApiAddressBookImport } from '../service/ApiAddressBookImport';
 import { RustDeskNapi } from '../service/RustDeskNapi';
+import { ApiConnectionPolicy } from '../service/ApiConnectionPolicy';
 import { ApiAccountAction } from './ApiAccountAction';
 import { ApiOAuthProviderButton } from './ApiOAuthProviderButton';
 import { SettingsAction, SettingsChoice } from './SettingsControls';
@@ -12,8 +13,30 @@ import { ApiBookSync, BookSyncPlan, BookSyncChange } from '../service/ApiBookSyn
 import { ConnectionService } from '../service/ConnectionService';
 import { ConnectionStatus } from '../model/ConnectionModel';
 
+@Component
+struct AccountStatusRow {
+  @StorageLink('uiLanguage') uiLanguage: string = 'zh-Hans';
+  @StorageLink('isDarkMode') isDarkMode: boolean = false;
+  @Prop title: string = '';
+  @Prop value: string = '';
+  @Prop tone: string = 'normal';
+
+  build() {
+    Row({ space: 12 }) {
+      Text(translate(this.title, this.uiLanguage)).fontSize(13).fontColor(settingsPalette(this.isDarkMode).muted);
+      Text(translate(this.value, this.uiLanguage)).fontSize(13).textAlign(TextAlign.End).layoutWeight(1)
+        .fontColor(this.tone === 'ready' ? settingsPalette(this.isDarkMode).green :
+          this.tone === 'warn' ? settingsPalette(this.isDarkMode).red : settingsPalette(this.isDarkMode).ink);
+    }.width('100%');
+  }
+}
+
 @CustomDialog
 export struct ApiAccountDialog {
+  verifyOnOpen: boolean = false;
+  @State reverifying: boolean = false;
+  @State authState: string = 'signed_out';
+  @State bookState: string = 'loading';
   @StorageLink('uiLanguage') uiLanguage: string = 'zh-Hans'
   controller: CustomDialogController;
   @StorageLink('isDarkMode') isDarkMode: boolean = false;
@@ -38,6 +61,7 @@ export struct ApiAccountDialog {
   @State loginOptionsState: string = 'idle';
   @State webWaiting: boolean = false;
   @State syncPlan: BookSyncPlan | undefined = undefined;
+  @State syncDirectIp: boolean = false;
   @State preferLocal: boolean = false;
   @State editingId: string = '';
   @State editingName: string = '';
@@ -52,9 +76,12 @@ export struct ApiAccountDialog {
   private thirdPartyServerDraft: string = '';
   private proHttpDraft: boolean = false;
   private thirdPartyHttpDraft: boolean = false;
+  private authorizationNetwork: string = '';
+  private preferenceScope: string = '';
 
   aboutToAppear(): void {
     this.alive = true;
+    this.api = AccountSession.getApi();
     this.openingAddressBookSession = false;
     this.server = RustDeskApiService.defaultServer();
     this.provider = RustDeskNapi.getOption('api-account-provider') === 'thirdParty' ? 'thirdParty' : 'official';
@@ -66,11 +93,10 @@ export struct ApiAccountDialog {
   }
   aboutToDisappear(): void {
     this.alive = false;
-    this.stopWebLogin();
     this.password = ''; this.code = '';
     // Closing after a successful handoff must not invalidate the account
     // revision that protects reconnects for the active session.
-    if (!this.openingAddressBookSession) this.api.cancel();
+    if (!this.openingAddressBookSession) this.stopWebLogin();
   }
 
   async connectAddressBookPeer(peer: ApiPeer): Promise<void> {
@@ -95,7 +121,10 @@ export struct ApiAccountDialog {
         this.openingAddressBookSession = false;
         ConnectionService.disconnect();
       }
-      if (this.alive) this.message = error instanceof ApiFailure ? error.message : '无法打开地址簿连接，请重试。';
+      if (this.alive) {
+        this.showError(error as Error);
+        if (!(error instanceof ApiFailure)) this.message = '无法打开地址簿连接，请重试。';
+      }
     } finally {
       if (this.alive) this.busy = false;
     }
@@ -116,8 +145,37 @@ export struct ApiAccountDialog {
     return !this.isOfficialPublic();
   }
 
+  refreshAuthorization(requireConfirmation: boolean = false): void {
+    this.authorizationNetwork = ApiConnectionPolicy.network();
+    this.preferenceScope = this.loginMode === 'pro' ? ApiConnectionPolicy.proScope(this.server, this.allowHttp) : '';
+    this.authorizeConnections = !requireConfirmation && ApiConnectionPolicy.preselect(this.preferenceScope);
+  }
+
+  changeAuthorization(value: boolean): void {
+    // ArkUI may also report a programmatic select() update.
+    if (this.busy || this.loggedIn || this.challenge || this.isOfficialPublic() || value === this.authorizeConnections) return;
+    if (this.authorizationNetwork !== ApiConnectionPolicy.network()) {
+      this.refreshAuthorization(true);
+      this.message = '服务器配置已改变，请核对连接认证选项后重新登录';
+      return;
+    }
+    this.authorizeConnections = value;
+    if (this.preferenceScope && !ApiConnectionPolicy.remember(this.preferenceScope, value)) {
+      this.message = '未能保存连接认证偏好，请在下次登录时核对';
+    }
+  }
+
+  authorizationForLogin(): boolean {
+    if (this.isOfficialPublic()) return false;
+    if (this.authorizationNetwork !== ApiConnectionPolicy.network()) {
+      this.refreshAuthorization(true);
+      throw new ApiFailure('服务器配置已改变，请核对连接认证选项后重新登录');
+    }
+    return this.authorizeConnections;
+  }
+
   async selectLoginMode(mode: string): Promise<void> {
-    if (this.busy || this.loggedIn || this.challenge || !['public', 'pro', 'thirdParty'].includes(mode)) return;
+    if (this.reverifying || this.busy || this.loggedIn || this.challenge || !['public', 'pro', 'thirdParty'].includes(mode)) return;
     if (this.loginMode === mode) return;
     if (this.loginMode === 'pro') { this.proServerDraft = this.server; this.proHttpDraft = this.allowHttp; }
     if (this.loginMode === 'thirdParty') { this.thirdPartyServerDraft = this.server; this.thirdPartyHttpDraft = this.allowHttp; }
@@ -125,7 +183,8 @@ export struct ApiAccountDialog {
     this.loginMode = mode; this.provider = mode === 'thirdParty' ? 'thirdParty' : 'official';
     this.server = mode === 'public' ? RustDeskApiService.PUBLIC_API : mode === 'pro' ? this.proServerDraft : this.thirdPartyServerDraft;
     this.allowHttp = mode === 'pro' ? this.proHttpDraft : mode === 'thirdParty' ? this.thirdPartyHttpDraft : false;
-    this.username = ''; this.password = ''; this.code = ''; this.authorizeConnections = false; this.message = '';
+    this.username = ''; this.password = ''; this.code = ''; this.message = '';
+    this.refreshAuthorization();
     this.resetLoginOptions();
     // Selecting a mode edits this dialog only. ID/relay/key and saved API
     // options remain unchanged until a login actually succeeds.
@@ -157,7 +216,7 @@ export struct ApiAccountDialog {
     const attempt: number = ++this.webAttempt;
     let browserPhase: boolean = false;
     try {
-      const address = await this.api.startWebLogin(op, this.remember, this.isOfficialPublic() ? false : this.authorizeConnections);
+      const address = await this.api.startWebLogin(op, this.remember, this.authorizationForLogin());
       if (!this.alive || attempt !== this.webAttempt) return;
       const context = getContext(this) as common.UIAbilityContext;
       browserPhase = true;
@@ -186,6 +245,7 @@ export struct ApiAccountDialog {
         this.message = '请在浏览器完成登录后返回，正在等待确认（最多 3 分钟）';
       }
       if (done) {
+        this.reverifying = false;
         this.loggedIn = true; this.username = this.api.username;
         this.webWaiting = false; this.busy = false;
         this.message = this.api.warning || '登录成功';
@@ -220,10 +280,19 @@ export struct ApiAccountDialog {
           RustDeskApiService.isPublicServer(this.server) ? 'public' : 'pro';
         this.username = this.api.username; this.allowHttp = this.api.allowHttp;
         this.message = this.api.warning;
-        this.books = await this.api.books();
+        if (this.verifyOnOpen && this.loginMode === 'pro' && this.api.connectionAuthorizationState() === 'book_only') {
+          this.beginReverification();
+          return;
+        }
+        await this.fetchBooks();
       }
     } catch (error) { this.showError(error as Error); }
-    finally { if (this.alive) this.busy = false; }
+    finally {
+      if (this.alive) {
+        if (!this.loggedIn) this.refreshAuthorization();
+        this.busy = false;
+      }
+    }
     // Only contact the well-known public API automatically. Custom endpoints
     // are queried after the user explicitly chooses to load login methods.
     if (this.alive && !this.loggedIn && !this.message && this.isOfficialPublic()) await this.loadLoginOptions();
@@ -231,45 +300,94 @@ export struct ApiAccountDialog {
   showError(error: Error): void {
     if (!this.alive) return;
     this.message = error instanceof ApiFailure ? error.message : '操作失败，请稍后重试';
+    const wasLoggedIn = this.loggedIn;
     this.loggedIn = this.api.isLoggedIn();
-    if (!this.loggedIn) { this.books = []; this.peers = []; this.selected = []; }
+    this.authState = this.api.connectionAuthorizationState();
+    if (!this.loggedIn) {
+      this.clearBookSelection();
+      if (wasLoggedIn) { this.refreshAuthorization(); this.resetLoginOptions(); }
+    }
+  }
+  clearBookSelection(): void {
+    this.syncDirectIp = false;
+    this.books = []; this.peers = []; this.selected = []; this.bookIndex = -1;
+    this.editingId = ''; this.editingName = ''; this.editingTags = ''; this.syncPlan = undefined;
   }
   async login(): Promise<void> {
     this.busy = true; this.message = '';
     try {
       if (!this.challenge) {
         this.api.configure(this.server, this.provider, this.allowHttp);
-        this.loggedIn = await this.api.login(this.username, this.password, this.remember, this.authorizeConnections);
+        this.loggedIn = await this.api.login(this.username, this.password, this.remember, this.authorizationForLogin());
       } else { this.loggedIn = await this.api.verify(this.code); }
       if (!this.alive) return;
       this.challenge = this.api.challenge;
       this.message = this.api.warning;
-      if (this.loggedIn) { this.username = this.api.username; this.books = await this.api.books(); }
+      if (this.loggedIn) {
+        this.reverifying = false;
+        this.username = this.api.username;
+        await this.fetchBooks();
+      }
     } catch (error) { this.showError(error as Error); this.challenge = this.api.challenge; }
     finally { this.password = ''; this.code = ''; if (this.alive) this.busy = false; }
   }
+  beginReverification(): void {
+    if (!this.loggedIn || this.reverifying) return;
+    try {
+      const draft = this.api.beginReverification();
+      this.remember = this.api.remembersLogin();
+      this.api = draft;
+      this.reverifying = true; this.loggedIn = false;
+      this.clearBookSelection();
+      this.password = ''; this.code = ''; this.challenge = ''; this.message = '';
+      this.resetLoginOptions();
+      this.refreshAuthorization();
+      if (!this.busy && this.isOfficialPublic()) this.loadLoginOptions();
+    } catch (error) { this.showError(error as Error); }
+  }
+
+  async fetchBooks(): Promise<void> {
+    this.authState = this.api.connectionAuthorizationState();
+    this.books = []; this.bookState = 'loading';
+    try {
+      const result = await this.api.books();
+      if (this.alive) { this.books = result; this.bookState = 'listed'; }
+    } catch (error) {
+      if (this.alive) this.bookState = 'failed';
+      throw error as Error;
+    }
+  }
+
   async logout(): Promise<void> {
     this.busy = true;
-    await this.api.logout();
+    try { await this.api.logout(); }
+    catch (error) { this.showError(error as Error); return; }
+    finally { if (this.alive) this.busy = false; }
     if (!this.alive) return;
-    this.loggedIn = false; this.challenge = ''; this.peers = []; this.books = []; this.selected = [];
+    this.loggedIn = false; this.challenge = ''; this.clearBookSelection();
+    this.refreshAuthorization();
+    this.resetLoginOptions();
     this.message = this.api.warning || '已退出账号，本地已保存连接不受影响';
-    this.busy = false;
   }
   async refreshBooks(): Promise<void> {
+    this.syncDirectIp = false;
     this.syncPlan = undefined; this.editingId = '';
     this.busy = true; this.peers = []; this.selected = []; this.bookIndex = -1;
-    try { this.books = await this.api.books(); }
+    try { await this.fetchBooks(); }
     catch (error) { this.showError(error as Error); }
     finally { if (this.alive) this.busy = false; }
   }
   async loadBook(index: number): Promise<void> {
+    this.syncDirectIp = false;
     this.syncPlan = undefined; this.editingId = '';
     this.busy = true; this.message = ''; this.peers = []; this.selected = []; this.bookIndex = index;
     try {
       const peers = await this.api.browsePeers(this.books[index]);
-      if (this.alive) { this.peers = peers; this.message = `已获取 ${peers.length} 台设备，可直接连接或勾选导入`; }
-    } catch (error) { this.showError(error as Error); }
+      if (this.alive) {
+        this.bookState = 'listed';
+        this.peers = peers; this.message = `已获取 ${peers.length} 台设备，可直接连接或勾选导入`;
+      }
+    } catch (error) { this.bookState = 'failed'; this.showError(error as Error); }
     finally { if (this.alive) this.busy = false; }
   }
   toggle(id: string): void {
@@ -287,13 +405,17 @@ export struct ApiAccountDialog {
     if (this.bookIndex < 0 || this.busy) return;
     this.busy = true; this.syncPlan = undefined;
     try {
-      const plan = await ApiBookSync.preview(this.api, this.books[this.bookIndex]);
-      if (this.alive) { this.syncPlan = plan; this.message = plan.changes.length ? '请核对以下双向同步变更，再点击确认执行' : '本地和服务器一致，无需变更'; }
+      const plan = await ApiBookSync.preview(this.api, this.books[this.bookIndex], this.syncDirectIp);
+      if (this.alive) {
+        this.syncPlan = plan;
+        this.message = plan.changes.length ? '请核对以下双向同步变更，再点击确认执行' :
+          (plan.skipped.length ? '已跳过待确认或重复的连接，其他连接无需变更' : '本地和服务器一致，无需变更');
+      }
     } catch (error) { this.showError(error as Error); }
     finally { if (this.alive) this.busy = false; }
   }
   async applySync(): Promise<void> {
-    if (!this.syncPlan || this.busy) return;
+    if (!this.syncPlan || this.busy || this.syncPlan.includeDirect !== this.syncDirectIp) return;
     this.busy = true;
     try {
       await ApiBookSync.apply(this.api, this.books[this.bookIndex], this.syncPlan, this.preferLocal);
@@ -301,7 +423,7 @@ export struct ApiAccountDialog {
       const peers = await this.api.browsePeers(this.books[this.bookIndex]);
       if (this.alive) { this.syncPlan = undefined; this.peers = peers; this.message = '双向同步完成，未同步密码'; }
     } catch (error) { this.syncPlan = undefined; this.showError(error as Error); }
-    finally { if (this.alive) this.busy = false; }
+    finally { if (this.alive) { this.busy = false; this.syncDirectIp = false; } }
   }
   syncLabel(kind: string): string {
     if (kind === 'upload') return '上传至服务器';
@@ -356,6 +478,39 @@ export struct ApiAccountDialog {
     this.loadBook(index);
   }
 
+  authorizationLabel(): string {
+    if (this.authState === 'changed') return '服务器配置已改变';
+    if (this.authState === 'rejected') return '本机未接受认证配置';
+    if (this.authState === 'book_only') return '仅地址簿';
+    if (this.authState === 'ready') return '已启用，连接时验证';
+    return '未启用';
+  }
+
+  keyLabel(): string {
+    if (this.authState === 'changed') return '请核对当前服务器和公钥';
+    if (this.isOfficialPublic()) return '使用内置公钥';
+    if (this.authState === 'rejected') return '请核对公钥和账号';
+    return RustDeskNapi.getOption('key').trim().length > 0 ? '已填写' : '未填写';
+  }
+
+  @Builder
+  accountStatusPanel() {
+    Column({ space: 10 }) {
+      AccountStatusRow({ title: '地址簿', value: this.bookState === 'listed' ? '已获取列表' :
+        this.bookState === 'failed' ? '读取失败' : '正在获取…', tone: this.bookState === 'failed' ? 'warn' : 'normal' });
+      AccountStatusRow({ title: '连接权限认证', value: this.authorizationLabel(),
+        tone: this.authState === 'ready' ? 'ready' : this.authState === 'book_only' ? 'normal' : 'warn' });
+      AccountStatusRow({ title: 'ID 服务器公钥', value: this.keyLabel() });
+      Flex({ justifyContent: FlexAlign.End, wrap: FlexWrap.Wrap }) {
+        ApiAccountAction({ label: '重新验证', isEnabled: !this.busy && this.api.canReverify(),
+          onAction: () => { this.beginReverification(); } });
+        ApiAccountAction({ label: '退出', tone: 'warn', isEnabled: !this.busy,
+          onAction: () => { this.logout(); } }).margin({ left: 8 });
+      }.width('100%');
+    }.width('100%').padding(14).backgroundColor(settingsPalette(this.isDarkMode).app)
+      .border({ width: 1, color: settingsPalette(this.isDarkMode).hair }).borderRadius(12);
+  }
+
   @Builder
   thirdPartyLoginSection() {
     Column({ space: 10 }) {
@@ -405,26 +560,32 @@ export struct ApiAccountDialog {
       }.width('100%');
       Scroll() {
         Column({ space: 12 }) {
+          if (this.reverifying) {
+            Text(translate('请重新登录验证。验证完成前，原账号和连接权限保持不变。', this.uiLanguage))
+              .fontSize(13).fontColor(settingsPalette(this.isDarkMode).blue).width('100%');
+          }
           Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap }) {
             ApiAccountAction({ label: '官方公共服务器', selected: this.loginMode === 'public',
-              isEnabled: !this.busy && !this.loggedIn && !this.challenge,
+              isEnabled: !this.reverifying && !this.busy && !this.loggedIn && !this.challenge,
               onAction: () => { this.selectLoginMode('public'); } }).margin({ right: 8, bottom: 4 });
             ApiAccountAction({ label: '自建 Server Pro', selected: this.loginMode === 'pro',
-              isEnabled: !this.busy && !this.loggedIn && !this.challenge,
+              isEnabled: !this.reverifying && !this.busy && !this.loggedIn && !this.challenge,
               onAction: () => { this.selectLoginMode('pro'); } }).margin({ right: 8, bottom: 4 });
             ApiAccountAction({ label: '第三方 rustdesk-api', selected: this.loginMode === 'thirdParty',
-              isEnabled: !this.busy && !this.loggedIn && !this.challenge,
+              isEnabled: !this.reverifying && !this.busy && !this.loggedIn && !this.challenge,
               onAction: () => { this.selectLoginMode('thirdParty'); } }).margin({ bottom: 4 });
           }.width('100%');
           TextInput({ text: this.server, placeholder: translate('API 地址，例如 https://api.example.com', this.uiLanguage) }).fontSize(14)
-            .enabled(!this.isOfficialPublic() && !this.loggedIn && !this.busy && !this.challenge).onChange((value: string) => {
-              if (this.server !== value) { this.server = value; this.resetLoginOptions(); }
+            .enabled(!this.reverifying && !this.isOfficialPublic() && !this.loggedIn && !this.busy && !this.challenge).onChange((value: string) => {
+              if (this.server !== value) { this.server = value; this.resetLoginOptions(); this.refreshAuthorization(); }
             });
           if (!this.loggedIn && !this.challenge) {
             if (!this.isOfficialPublic()) {
               Row() {
                 Checkbox({ name: 'allowHttp' }).select(this.allowHttp).enabled(!this.busy)
-                  .onChange((value: boolean) => { if (this.allowHttp !== value) { this.allowHttp = value; this.resetLoginOptions(); } });
+                  .onChange((value: boolean) => {
+                    if (this.allowHttp !== value) { this.allowHttp = value; this.resetLoginOptions(); this.refreshAuthorization(); }
+                  });
                 Text(translate('允许 HTTP（账号密码和令牌可能被窃听）', this.uiLanguage)).fontSize(12).fontColor(this.secondaryColor()).layoutWeight(1);
               }.width('100%');
             }
@@ -436,11 +597,14 @@ export struct ApiAccountDialog {
             if (this.shouldOfferCustomAuthorization()) {
               Row() {
                 Checkbox({ name: 'authorizeConnections' }).select(this.authorizeConnections).enabled(!this.busy)
-                  .onChange((value: boolean) => { this.authorizeConnections = value; });
+                  .onChange((value: boolean) => { this.changeAuthorization(value); });
                 Text(translate('用于当前自建 ID 服务器的连接权限认证（需公钥）', this.uiLanguage))
                   .fontSize(12).fontColor(this.secondaryColor()).layoutWeight(1);
               }.width('100%');
-              if (!this.authorizeConnections) {
+              if (this.authorizeConnections) {
+                Text(translate('验证并加密连接后，才会向 ID 服务器发送账号令牌。远端仍可能要求输入密码。', this.uiLanguage))
+                  .fontSize(12).fontColor(this.secondaryColor()).width('100%');
+              } else {
                 Text(translate('不勾选时，登录仅用于地址簿，不参与远控连接认证。', this.uiLanguage))
                   .fontSize(12).fontColor(this.secondaryColor()).width('100%');
               }
@@ -477,8 +641,8 @@ export struct ApiAccountDialog {
             Row({ space: 8 }) {
               Text(translate(`已登录：${this.username}`, this.uiLanguage)).fontSize(14).fontColor(this.textColor()).layoutWeight(1);
               ApiAccountAction({ label: '刷新', isEnabled: !this.busy, onAction: () => { this.refreshBooks(); } });
-              ApiAccountAction({ label: '退出', tone: 'warn', isEnabled: !this.busy, onAction: () => { this.logout(); } });
             }.width('100%');
+            this.accountStatusPanel();
             SettingsAction({
               label: this.books[this.bookIndex]?.name ?? translate('选择个人或共享地址簿', this.uiLanguage),
               items: this.bookOptions(), selected: this.books[this.bookIndex] ? this.bookKey(this.books[this.bookIndex]) : '',
@@ -486,11 +650,24 @@ export struct ApiAccountDialog {
               onSelect: (key: string) => { this.selectBook(key); }
             }).alignSelf(ItemAlign.Start);
             if (this.bookIndex >= 0) {
-              ApiAccountAction({ label: '预览双向同步', isEnabled: !this.busy, onAction: () => { this.previewSync(); } });
-              Text(translate('手动同步本地全部 ID 连接与当前地址簿，请确认它们属于同一服务器。IP 直连、密码及服务器密钥不参与同步。删除及冲突会先列出，不会自动执行。', this.uiLanguage))
+              Text(translate('默认仅同步当前网络的设备 ID、备注和标签。待确认、重复记录、密码及密钥不参与同步。请核对变更后再确认。', this.uiLanguage))
                 .fontSize(12).fontColor(this.secondaryColor());
+              Row() {
+                Checkbox().select(this.syncDirectIp).enabled(!this.busy).onChange((v: boolean) => {
+                  if (v !== this.syncDirectIp) {
+                    this.syncDirectIp = v;
+                    this.syncPlan = undefined;
+                    this.message = '';
+                  }
+                });
+                Text(translate('本次同时同步 IP 直连地址与备注', this.uiLanguage)).fontSize(12).fontColor(this.textColor()).layoutWeight(1);
+              }
+              ApiAccountAction({ label: '预览双向同步', isEnabled: !this.busy, onAction: () => { this.previewSync(); } });
             }
             if (this.syncPlan) {
+              if (this.syncPlan.skipped.length > 0) {
+                Text(translate('已跳过待确认或重复的连接', this.uiLanguage)).fontSize(12).fontColor(this.secondaryColor());
+              }
               ForEach(this.syncPlan.changes, (change: BookSyncChange) => {
                 Text(`${translate(this.syncLabel(change.kind), this.uiLanguage)}：${change.name} (${change.id})`).fontSize(13).fontColor(this.textColor()).width('100%');
               }, (change: BookSyncChange) => change.id);
@@ -501,7 +678,8 @@ export struct ApiAccountDialog {
               ApiAccountAction({ label: '确认执行上述变更（含删除）', tone: 'danger',
                 isEnabled: !this.busy && this.syncPlan.changes.length > 0,
                 onAction: () => { this.applySync(); } });
-              ApiAccountAction({ label: '取消同步', isEnabled: !this.busy, onAction: () => { this.syncPlan = undefined; } });
+              ApiAccountAction({ label: '取消同步', isEnabled: !this.busy,
+                onAction: () => { this.syncPlan = undefined; this.syncDirectIp = false; this.message = ''; } });
             }
             if (this.editingId) {
               TextInput({ text: this.editingName, placeholder: translate('设备名称', this.uiLanguage) }).maxLength(100).onChange((v: string) => { this.editingName = v; });

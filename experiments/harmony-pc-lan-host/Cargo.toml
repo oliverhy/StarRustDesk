@@ -1,0 +1,20 @@
+[package]
+name = "sesame-pc-lan-host"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[lib]
+crate-type = ["rlib", "staticlib"]
+
+[dependencies]
+hbb_common = { path = "../../entry/src/main/rust/vendor/hbb_common" }
+kcp-sys = { git = "https://github.com/rustdesk-org/kcp-sys", branch = "rustdesk-patches" }
+blake2 = "0.10"
+curve25519-dalek = "4.1"
+subtle = "2.6"
+zeroize = "1.8"
+
+[profile.release]
+strip = "debuginfo"
+panic = "abort"

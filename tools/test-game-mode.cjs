@@ -33,10 +33,10 @@ assert.equal(p.observe(0, 1500), 60, 'a brief burst does not reduce the rate');
 assert.equal(p.observe(4, 2000), 60, 'good samples clear the high backlog streak');
 
 const page = read('entry/src/main/ets/pages/RemotePage.ets');
-const method = name => {
-  const start = page.indexOf('\n  ' + name + '(');
+const method = (name, source = page) => {
+  const start = source.indexOf('\n  ' + name + '(');
   assert(start >= 0, name);
-  return page.slice(start, page.indexOf('\n  }', start) + 4);
+  return source.slice(start, source.indexOf('\n  }', start) + 4);
 };
 const calls = [], prefs = new Map(), logs = [], toast = [];
 let fail = false, background = false;
@@ -49,7 +49,7 @@ const ui = { exports: {}, GameModePolicy: Policy, ConnectionStatus: { CONNECTED:
     appendDiagnosticLog(...args) { logs.push(args); }
   }, Date: { now: () => 1000 } };
 vm.runInNewContext(ts.transpile('class Page {' + ['loadGameModePreference', 'setGameMode', 'updateGameModePolicy']
-  .map(method).join('\n') + '} exports.Page=Page;'), ui);
+  .map(name => method(name)).join('\n') + '} exports.Page=Page;'), ui);
 const pageObj = Object.assign(new ui.exports.Page(), {
   gameModePolicy: new Policy(), gameTransportHealth: { reset() {} }, peerPreferences: { get: key => prefs.get(key) || '',
     set: (key, value) => { prefs.set(key, value); return true; }, flush: () => true },
@@ -90,7 +90,21 @@ assert.equal(toast.at(-1), '游戏模式已切换，但设置未保存');
 assert(logs.every(entry => !entry.join(' ').includes('password')));
 
 const widget = read('entry/src/main/ets/widget/RemoteGlassMenu.ets');
-assert(widget.includes("key === 'gameMode'"));
+// Exercise the actual view and toggle, regardless of how the key list is written.
+const actions = [];
+const glass = { exports: {}, ForEach: (items, render) => items.forEach(render) };
+vm.runInNewContext(ts.transpile('class Menu {' + ['view', 'isToggle', 'isOn']
+  .map(name => method(name, widget)).join('\n') + '} exports.Menu=Menu;'), glass);
+const menu = Object.assign(new glass.exports.Menu(), {
+  state: { items: ['pan', 'gameMode', 'fullscreen'], gameMode: false },
+  zoom() {}, divider() {}, action: key => actions.push(key)
+});
+menu.view();
+assert.deepEqual(actions, ['pan', 'gameMode', 'fullscreen']);
+assert.equal(menu.isToggle('gameMode'), true);
+assert.equal(menu.isOn('gameMode'), false);
+menu.state.gameMode = true;
+assert.equal(menu.isOn('gameMode'), true);
 assert(read('entry/src/main/ets/model/RemoteControlMenu.ets').includes("['gameMode', 'highPerformance', 'edgePan'"));
 assert(page.includes("'gameMode', 'highPerformance', 'edgePan'"));
 const menuContext = { exports: {} };
@@ -104,7 +118,6 @@ const orderPage = Object.assign(new orderContext.exports.Page(), {
 });
 assert.deepEqual(Array.from(orderPage.readToolbarOrder('order', ['gameMode', 'pan', 'fullscreen'])),
   ['pan', 'fullscreen', 'gameMode'], 'an existing custom order is preserved and gains the new action');
-assert(widget.includes("case 'gameMode': return this.state.gameMode"));
 assert(page.includes("case 'gameMode': this.setGameMode(!this.gameModeEnabled)"));
 assert(page.includes('this.gameModeEnabled && this.connectionStatus === ConnectionStatus.CONNECTED'));
 assert(page.includes("!RemoteSessionBackgroundTask.isAppBackground() && !this.controlMenu"));

@@ -4,6 +4,12 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.0.23
+
+新增[鸿蒙 PC 被控（Beta）](docs/pc-host-beta.md)，默认关闭。修复仅更换中继服务器后无法使用已保存连接的问题，优化地址簿和备份恢复，调整折叠屏悬停角度。详见 [2.0.23 更新说明](docs/releases/2.0.23-2000023.md)。
+
+GitHub Release 分别提供手机／平板和 PC 的未签名 HAP，需要自行签名。正式版请在华为应用市场搜索「芝麻远控」。自签名不会自动获得 PC 被控所需的受限权限。
+
 ## 2.0.3
 
 优化 Mac 实体键盘识别与校准、远控重连选屏和键盘诊断隐私，改善部分多屏设备在登录阶段黑屏的问题。具体使用方法与验证边界见 [2.0.3 更新说明](docs/releases/2.0.3-2000003.md)。

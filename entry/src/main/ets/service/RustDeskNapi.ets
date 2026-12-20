@@ -21,12 +21,18 @@ export interface ClipboardImportReadResult {
 export interface ClipboardPasteReadResult extends ClipboardImportReadResult {
   fileUris: string[];
   containsFiles: boolean;
+  remoteOrigin?: boolean;
 }
+
+// A loop-prevention marker, not a credential. Do not include peer or user data.
+const REMOTE_CLIPBOARD_TAG: string = 'sesame.remote.text.v1'
 
 export const MAX_FILE_CLIPBOARD_ROOTS: number = pasteboard.MAX_RECORD_NUM;
 
 export class FileClipboardStatus {
   session: number = 0;
+  textBlocked: boolean = false;
+  textRevision: number = 0;
   supported: boolean = false;
   enabled: boolean = false;
   remoteOffer: boolean = false;
@@ -70,6 +76,10 @@ export interface VideoFrameInfo extends RemoteDisplayFrame {
   totalBytes?: number
   decodedFrames?: number
   renderedFrames?: number
+  surfaceReady?: boolean
+  surfaceRevision?: number
+  surfaceHasInput?: boolean
+  surfaceHasDecoded?: boolean
   queuedFrames?: number
   gameEffectiveFps?: number
   requestedFps?: number
@@ -80,6 +90,7 @@ export interface VideoFrameInfo extends RemoteDisplayFrame {
   decoderMode?: number
   delayMs?: number
   delaySampleSeq?: number
+  interactionSeq?: number
   targetBitrateKb?: number
   dynamicRange?: number
   colorOutput?: number
@@ -332,6 +343,10 @@ export class RustDeskNapi {
     return rustdeskNapi.submitPeerPassword(password)
   }
 
+  static peerPasswordAccepted(): boolean {
+    return rustdeskNapi.peerPasswordAccepted()
+  }
+
   static getEnableTrustedDevices(): boolean {
     return (rustdeskNapi as ESObject).getEnableTrustedDevices()
   }
@@ -549,11 +564,17 @@ export class RustDeskNapi {
           } else if (text.length === 0) {
             text = RustDeskNapi.getPlainTextFromRecord(record)
           }
-        } catch (_e) {}
+        } catch (_e) {
+          // A missing record could be a file. Do not paste a partial selection
+          // or send the textual fallback of a mixed file/URI clipboard.
+          return { text: '', fileUris: [], containsFiles: typedFiles || containsFiles, failed: true, code: 0 }
+        }
       }
       const selected: string[] = explicitFileRead && (unresolved || (typedFiles && uris.length === 0)) ?
         await RustDeskNapi.readUnifiedFileClipboard() : uris
-      return { text: containsFiles || typedFiles ? '' : text,
+      let remoteOrigin: boolean = false
+      try { remoteOrigin = data.getProperty().tag === REMOTE_CLIPBOARD_TAG } catch (_e) {}
+      return { text: containsFiles || typedFiles ? '' : text, remoteOrigin,
         fileUris: selected.length <= MAX_FILE_CLIPBOARD_ROOTS ? selected : [],
         containsFiles: containsFiles || typedFiles, failed: false, code: 0 }
     } catch (error) {
@@ -723,13 +744,27 @@ export class RustDeskNapi {
     }
   }
 
+  // Returns a positive local transport ticket. This is not a peer acknowledgement.
   static sendClipboardText(text: string): number {
+    // The native transport accepts a C string. Do not silently send a prefix
+    // and then paste it as if the entire clipboard had reached the peer.
+    if (text.indexOf('\u0000') >= 0) return -2
     return (rustdeskNapi as ESObject).sendClipboardText(text)
   }
 
-  static async setClipboardTextAsync(text: string): Promise<number> {
+  static getClipboardSendAgeMs(ticket: number): number {
+    return rustdeskNapi.getClipboardSendAgeMs(ticket)
+  }
+
+  static async setClipboardTextAsync(text: string, fromPeer: boolean = false): Promise<number> {
     try {
       let pasteData: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
+      if (fromPeer) {
+        const property: pasteboard.PasteDataProperty = pasteData.getProperty()
+        property.tag = REMOTE_CLIPBOARD_TAG
+        property.shareOption = pasteboard.ShareOption.LOCALDEVICE
+        pasteData.setProperty(property)
+      }
       await systemPasteboard.setData(pasteData)
       return 0
     } catch (_e) {
@@ -772,6 +807,14 @@ export class RustDeskNapi {
 
   static takeRemoteClipboardText(): string {
     return (rustdeskNapi as ESObject).takeRemoteClipboardText()
+  }
+
+  static setClipboardWake(callback?: () => void): boolean {
+    try {
+      return rustdeskNapi.setClipboardWake(callback)
+    } catch (_e) {
+      return false
+    }
   }
 
   static setOption(key: string, value: string): number {

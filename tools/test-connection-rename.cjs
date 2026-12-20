@@ -24,7 +24,13 @@ function fixture() {
   const writes = [], logs = [];
   let dirty = 0, tips = 0, failSave = false;
   const context = vm.createContext({
+    CREDENTIAL_ALIASES_OPTION:'credential-aliases-v1',
     RustDeskNapi: {
+      getOption:key=>key==='saved-connections'&&writes.length?writes.at(-1)[1]:'',
+      commitCloudRestore(keys,before,after) {
+        if (failSave) return -2;
+        writes.push([keys[0],after[0]]);return 0;
+      },
       setOption: (key, value) => {
         if (failSave) throw Error('storage unavailable');
         writes.push([key, value]); return 0;
@@ -36,6 +42,7 @@ function fixture() {
   });
   vm.runInContext(result.outputText, context);
   const page = Object.assign(new context.Page(), {
+    savedConnectionsLoadState:'ready',savedConnectionsBaseline:'',savedCredentialAliases:'',savedGroupsBaseline:'',
     savedConnections: [row('a', 'Office'), row('b', 'Home')], savedConnectionsVersion: 0,
     savingConnection: false, showRenameConnectionDialog: false, renamingConnectionId: '',
     connectionNameDraft: '', connectionNameError: '', selectedConnectionId: 'a', connectionName: 'Office',

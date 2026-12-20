@@ -315,12 +315,60 @@ fn login_challenge_reaches_the_network_and_diagnostics_never_include_secrets() {
     assert!(position("peer message: Hash") < position("peer-login: request_queued"));
     assert!(position("peer-login: request_queued") < position("peer-login: request_write_start"));
     assert!(position("peer-login: request_write_start") < position("login request sent"));
+    assert!(!events.iter().any(|s| s == "peer-login: password_required"));
     let log = events.join("\n");
     for private in ["private-login-password", "private-salt", "private-challenge", "case-Sensitive-peer"] {
         assert!(!log.contains(private), "private login data leaked into diagnostics");
     }
     *EVENT_CALLBACK.lock().unwrap() = previous_callback;
     PASSWORD_HASH.lock().unwrap().clear();
+}
+
+#[test]
+fn passwordless_login_allows_remote_click_without_saving_or_redialing() {
+    use hbb_common::message_proto::LoginResponse;
+    let previous = EVENT_CALLBACK.lock().unwrap().replace(collect_login_event);
+    LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().clear();
+    let id = advance_session();
+    FILE_ONLY_SESSION.store(false, Ordering::SeqCst);
+    CONNECTION_ACTIVE.store(true, Ordering::SeqCst);
+    PASSWORD_HASH.lock().unwrap().clear();
+    runtime().block_on(async {
+        let (mut client, mut peer) = stream_pair().await;
+        let key = secretbox::gen_key();
+        client.set_key(key.clone());
+        peer.set_key(key);
+        let trust = Arc::new(Mutex::new(trusted_device::Session::unavailable(id, false)));
+        assert!(install_trusted_session(id, &trust));
+        spawn_receive_loop(id, client, None, trust, None);
+        let mut challenge = PeerMessage::new();
+        challenge.set_hash(Hash { salt: "test-salt".into(), challenge: "test-challenge".into(), ..Default::default() });
+        peer.send(&challenge).await.unwrap();
+        let login = PeerMessage::parse_from_bytes(&peer.next_timeout(1500).await.unwrap().unwrap()).unwrap();
+        assert!(matches!(login.union, Some(message::Union::LoginRequest(req)) if req.password.is_empty()));
+        peer.send(&challenge).await.unwrap();
+        assert!(peer.next_timeout(80).await.is_none(), "duplicate challenge must not submit again");
+        let mut accepted = PeerMessage::new();
+        accepted.set_login_response(LoginResponse {
+            union: Some(login_response::Union::PeerInfo(Default::default())), ..Default::default()
+        });
+        peer.send(&accepted).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().iter()
+                .any(|s| s.starts_with("login response: ok/peer info")) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(rust_peer_password_accepted(), 0);
+        assert_ne!(rust_submit_peer_password(CString::new("unused-draft").unwrap().as_ptr()), 0);
+        let events = LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap();
+        assert_eq!(events.iter().filter(|s| *s == "peer-login: password_required").count(), 1);
+        assert!(!events.iter().any(|s| s.contains("unused-draft")));
+    });
+    finish_peer_task(id, false);
+    advance_session();
+    CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
+    *EVENT_CALLBACK.lock().unwrap() = previous;
 }
 
 #[test]
@@ -370,8 +418,19 @@ fn peer_password_uses_the_existing_socket_and_keeps_second_factor_separate() {
         assert_ne!(rust_submit_peer_password(wrong.as_ptr()), 0);
         let mut challenge = PeerMessage::new();
         challenge.set_hash(hash.clone());
+        LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().clear();
         peer.send(&challenge).await.unwrap();
         assert!(read_login(&mut peer).await.password.is_empty());
+        // A stock peer can remain silent and show only its local accept UI.
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().iter().any(|s| s == "peer-login: password_required") {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(rust_peer_password_accepted(), 0);
+        assert_eq!(rust_submit_peer_password(wrong.as_ptr()), 0);
+        assert_eq!(read_login(&mut peer).await.password.as_ref(),
+            login_challenge_response(wrong.as_bytes(), false, &hash).as_slice());
         error(&mut peer, "No Password Access", "peer-login: awaiting_remote_approval").await;
         assert_ne!(rust_submit_peer_password(wrong.as_ptr()), 0);
         error(&mut peer, "Empty Password", "peer-login: password_required").await;
@@ -388,6 +447,7 @@ fn peer_password_uses_the_existing_socket_and_keeps_second_factor_separate() {
         let log = LOGIN_DIAGNOSTIC_EVENTS.lock().unwrap().join("\n");
         assert!(!log.contains("fixture-approved-secret") && !log.contains("fixture-rejected-secret"));
         error(&mut peer, "2FA Required", "login response: 2fa-required").await;
+        assert_eq!(rust_peer_password_accepted(), 0);
         assert_ne!(rust_submit_peer_password(right.as_ptr()), 0);
         assert!(CURRENT_CONNECTION_CONFIG.lock().unwrap().as_ref().unwrap().password.is_empty());
         let auth = CString::new("900123").unwrap();
@@ -403,6 +463,7 @@ fn peer_password_uses_the_existing_socket_and_keeps_second_factor_separate() {
         tokio::time::timeout(Duration::from_secs(2), async {
             loop {
                 if CURRENT_CONNECTION_CONFIG.lock().unwrap().as_ref().unwrap().password.as_bytes() == right.as_bytes() {
+                    assert_eq!(rust_peer_password_accepted(), 1);
                     break;
                 }
                 tokio::time::sleep(Duration::from_millis(5)).await;

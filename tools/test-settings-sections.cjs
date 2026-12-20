@@ -27,7 +27,17 @@ const expected = {
 for (const [key, sections] of Object.entries(expected)) {
   const start = categoryBuilder.indexOf(`category === '${key}') {`);
   assert(start >= 0, key);
-  const branch = categoryBuilder.slice(start).split('    }', 1)[0];
+  // Only the category's own closing brace ends it. The gated PC row has
+  // its own nested builder, click callback and error handler.
+  const branch = categoryBuilder.slice(start).split(/^    }/m, 1)[0];
+  if (key === 'home') {
+    const gate = branch.match(/if \(this\.pcHostAvailable\) \{([\s\S]*?)^      }$/m);
+    assert(gate, 'PC-only host entry must remain gated');
+    assert(gate[1].includes("itemId: 'settings-pc-host'"));
+    assert(gate[1].includes('允许控制本机（Beta）'));
+    assert(gate[1].includes("url: 'pages/PcHostPage'"));
+    assert(!branch.replace(gate[0], '').includes('PcHostPage'));
+  }
   assert.deepEqual([...branch.matchAll(/this\.(build\w+)\(/g)].map(m => m[1]), sections, key);
 }
 assert(categoryBuilder.includes("this.buildCategoryGroup('常用设置', ['personal', 'remote', 'network'])"));

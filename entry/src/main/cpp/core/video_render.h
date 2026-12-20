@@ -18,6 +18,15 @@ struct VideoDecoderCapabilities {
     bool h265;
 };
 
+// Read session totals and current-target evidence in the same critical section.
+// A previous target's presentation is never proof of progress on the next.
+struct VideoFrameSnapshot {
+    uint64_t received{0}, bytes{0}, decoded{0}, rendered{0};
+    uint64_t surfaceRevision{0};
+    bool surfaceHasInput{false}, surfaceHasDecoded{false}, hasFrame{false};
+    int length{0}, width{0}, height{0};
+};
+
 class VideoRender {
 public:
     static VideoRender& instance();
@@ -26,7 +35,7 @@ public:
 
     void setFrameCallback(std::function<void(const uint8_t*, int, int, int)> callback);
 
-    bool getLatestFrame(uint8_t*& data, int& length, int& width, int& height);
+    VideoFrameSnapshot getLatestFrame();
     uint64_t decodedFrameCount() const;
     uint64_t receivedFrameCount() const { return receivedFrameCount_.load(); }
     uint64_t receivedByteCount() const { return receivedByteCount_.load(); }
@@ -38,6 +47,7 @@ public:
     int activeCodec() const;
     int activeDecodeMode() const;
     void markDecodedFrame(int codec, int width = 0, int height = 0, int decodeMode = 0, bool presented = true);
+    bool presentSoftwareFrame(int codec, const uint8_t* bgra, int length, int width, int height);
 
     void setSurfaceId(const std::string& surfaceId);
     void prepareSurfaceRebind();
@@ -69,12 +79,16 @@ private:
     size_t pendingFrameBytes_{0};
     bool flushScheduled_{false};
     std::mutex renderMutex_;
+    std::mutex softwarePresentationMutex_;
     int frameWidth_{0};
     int frameHeight_{0};
     int decodedFrameWidth_{0};
     int decodedFrameHeight_{0};
     int frameLength_{0};
     bool hasFrame_{false};
+    uint64_t surfaceRevision_{0};
+    bool surfaceHasInput_{false};
+    bool surfaceHasDecoded_{false};
     std::atomic<uint64_t> decodedFrameCount_{0};
     std::atomic<uint64_t> receivedFrameCount_{0};
     std::atomic<uint64_t> receivedByteCount_{0};

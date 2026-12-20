@@ -28,30 +28,38 @@ assert.equal(page.peerPasswordPanelHeight(), 310);
 
 const builder = source.slice(end, source.indexOf('  @Builder\n  buildTwoFactorView()', end));
 assert.match(builder, /Scroll\(\)\s*\{[\s\S]*TextInput\(\{ placeholder: translate\('连接密码'/);
+assert.match(builder, /\.id\('remotePeerPasswordInput'\)\s*\.defaultFocus\(true\)\s*\.type\(InputType\.Password\)/);
+assert.match(builder, /requestFocus\('remotePeerPasswordInput'\)/);
 assert.match(builder, /\.scrollBar\(BarState\.Auto\);\s*Row\(\{ space: 12 \}\)\s*\{\s*Button\(translate\('取消'/);
 assert.match(builder, /Button\(translate\('连接'[\s\S]*this\.submitPeerPassword\(\)/);
 assert.match(builder, /\.height\(this\.peerPasswordPanelHeight\(\)\)/);
 assert.match(source, /this\.pageHeight = newValue\.height as number/);
-const avoidanceStart = source.indexOf('  private preparePeerPasswordInput():');
+const avoidanceStart = source.indexOf('  private syncPeerPasswordInput(');
 const avoidanceEnd = source.indexOf('  private submitPeerPassword():', avoidanceStart);
 assert(avoidanceStart >= 0 && avoidanceEnd > avoidanceStart);
 const avoidanceCompiled = ts.transpileModule(`class Avoidance { ${source.slice(avoidanceStart, avoidanceEnd)} } globalThis.Avoidance=Avoidance;`,
   { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText;
-const avoidanceSandbox = vm.createContext({ KeyboardAvoidMode: { RESIZE: 1 },
-  ConnectionService: { peerPasswordAttempt: () => 4, getLastConnectionError: () => '远端密码错误' } });
+const avoidanceSandbox = vm.createContext({ KeyboardAvoidMode: { RESIZE: 1 }, ConnectionStatus: { WAITING_PASSWORD: 5 },
+  ConnectionService: { peerPasswordAttempt: () => 4, shouldRememberPeerPassword: () => true,
+    getLastConnectionError: () => '远端密码错误' } });
 vm.runInContext(avoidanceCompiled, avoidanceSandbox);
 let mode = 0;
 const modes = [];
 const avoidance = Object.assign(new avoidanceSandbox.Avoidance(), {
   getUIContext: () => ({ getKeyboardAvoidMode: () => mode, setKeyboardAvoidMode: value => { mode = value; modes.push(value); } }),
 });
-avoidance.preparePeerPasswordInput();
-avoidance.preparePeerPasswordInput();
+avoidance.syncPeerPasswordInput(5);
+assert.equal(avoidance.rememberPeerPassword, true);
+avoidance.peerPasswordDraft = '00123';
+avoidance.rememberPeerPassword = false;
+avoidance.syncPeerPasswordInput(5);
+assert.equal(avoidance.peerPasswordDraft, '00123', 'foreground or duplicate poll preserves edits');
+assert.equal(avoidance.rememberPeerPassword, false);
 assert.deepEqual(modes, [1]);
 assert.equal(avoidance.peerPasswordError, '远端密码错误');
 avoidance.peerPasswordDraft = 'test secret';
 avoidance.rememberPeerPassword = true;
-avoidance.clearPeerPasswordInput();
+avoidance.syncPeerPasswordInput(2);
 avoidance.clearPeerPasswordInput();
 assert.deepEqual(modes, [1, 0]);
 assert.equal(avoidance.peerPasswordDraft, '');

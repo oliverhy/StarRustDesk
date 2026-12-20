@@ -39,3 +39,37 @@ fn unicode_and_compressed_text_round_trip_and_empty_is_not_queued() {
     }), 0);
     assert_eq!(enqueue_clipboard_text("", |_| panic!("empty clipboard was queued")), 0);
 }
+
+#[test]
+fn incoming_text_is_latest_only_and_does_not_cross_sessions() {
+    let session = SESSION_ID.load(Ordering::SeqCst);
+    file_clipboard_state().lock().unwrap().scope(session);
+    let receive = |id: u64, data: &[u8]| {
+        let mut cb = Clipboard::new();
+        cb.content = data.to_vec().into();
+        cb.format = ClipboardFormat::Text.into();
+        handle_remote_clipboards(id, vec![cb]);
+    };
+    let take = || {
+        let ptr = rust_take_remote_clipboard_text();
+        assert!(!ptr.is_null());
+        // This FFI returns a newly owned CString on each call.
+        unsafe { CString::from_raw(ptr) }.into_bytes()
+    };
+    receive(session, b"first");
+    receive(session, "测试".as_bytes());
+    receive(session, b"bad\0input");
+    receive(session, &[0xff]);
+    receive(session.wrapping_add(1), b"stale");
+    assert_eq!(take(), "测试".as_bytes());
+    assert!(take().is_empty());
+    receive(session, b"before-revoke");
+    file_clipboard_state().lock().unwrap().permission(session, 2, false);
+    receive(session, b"while-denied");
+    file_clipboard_state().lock().unwrap().permission(session, 2, true);
+    assert!(take().is_empty());
+    receive(session, b"after-grant");
+    assert_eq!(take(), b"after-grant");
+    *REMOTE_CLIPBOARD_TEXT.lock().unwrap() = Some((session.wrapping_add(1), 0, "other".into()));
+    assert!(take().is_empty());
+}

@@ -2,7 +2,6 @@
 
 #include "diagnostic_log.h"
 #include "video_render.h"
-#include "xcomponent_render.h"
 
 #include <algorithm>
 #include <utility>
@@ -260,10 +259,8 @@ void SoftwareVP9Decoder::workerLoop() {
                     static_cast<int>(image->d_w), static_cast<int>(image->d_h), color);
             } else {
                 VideoRender::instance().updateColorInfo(color);
-                presented = XComponentRender::instance().renderBGRAFrame(bgra.data(), static_cast<int>(bgra.size()),
-                    static_cast<int>(image->d_w), static_cast<int>(image->d_h));
-                VideoRender::instance().markDecodedFrame(2,
-                    static_cast<int>(image->d_w), static_cast<int>(image->d_h), 2, presented);
+                presented = VideoRender::instance().presentSoftwareFrame(2, bgra.data(),
+                    static_cast<int>(bgra.size()), static_cast<int>(image->d_w), static_cast<int>(image->d_h));
             }
             if (decodedFrames_.load() == 1 && presented) {
                 DiagnosticLog::instance().append("I", "vp9_software",

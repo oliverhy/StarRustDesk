@@ -1,0 +1,6 @@
+{
+  "string": [
+    { "name": "pc_host_custom_screen_recording", "value": "在您同意共享或主动开启可信设备后台控制后，向验证通过的电脑共享主屏。" },
+    { "name": "pc_host_control_device", "value": "在您单独确认或主动开启可信设备后台控制后，允许验证通过的电脑操作键鼠，直到本机接管、撤权或断开。" }
+  ]
+}

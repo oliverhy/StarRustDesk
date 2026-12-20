@@ -1,3 +1,6 @@
+import { util } from '@kit.ArkTS'
+import { cryptoFramework } from '@kit.CryptoArchitectureKit'
+
 export interface SavedConnectionDraft {
   linkedDeviceId?: string
   remoteId: string
@@ -17,6 +20,13 @@ export interface SavedConnectionDraft {
 
 export interface ConnectionEditorGroup { id: string; name: string }
 export interface ConnectionEditResult { success: boolean; message: string }
+
+export interface SavedPeerIdentity {
+  id: string
+  remoteId: string
+  serverScope?: string
+  linkedDeviceId?: string
+}
 
 export class SavedConnectionEditing {
   static addressEntry(value: string): boolean {
@@ -42,7 +52,8 @@ export class SavedConnectionEditing {
     return a.includes(':') && b.includes(':') && ipv6.test(a) && ipv6.test(b) && a.toLowerCase() === b.toLowerCase()
   }
 
-  static network(idServer: string, relayServer: string): string {
+  // Never use the old, relay-dependent hash to authorise a password.
+  static legacyNetwork(idServer: string, relayServer: string): string {
     const input = JSON.stringify([idServer.trim().toLowerCase(), relayServer.trim().toLowerCase()])
     // Non-secret namespace, not an authentication/security hash. Never includes keys or API tokens.
     let a = 2166136261
@@ -54,13 +65,66 @@ export class SavedConnectionEditing {
     return `network-v1-${a.toString(16).padStart(8, '0')}${b.toString(16).padStart(8, '0')}`
   }
 
+  static idEndpoint(idServer: string): string {
+    // WebSocket paths and query strings may be case-sensitive or tenant-specific.
+    if (idServer.includes('://')) return idServer.trim()
+    const address = idServer.trim().toLowerCase()
+    if (!address) return ''
+    if (address.startsWith('[')) return address.endsWith(']') ? address + ':21116' : address
+    if (address.indexOf(':') !== address.lastIndexOf(':')) return '[' + address + ']:21116'
+    return address.includes(':') ? address : address + ':21116'
+  }
+
+  // Local namespace only: peer identity still requires the native handshake.
+  // Blank ID is the built-in service, distinct from an explicit custom host.
+  static network(idServer: string, serverKey: string): string {
+    const input = JSON.stringify(['network-v2', SavedConnectionEditing.idEndpoint(idServer), serverKey.trim()])
+    return 'network-v2-' + SavedConnectionEditing.scopeDigest(input)
+  }
+
+  static scopeDigest(input: string): string {
+    const md = cryptoFramework.createMd('SHA256')
+    md.updateSync({ data: new util.TextEncoder().encodeInto(input) })
+    let digest = ''
+    for (const b of md.digestSync().data) digest += b.toString(16).padStart(2, '0')
+    return digest
+  }
+
+  static legacyScope(value: string | undefined): boolean {
+    return value === undefined || (typeof value === 'string' && /^network-v1-[0-9a-f]{16}$/.test(value))
+  }
+
   static validScope(value: string | undefined): string | undefined {
-    return value !== undefined && /^network-v1-[0-9a-f]{16}$/.test(value) ? value : undefined
+    if (value === undefined) return undefined
+    // An unknown format must not turn into an unbound, claimable connection.
+    return typeof value === 'string' && /^network-(v1-[0-9a-f]{16}|v2-[0-9a-f]{64})$/.test(value) ?
+      value : 'network-invalid'
   }
 
   static sameNetwork(scope: string | undefined, current: string): boolean {
-    // Legacy rows have no provenance. Treat them conservatively as existing, never overwrite them.
-    return SavedConnectionEditing.validScope(scope) === undefined || scope === current
+    return scope === current && /^network-v2-[0-9a-f]{64}$/.test(current)
+  }
+
+  // Legacy rows participate in disambiguation, never in automatic authentication.
+  static candidates<T extends SavedPeerIdentity>(rows: T[], remoteId: string, scope: string): T[] {
+    return rows.filter((row: T) => SavedConnectionEditing.sameEndpoint(row.remoteId, remoteId) &&
+      (SavedConnectionEditing.sameNetwork(row.serverScope, scope) || SavedConnectionEditing.legacyScope(row.serverScope)))
+  }
+
+  // A legacy endpoint can identify a record to protect, never a server to trust.
+  // If the row ID changed, require a unique candidate. Do not guess between
+  // separate networks that happen to use the same numeric ID or IP address.
+  static restoreMatch<T extends SavedPeerIdentity>(rows: T[], id: string, remoteId: string,
+    scope: string | undefined): T | undefined {
+    const candidates = rows.filter((row: T) => SavedConnectionEditing.sameEndpoint(row.remoteId, remoteId) &&
+      (row.serverScope === scope || SavedConnectionEditing.legacyScope(scope) ||
+        SavedConnectionEditing.legacyScope(row.serverScope)))
+    const sameId = candidates.find((row: T) => row.id === id)
+    if (sameId) return sameId
+    const exact = candidates.filter((row: T) => row.serverScope === scope)
+    if (exact.length === 1 && !SavedConnectionEditing.legacyScope(scope)) return exact[0]
+    if (candidates.length > 1) throw new Error('Ambiguous saved peer')
+    return candidates[0]
   }
 
   static empty(): SavedConnectionDraft {

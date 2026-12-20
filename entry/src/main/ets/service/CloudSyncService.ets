@@ -4,7 +4,7 @@ import { fileIo } from '@kit.CoreFileKit'
 import { CloudSyncFailure, CloudSyncTask, CloudSyncTrace, CloudSyncTraceDetails } from './CloudSyncTask'
 import { OperationDiagnostic } from './OperationDiagnostic'
 import { CloudSnapshotReference, CloudSyncSnapshotStore } from './CloudSyncSnapshotStore'
-import { CREDENTIAL_ALIASES_OPTION, CredentialAliasEntry, CredentialStore } from './CredentialStore'
+import { CREDENTIAL_ALIASES_OPTION, CredentialAliasEntry, CredentialStore, LOCAL_SECURITY_OPTIONS } from './CredentialStore'
 import {
   ConnectionBackupGroup,
   ConnectionBackupItem,
@@ -13,6 +13,7 @@ import {
   ConnectionBackupService
 } from './ConnectionBackupService'
 import { RustDeskNapi } from './RustDeskNapi'
+import { SavedConnectionEditing, SavedPeerIdentity } from '../model/SavedConnectionEditing'
 
 const CLOUD_SYNC_ENABLED_OPTION: string = 'cloud-sync-enabled'
 const CLOUD_SYNC_SECRETS_OPTION: string = 'cloud-sync-include-secrets'
@@ -29,17 +30,15 @@ const BACKUP_MIRROR_FOLDER: string = 'cloud_backup'
 const CLOUD_RESTORE_KEYS: string[] = ['saved-connections', 'saved-connection-groups', CREDENTIAL_ALIASES_OPTION,
   'custom-rendezvous-server', 'relay-server', 'api-server', 'key', CLOUD_SYNC_ENABLED_OPTION,
   CLOUD_SYNC_SECRETS_OPTION, CLOUD_SYNC_LAST_APPLIED_OPTION, CLOUD_SYNC_LOCAL_CHANGED_OPTION,
-  CLOUD_SYNC_LAST_SUCCESS_OPTION, CLOUD_SYNC_BASELINE_OPTION]
+  CLOUD_SYNC_LAST_SUCCESS_OPTION, CLOUD_SYNC_BASELINE_OPTION].concat(LOCAL_SECURITY_OPTIONS)
 
-interface SavedConnectionRow {
-  linkedDeviceId?: string
-  id: string
+interface SavedConnectionRow extends SavedPeerIdentity {
   name: string
-  remoteId: string
   credentialAlias: string
   performancePreset: string
   groupId: string
-  serverScope?: string
+  password?: string
+  passwordEnc?: string
 }
 
 interface SavedConnectionGroupRow {
@@ -702,6 +701,9 @@ export class CloudSyncService {
     let aliasesChanged = false
     const staged: string[] = []
     const ids: Set<string> = new Set<string>()
+    const restoredIds = new Set<string>()
+    const matched = new Set<string>()
+    const keepSecurity = new Set<string>()
     let committed = false
     let uncertainCommit = false
     let readbackVerified = false
@@ -726,33 +728,53 @@ export class CloudSyncService {
       })
       for (let item of payload.connections) {
         CloudSyncService.assertCurrent(epoch, revision)
-        if (!item.id || item.id === CLOUD_SYNC_PASSWORD_ID || !item.remoteId || ids.has(item.id)) {
+        const endpoint = typeof item.remoteId === 'string' ? SavedConnectionEditing.endpoint(item.remoteId) : ''
+        if (!CredentialStore.validConnectionId(item.id) || !endpoint || ids.has(item.id)) {
           throw new CloudSyncFailure(-1008, 'invalid_backup', '备份中的连接标识无效或重复，本机数据未改动')
         }
         ids.add(item.id)
         const sameId = oldRows.find((row: SavedConnectionRow) => row.id === item.id)
-        if (sameId !== undefined && (sameId.remoteId !== item.remoteId ||
-          (sameId.serverScope !== undefined && item.serverScope !== undefined && sameId.serverScope !== item.serverScope))) {
+        const incoming = SavedConnectionEditing.validScope(item.serverScope)
+        const previousScope = SavedConnectionEditing.validScope(sameId?.serverScope)
+        const mixedVersions = SavedConnectionEditing.legacyScope(incoming) !== SavedConnectionEditing.legacyScope(previousScope)
+        if (incoming === 'network-invalid' || previousScope === 'network-invalid' ||
+          (sameId !== undefined && (!SavedConnectionEditing.sameEndpoint(sameId.remoteId, item.remoteId) || (!mixedVersions &&
+            previousScope !== undefined && incoming !== undefined && previousScope !== incoming)))) {
           throw new CloudSyncFailure(-1008, 'identity_conflict', '备份连接与本机连接标识冲突，本机数据未改动')
         }
-        const previous = oldRows.find((row: SavedConnectionRow) => row.remoteId === item.remoteId &&
-          (row.serverScope === undefined || item.serverScope === undefined || row.serverScope === item.serverScope))
+        const previous = SavedConnectionEditing.restoreMatch(oldRows, item.id, item.remoteId, incoming)
+        if (previous && (matched.has(previous.id) || SavedConnectionEditing.validScope(previous.serverScope) === 'network-invalid')) {
+          throw new CloudSyncFailure(-1008, 'identity_conflict', '备份的连接身份不明确，本机数据未改动')
+        }
+        if (previous) matched.add(previous.id)
         if (previous && item.linkedDeviceId !== undefined && previous.linkedDeviceId !== item.linkedDeviceId) {
           throw new CloudSyncFailure(-1008, 'identity_conflict', '关联设备 ID 与本机记录不同，请先核对连接')
         }
-        newRows.push({ id: item.id, name: item.name, remoteId: item.remoteId, credentialAlias: item.id,
-          performancePreset: item.performancePreset, groupId: item.groupId, serverScope: item.serverScope ?? previous?.serverScope,
+        // Trust follows the source of the credential. A metadata-only restore
+        // cannot rebind a local password, nor can an old backup borrow v2 trust.
+        const restoredScope = !payload.includesPasswords && previous ? previous.serverScope : incoming
+        const verifiedMatch = previous !== undefined &&
+          SavedConnectionEditing.sameNetwork(previous.serverScope, restoredScope ?? '')
+        const localId = previous && verifiedMatch ? previous.id : item.id
+        if (restoredIds.has(localId)) {
+          throw new CloudSyncFailure(-1008, 'identity_conflict', '备份的连接身份不明确，本机数据未改动')
+        }
+        restoredIds.add(localId)
+        if (verifiedMatch || (sameId && !payload.includesPasswords)) {
+          keepSecurity.add(localId)
+        }
+        newRows.push({ id: localId, name: item.name, remoteId: endpoint, credentialAlias: localId,
+          performancePreset: item.performancePreset, groupId: item.groupId, serverScope: restoredScope,
           linkedDeviceId: previous?.linkedDeviceId ?? item.linkedDeviceId })
         let targetPassword: string | undefined = undefined
         if (payload.includesPasswords) {
           // Keep a matching existing asset, otherwise stage a new immutable alias.
-          const currentPassword = sameId === undefined ? undefined :
-            await CredentialStore.readPhysicalStrict(CredentialStore.physicalId(item.id, originalAliases))
+          const currentPassword = previous?.id !== localId ? undefined :
+            await CredentialStore.readPhysicalStrict(CredentialStore.physicalId(localId, originalAliases))
           if (currentPassword === undefined || currentPassword !== item.password) targetPassword = item.password
         } else {
-          const old = oldRows.find((value: SavedConnectionRow) => value.remoteId === item.remoteId &&
-            (value.serverScope === undefined || item.serverScope === undefined || value.serverScope === item.serverScope))
-          if (old !== undefined && old.id !== item.id) {
+          const old = previous
+          if (old !== undefined && old.id !== localId) {
             targetPassword = await CredentialStore.readPhysicalStrict(CredentialStore.physicalId(old.id, originalAliases))
           } else if (old === undefined) {
             // An orphaned asset with a reused id must not leak into a new peer.
@@ -765,8 +787,8 @@ export class CloudSyncService {
           const target = await CredentialStore.stageRestorePassword(targetPassword, forbiddenAliases)
           staged.push(target)
           forbiddenAliases.push(target)
-          aliases = aliases.filter((entry: CredentialAliasEntry) => entry.id !== item.id)
-          aliases.push({ id: item.id, target: target })
+          aliases = aliases.filter((entry: CredentialAliasEntry) => entry.id !== localId)
+          aliases.push({ id: localId, target: target })
           aliasesChanged = true
         }
       }
@@ -775,6 +797,7 @@ export class CloudSyncService {
         throw new CloudSyncFailure(-1004, 'local_changed', '本机密码已改变，请重新预览云备份')
       }
       const desired = baseline.slice()
+      CredentialStore.retainLocalSecurity(CLOUD_RESTORE_KEYS, desired, keepSecurity)
       desired[CLOUD_RESTORE_KEYS.indexOf('saved-connections')] = JSON.stringify(newRows)
       desired[CLOUD_RESTORE_KEYS.indexOf('saved-connection-groups')] = JSON.stringify(groupRows)
       if (aliasesChanged) {
@@ -911,7 +934,14 @@ export class CloudSyncService {
     try {
       let raw: string = RustDeskNapi.getOption('saved-connections')
       const rows: SavedConnectionRow[] = raw.length > 0 ? JSON.parse(raw) as SavedConnectionRow[] : []
-      if (!Array.isArray(rows)) throw new Error('invalid')
+      if (!Array.isArray(rows) || rows.some((row: SavedConnectionRow) => !row ||
+        typeof row.remoteId !== 'string' || !SavedConnectionEditing.endpoint(row.remoteId) ||
+        !CredentialStore.validConnectionId(row.id) || !!row.passwordEnc || !!row.password)) {
+        throw new Error('Invalid or not yet migrated saved connections')
+      }
+      if (new Set<string>(rows.map((row: SavedConnectionRow) => row.id)).size !== rows.length) {
+        throw new Error('Duplicate local connection ID')
+      }
       return rows
     } catch (_error) {
       throw new CloudSyncFailure(-1008, 'local_data', '本机连接数据无法读取，已暂停同步，避免上传空备份')

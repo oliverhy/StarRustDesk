@@ -2,7 +2,7 @@
   "apiType": "stageMode",
   "buildOption": {
     "nativeLib": {
-      "filter": { "excludes": ["**/libsunshine_stream_exp.so"] }
+      "filter": { "excludes": ["**/libsunshine_stream_exp.so", "**/libsesame_lan_host.so"] }
     },
     "resOptions": {
       "copyCodeResource": {
@@ -11,7 +11,7 @@
     },
     "externalNativeOptions": {
       "path": "./src/main/cpp/CMakeLists.txt",
-      "arguments": "-DSESAME_STREAM_TEST_BUILD:BOOL=OFF",
+      "arguments": "-DSESAME_STREAM_TEST_BUILD:BOOL=OFF -DSESAME_PC_HOST_DEMO:BOOL=OFF -DSESAME_PC_HOST_BETA:BOOL=OFF",
       "cppFlags": "",
       "abiFilters": [
         "arm64-v8a",
@@ -33,7 +33,7 @@
         }
       },
       "nativeLib": {
-        "filter": { "excludes": ["**/libsunshine_stream_exp.so"] },
+        "filter": { "excludes": ["**/libsunshine_stream_exp.so", "**/libsesame_lan_host.so"] },
         "debugSymbol": {
           "strip": true,
           "exclude": []

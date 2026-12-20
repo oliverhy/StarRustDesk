@@ -13,7 +13,8 @@ function method(name) {
 }
 const compiled = ts.transpileModule('class Page {' + [
   'requestDeleteConnectionGroup', 'deleteConnectionGroup', 'persistConnectionGroups',
-  'cloneConnectionGroups', 'persistSavedConnections', 'cloneSavedConnections'
+  'saveGroupName', 'closeGroupDialogs', 'toggleConnectionGroup',
+  'cloneConnectionGroups', 'persistSavedConnections', 'cloneSavedConnections', 'savedConnectionsCurrent', 'encodeSavedConnections'
 ].map(method).join('\n') + '} globalThis.Page = Page;', {
   compilerOptions: { target: ts.ScriptTarget.ES2021 }, reportDiagnostics: true
 });
@@ -24,9 +25,17 @@ function fixture() {
   const disk = new Map(), writes = [], logs = [], tips = [], snapshots = [];
   let failKey = '', dialog, closed = 0;
   const context = vm.createContext({
+    CREDENTIAL_ALIASES_OPTION:'credential-aliases-v1',
     RustDeskNapi: {
+      getOption:key=>disk.get(key)||'',
+      commitCloudRestore(keys,before,after) {
+        if (keys.some((k,i)=>(disk.get(k)||'')!==before[i])) return -3;
+        if (keys.includes(failKey)) return -2;
+        keys.forEach((k,i)=>{if(after[i]!==before[i]){disk.set(k,after[i]);writes.push([k,after[i]]);}});
+        return 0;
+      },
       setOption(key, value) {
-        if (key === failKey) throw Error('storage unavailable');
+        if (key === failKey) return -2;
         disk.set(key, value); writes.push([key, value]); return 0;
       }, appendDiagnosticLog: (...args) => logs.push(args)
     }, CloudSyncService: { markLocalChanged() {
@@ -37,6 +46,8 @@ function fixture() {
   });
   vm.runInContext(compiled.outputText, context);
   const page = Object.assign(new context.Page(), {
+    savedConnectionsLoadState:'ready',savedConnectionsBaseline:'',savedCredentialAliases:'',savedGroupsBaseline:'',
+    editingGroupId:'', groupNameDraft:'',assignCreatedGroupConnectionId:'',groupNameError:'',
     connectionGroups: [{id:'work',name:'Work',expanded:false}, {id:'home',name:'Home',expanded:true}],
     savedConnections: [makeRow('a','work'),makeRow('b','home'),makeRow('c','work'),makeRow('d','')],
     selectedGroupId:'work', selectedConnectionId:'a', savedConnectionsVersion:0,
@@ -44,7 +55,7 @@ function fixture() {
     connectionName:'user draft', remoteId:'draft-id', password:'draft-password',
     osPasswordDraft:'draft-os-password', uiLanguage:'zh-Hans',
     savedConnectionSort:'name', savedConnectionSortAscending:false,
-    getUIContext: () => ({showAlertDialog: options => {dialog=options;}}),
+    getUIContext: () => ({showAlertDialog: options => {dialog=options;},animateTo:(_,fn)=>fn()}),
     closeAllDialogs: () => {closed++;}
   });
   // Initialize native storage using the production serialization paths.
@@ -122,14 +133,36 @@ test('first save failure preserves groups, member assignments, editor selection 
   assert.equal(p.selectedGroupId,'work'); assert.equal(f.snapshots.length,0);
   assert.equal(f.tips.at(-1),'删除分组失败，请重试');
 });
-test('partial save keeps moved connections and the group, reports the failure and safely retries', () => {
+test('native group failure changes neither membership nor group, then safely retries', () => {
   const f=fixture(), p=f.page;
+  const disk=new Map(f.disk);
   f.fail('saved-connection-groups'); assert.equal(p.deleteConnectionGroup('work'),false);
   assert(p.connectionGroups.some(g=>g.id==='work'));
-  assert(p.savedConnections.every(r=>r.groupId!=='work')); assert.equal(p.selectedGroupId,'');
-  assert.equal(f.tips.at(-1),'连接已移到未分组，但删除分组失败，请重试');
-  assert.equal(f.snapshots.length,1); f.fail(''); assert.equal(p.deleteConnectionGroup('work'),true);
+  assert.equal(p.savedConnections.filter(r=>r.groupId==='work').length,2); assert.equal(p.selectedGroupId,'work');
+  assert.deepEqual(f.disk,disk);assert.equal(f.tips.at(-1),'删除分组失败，请重试');
+  assert.equal(f.snapshots.length,0); f.fail(''); assert.equal(p.deleteConnectionGroup('work'),true);
   assert.equal(p.savedConnections.length,4); assert(p.savedConnections.every(r=>r.password.startsWith('test-secret-')));
+});
+test('new group and move, rename, expand and stale storage never publish failed changes',()=>{
+  for(const mode of ['create','rename','expand','stale']){
+    const f=fixture(),p=f.page, before=JSON.stringify([p.connectionGroups,p.savedConnections])
+    if(mode==='stale')f.disk.set('saved-connection-groups','[ ]')
+    else f.fail('saved-connection-groups')
+    const disk=new Map(f.disk)
+    p.groupNameDraft='Fresh';p.assignCreatedGroupConnectionId='a'
+    if(mode==='rename')p.editingGroupId='work'
+    if(mode==='expand')p.toggleConnectionGroup('work')
+    else p.saveGroupName()
+    assert.equal(JSON.stringify([p.connectionGroups,p.savedConnections]),before)
+    assert.deepEqual(f.disk,disk);assert.equal(f.snapshots.length,0)
+    assert.match(mode==='expand'?f.tips.at(-1):p.groupNameError,/保存失败/)
+    if(mode==='create'){
+      f.fail('');p.saveGroupName()
+      const group=JSON.parse(f.disk.get('saved-connection-groups')).at(-1)
+      assert.equal(group.name,'Fresh');assert.equal(JSON.parse(f.disk.get('saved-connections'))[0].groupId,group.id)
+      assert.equal(p.selectedGroupId,group.id);assert.equal(f.snapshots.length,1)
+    }
+  }
 });
 test('in-flight connection saving disables destructive group actions', () => {
   const f=fixture(); f.page.savingConnection=true;

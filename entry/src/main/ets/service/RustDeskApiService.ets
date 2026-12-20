@@ -3,6 +3,7 @@ import { BusinessError } from '@kit.BasicServicesKit';
 import { url, util } from '@kit.ArkTS';
 import { RustDeskNapi } from './RustDeskNapi';
 import { ApiAccountStore, ApiSession } from './ApiAccountStore';
+import { ApiConnectionPolicy } from './ApiConnectionPolicy';
 
 export interface ApiPeer {
   id: string;
@@ -15,11 +16,18 @@ export interface ApiBook {
   guid: string;
   name: string;
   legacy: boolean;
+  shared?: boolean;
   writable?: boolean;
 }
 export interface AddressBookCredential {
   kind: number; // 1: personal salted hash; 2: shared password
   value: string;
+}
+interface PersonalHash {
+  id: string; guid: string; hash: string; created: number; network: string; revision: number;
+}
+interface BookLookup {
+  key: string; result: Promise<AddressBookCredential | undefined>;
 }
 interface ApiUser { name?: string; display_name?: string; }
 interface SharedBookInfo { password?: string; }
@@ -59,6 +67,11 @@ export class AccountSession {
     if (!AccountSession.instance) AccountSession.instance = new RustDeskApiService();
     return AccountSession.instance;
   }
+
+  static replace(previous: RustDeskApiService, next: RustDeskApiService): void {
+    if (AccountSession.instance !== previous) throw new ApiFailure('请求已取消');
+    AccountSession.instance = next;
+  }
 }
 
 export class RustDeskApiService {
@@ -77,6 +90,16 @@ export class RustDeskApiService {
   private requests: rcp.Session[] = [];
   private boundRendezvous: string = '';
   private boundKey: string = '';
+  private transportReady: boolean = false;
+  private transportRejected: boolean = false;
+  private previousSession?: RustDeskApiService;
+  private previousRevision: number = -1;
+  private personalHash?: PersonalHash;
+  private hashExpiry: number = -1;
+  private lookup?: BookLookup;
+  private bookGeneration: number = 0;
+  private static readonly HASH_TTL_MS: number = 15000;
+  private loginNetwork: string = '';
   private restorePromise: Promise<boolean> | undefined = undefined;
   private restoring: boolean = false;
   private oidcCode: string = '';
@@ -158,9 +181,13 @@ export class RustDeskApiService {
 
   private bindTransport(authorizeConnections: boolean): void {
     this.boundRendezvous = ''; this.boundKey = '';
+    this.loginNetwork = ApiConnectionPolicy.network();
     if (this.isPublicAccount()) {
       this.boundRendezvous = RustDeskApiService.PUBLIC_BINDING;
     } else if (authorizeConnections) {
+      if (RustDeskApiService.isPublicServer(this.server)) {
+        throw new ApiFailure('官方账号不能用于自建服务器的连接认证');
+      }
       this.boundRendezvous = RustDeskNapi.getOption('custom-rendezvous-server').trim();
       this.boundKey = RustDeskNapi.getOption('key').trim();
       if (!this.boundRendezvous || !this.boundKey) {
@@ -179,6 +206,14 @@ export class RustDeskApiService {
       RustDeskNapi.getOption('key').trim() === this.boundKey;
   }
 
+  connectionAuthorizationState(): string {
+    if (!this.isLoggedIn()) return 'signed_out';
+    if (!this.currentApiMatches() || (this.boundRendezvous && !this.bindingMatchesCurrentNetwork())) return 'changed';
+    if (!this.boundRendezvous) return 'book_only';
+    if (this.transportRejected) return 'rejected';
+    return this.transportReady ? 'ready' : 'unavailable';
+  }
+
   connectionAuthorizationHint(): string {
     if (!this.token) return '';
     if (!this.currentApiMatches() || (this.boundRendezvous.length > 0 && !this.bindingMatchesCurrentNetwork())) {
@@ -187,6 +222,9 @@ export class RustDeskApiService {
     if (!this.boundRendezvous) {
       return RustDeskNapi.getOption('custom-rendezvous-server').trim().length > 0 ?
         '已登录地址簿，但未启用连接认证。请到「设置 → API 账号」重新登录，并勾选用于当前自建 ID 服务器的连接权限认证。' : '';
+    }
+    if (!this.transportReady) {
+      return '本机未能启用连接认证，请核对 ID 服务器和公钥，再重新验证账号。';
     }
     return '服务器未通过当前账号的连接校验，请重新登录 API 账号，或请管理员确认设备访问权限。';
   }
@@ -212,7 +250,7 @@ export class RustDeskApiService {
       if (this.restorePromise) await this.restorePromise;
       else if (!this.isLoggedIn()) await this.restore();
       if (this.token) this.publishTransport();
-      this.trace(`prepare_complete elapsed_ms=${Date.now() - started} token_present=${this.token.length > 0} binding_match=${this.bindingMatchesCurrentNetwork()}`);
+      this.trace(`prepare_complete elapsed_ms=${Date.now() - started} token_present=${this.token.length > 0} binding_match=${this.bindingMatchesCurrentNetwork()} transport_ready=${this.transportReady}`);
     } catch (_e) {
       // A separate address-book-only account must not make anonymous remote
       // control depend on that API server's availability.
@@ -222,6 +260,9 @@ export class RustDeskApiService {
       }
       this.trace(`prepare_failed reason=bound_account_unavailable elapsed_ms=${Date.now() - started}`);
       throw new ApiFailure('账号登录恢复未完成，请检查网络后重试，或到设置中的 API 账号重新登录');
+    }
+    if (this.transportRejected && this.bindingMatchesCurrentNetwork()) {
+      throw new ApiFailure(this.connectionAuthorizationHint(), 0, 'transport_rejected');
     }
   }
 
@@ -240,11 +281,58 @@ export class RustDeskApiService {
 
   isLoggedIn(): boolean { return this.token.length > 0 && !this.restoring; }
 
+  remembersLogin(): boolean { return this.remember; }
+
+  canReverify(): boolean {
+    return this.isLoggedIn() && this.currentApiMatches() && AccountSession.getApi() === this;
+  }
+
+  // A fresh authentication (including SSO / 2FA) runs in isolation. Merely
+  // opening, cancelling or failing this form cannot change the live account.
+  beginReverification(): RustDeskApiService {
+    if (!this.canReverify()) {
+      throw new ApiFailure('服务器配置已改变，请核对连接认证选项后重新登录');
+    }
+    const draft = new RustDeskApiService();
+    draft.previousSession = this;
+    draft.previousRevision = this.epoch;
+    return draft;
+  }
+
+  private checkPreviousSession(): void {
+    const previous = this.previousSession;
+    if (previous && (AccountSession.getApi() !== previous || previous.sessionRevision() !== this.previousRevision ||
+      !previous.isLoggedIn() || !previous.currentApiMatches())) {
+      throw new ApiFailure('服务器配置或账号已改变，请返回首页重新连接');
+    }
+  }
+
+  private clearTransport(): void {
+    this.transportReady = false;
+    this.transportRejected = false;
+    this.invalidateBookCredentials();
+    if (!this.previousSession) RustDeskNapi.setApiAccountContext('');
+  }
+
+  onNetworkChanged(): void {
+    this.cancel();
+    this.clearTransport();
+    if (this.isLoggedIn() && this.bindingMatchesCurrentNetwork()) {
+      try { this.publishTransport(); }
+      catch (_error) { this.trace('transport_auth_failed reason=network_refresh'); }
+    }
+  }
+
   configure(server: string, provider: string, allowHttp: boolean): void {
     const normalized = RustDeskApiService.normalizeServer(server, allowHttp);
+    this.checkPreviousSession();
+    if (this.previousSession && (normalized !== this.previousSession.server || provider !== this.previousSession.provider)) {
+      throw new ApiFailure('服务器配置已改变，请核对连接认证选项后重新登录');
+    }
     if (provider !== 'official' && provider !== 'thirdParty') throw new ApiFailure('不支持的 API 类型');
     this.cancel();
-    RustDeskNapi.setApiAccountContext('');
+    if (!this.previousSession) AppStorage.setOrCreate('showProConnectionNotice', false);
+    this.clearTransport();
     this.boundRendezvous = ''; this.boundKey = '';
     this.server = normalized;
     this.oidcOptions = [];
@@ -259,6 +347,13 @@ export class RustDeskApiService {
       this.trace(`cancel_requested requests=${this.requests.length} web_pending=${this.oidcCode.length > 0} challenge_pending=${this.secret.length > 0}`);
     }
     this.epoch++;
+    this.invalidateBookCredentials();
+    // A token loaded from the vault is provisional until currentUser returns.
+    // Cancelling that request must not turn it into a logged-in session.
+    if (this.restoring && this.token) {
+      this.token = '';
+      this.clearTransport();
+    }
     this.requests.forEach((session: rcp.Session) => { session.cancel(); });
     this.secret = ''; this.challenge = '';
     this.oidcCode = ''; this.oidcDeadline = 0; this.oidcIdentity = undefined;
@@ -302,48 +397,70 @@ export class RustDeskApiService {
     }
     try {
       const user = await this.request('/api/currentUser', 'POST', JSON.stringify(this.identity()));
+      if (this.epoch !== restoreEpoch || !this.token) throw new ApiFailure('请求已取消');
       if (typeof user.name !== 'string' || user.name.length === 0) throw new ApiFailure('服务器返回的账号信息无效');
       this.username = user.name;
       this.publishTransport();
+      // A legacy address-book session is still address-book only. Do not
+      // mint a binding from a checkbox preference or rewrite its credentials.
+      if (saved.connectionChoiceVersion === undefined && !this.boundRendezvous &&
+        this.provider === 'official' && !RustDeskApiService.isPublicServer(this.server) &&
+        this.currentApiMatches() && RustDeskNapi.getOption('custom-rendezvous-server').trim()) {
+        ApiConnectionPolicy.offerNotice();
+      }
       return true;
     } catch (error) {
       if (this.epoch === restoreEpoch) {
         this.token = '';
-        RustDeskNapi.setApiAccountContext('');
+        this.clearTransport();
       }
       throw error as Error;
     }
   }
 
   private publishTransport(): void {
+    this.transportReady = false;
+    this.transportRejected = false;
     RustDeskNapi.setApiAccountContext('');
-    if (!this.boundRendezvous) { this.trace('transport_auth_skipped reason=address_book_only'); return; }
+    if (!this.boundRendezvous) {
+      this.invalidateBookCredentials();
+      this.trace('transport_auth_skipped reason=address_book_only'); return;
+    }
     if (this.boundRendezvous === RustDeskApiService.PUBLIC_BINDING) {
       if (!this.isPublicAccount() || !this.currentApiMatches()) {
+        this.invalidateBookCredentials();
         this.warning = '服务器配置已改变，官方账号认证未启用';
         this.trace('transport_auth_skipped mode=public reason=network_changed');
         return;
       }
       const context: AccountTransport = { token: this.token, rendezvous: this.boundRendezvous, key: '' };
       if (RustDeskNapi.setApiAccountContext(JSON.stringify(context)) !== 0) {
+        this.transportRejected = true;
+        this.invalidateBookCredentials();
         this.trace('transport_auth_failed mode=public reason=native_rejected');
         throw new ApiFailure('官方账号认证上下文设置失败，请重新登录');
       }
+      this.transportReady = true;
       this.warning = '';
       this.trace('transport_auth_ready mode=public');
       return;
     }
     if (RustDeskNapi.getOption('custom-rendezvous-server').trim() !== this.boundRendezvous ||
       RustDeskNapi.getOption('key').trim() !== this.boundKey || !this.currentApiMatches()) {
+      this.invalidateBookCredentials();
       this.warning = '服务器配置已改变，账号连接认证未启用；请在新网络下重新登录绑定';
       this.trace('transport_auth_skipped mode=custom reason=network_changed');
       return;
     }
     const context: AccountTransport = { token: this.token, rendezvous: this.boundRendezvous, key: this.boundKey };
     if (RustDeskNapi.setApiAccountContext(JSON.stringify(context)) !== 0) {
-      this.warning = '已登录地址簿，但 ID 服务器公钥无效，账号连接认证未启用';
+      this.transportRejected = true;
+      this.invalidateBookCredentials();
+      this.warning = this.connectionAuthorizationHint();
       this.trace('transport_auth_failed mode=custom reason=native_rejected');
     } else {
+      this.transportReady = true;
+      this.warning = '';
       this.trace('transport_auth_ready mode=custom');
     }
   }
@@ -362,8 +479,9 @@ export class RustDeskApiService {
   async login(username: string, password: string, remember: boolean, authorizeConnections: boolean = false): Promise<boolean> {
     this.trace(`login_start method=password remember=${remember} authorize_custom=${authorizeConnections}`);
     if (!username.trim() || !password) throw new ApiFailure('请输入账号和密码');
-    this.token = ''; this.secret = ''; this.challenge = '';
-    RustDeskNapi.setApiAccountContext('');
+    this.cancel();
+    this.token = '';
+    this.clearTransport();
     this.bindTransport(authorizeConnections);
     // Keep an existing remembered session intact until the new login succeeds.
     this.remember = remember;
@@ -376,9 +494,19 @@ export class RustDeskApiService {
     return this.acceptLogin(await this.request('/api/login', 'POST', JSON.stringify(body), false));
   }
 
+  private checkLoginNetwork(): void {
+    this.checkPreviousSession();
+    if (this.loginNetwork !== ApiConnectionPolicy.network()) {
+      this.cancel();
+      this.trace('login_rejected reason=network_changed');
+      throw new ApiFailure('服务器配置已改变，请核对连接认证选项后重新登录');
+    }
+  }
+
   async verify(code: string): Promise<boolean> {
     this.trace(`verification_start challenge=${this.challenge === 'email' ? 'email' : this.challenge === 'totp' ? 'totp' : 'none'}`);
     if (!this.secret || !/^\d{6}$/.test(code)) throw new ApiFailure('请输入 6 位验证码');
+    this.checkLoginNetwork();
     const identity = this.identity();
     // Upstream sends email_code for both email and TOTP, with tfaCode for TOTP.
     const body: LoginBody = {
@@ -416,7 +544,7 @@ export class RustDeskApiService {
     this.trace(`login_start method=web remember=${remember} authorize_custom=${authorizeConnections}`);
     if (!this.oidcOptions.includes(op)) throw new ApiFailure('请先刷新服务器提供的网页登录方式');
     this.cancel(); this.token = ''; this.warning = '';
-    RustDeskNapi.setApiAccountContext('');
+    this.clearTransport();
     this.bindTransport(authorizeConnections);
     this.remember = remember;
     const identity = this.identity();
@@ -439,6 +567,7 @@ export class RustDeskApiService {
 
   async pollWebLogin(): Promise<boolean> {
     if (!this.oidcCode || !this.oidcIdentity) throw new ApiFailure('网页登录已取消，请重新开始');
+    this.checkLoginNetwork();
     if (Date.now() >= this.oidcDeadline) {
       this.trace(`web_timeout polls=${this.oidcPolls}`);
       this.cancel(); throw new ApiFailure('网页登录已超时，请重试');
@@ -469,6 +598,8 @@ export class RustDeskApiService {
   }
 
   private async acceptLogin(reply: ApiReply): Promise<boolean> {
+    // Also covers OIDC polling and a change while waiting for the 2FA code.
+    this.checkLoginNetwork();
     const resultKind = reply.type === 'access_token' ? 'token' : reply.type === 'email_check' ? 'email_check' :
       reply.type === 'tfa_check' ? 'tfa_check' : 'unknown';
     this.trace(`login_response kind=${resultKind}`);
@@ -493,6 +624,24 @@ export class RustDeskApiService {
     }
     this.token = reply.access_token; this.secret = ''; this.challenge = '';
     if (reply.user && typeof reply.user.name === 'string') this.username = reply.user.name;
+    const previousSession = this.previousSession;
+    if (previousSession) {
+      try {
+        this.publishTransport();
+        if (this.boundRendezvous && !this.transportReady) throw new ApiFailure(this.connectionAuthorizationHint());
+      } catch (error) {
+        this.token = '';
+        previousSession.publishTransport();
+        throw error as Error;
+      }
+      AccountSession.replace(previousSession, this);
+      previousSession.cancel();
+      previousSession.token = '';
+      previousSession.transportReady = false;
+      this.epoch = previousSession.sessionRevision() + 1;
+      this.previousSession = undefined;
+    }
+    AppStorage.setOrCreate('showProConnectionNotice', false);
     // Preserve the custom API independently before a successful public login
     // changes the active account endpoint. Never change ID/relay/key options.
     const previous = RustDeskNapi.getOption('api-server').trim();
@@ -505,10 +654,17 @@ export class RustDeskApiService {
     }
     RustDeskNapi.setOption('api-server', this.server);
     RustDeskNapi.setOption('api-account-provider', this.provider);
-    this.publishTransport();
+    if (!previousSession) this.publishTransport();
+    if (this.provider === 'official' && !this.warning && this.currentApiMatches()) {
+      const scope = ApiConnectionPolicy.proScope(this.server, this.allowHttp);
+      if (scope && !ApiConnectionPolicy.remember(scope, this.boundRendezvous.length > 0)) {
+        this.warning = '未能保存连接认证偏好，请在下次登录时核对';
+      }
+    }
     if (this.remember) {
       const saved: ApiSession = { server: this.server, provider: this.provider, token: this.token,
-        username: this.username, allowHttp: this.allowHttp, boundRendezvous: this.boundRendezvous, boundKey: this.boundKey };
+        username: this.username, allowHttp: this.allowHttp, boundRendezvous: this.boundRendezvous, boundKey: this.boundKey,
+        connectionChoiceVersion: 1 };
       try { await ApiAccountStore.save(saved); this.trace('credential_save_complete'); }
       catch (_e) { this.trace('credential_save_failed raw_redacted=true'); this.warning = '已登录，但安全存储失败；退出应用后需要重新登录'; }
     } else {
@@ -530,24 +686,30 @@ export class RustDeskApiService {
     catch (_e) { this.warning = '本机已退出；服务器注销未确认，可在服务端撤销会话'; }
     finally {
       this.cancel(); this.token = ''; this.username = ''; this.remember = false;
-      RustDeskNapi.setApiAccountContext('');
+      AppStorage.setOrCreate('showProConnectionNotice', false);
+      this.clearTransport();
       await ApiAccountStore.clear();
       this.trace('logout_complete credential_disabled=true');
     }
   }
 
   async books(): Promise<ApiBook[]> {
-    return this.listBooks();
+    this.invalidateBookCredentials();
+    return this.listBooks(await this.personalBook());
   }
 
-  private async listBooks(onShared?: (row: ApiRow) => void): Promise<ApiBook[]> {
-    const books: ApiBook[] = [];
+  private async personalBook(): Promise<ApiBook> {
     let personal: ApiReply = {};
     try { personal = await this.request('/api/ab/personal', 'POST'); }
     catch (error) { if (!(error instanceof ApiFailure) || error.status !== 404) throw error as Error; }
     if (typeof personal.guid === 'string' && personal.guid.length > 0) {
-      books.push({ guid: personal.guid, name: '个人地址簿', legacy: false, writable: true });
-    } else { books.push({ guid: '', name: '个人地址簿（旧版）', legacy: true, writable: true }); }
+      return { guid: personal.guid, name: '个人地址簿', legacy: false, writable: true, shared: false };
+    }
+    return { guid: '', name: '个人地址簿（旧版）', legacy: true, writable: true, shared: false };
+  }
+
+  private async listBooks(personal: ApiBook, onShared?: (row: ApiRow) => void): Promise<ApiBook[]> {
+    const books: ApiBook[] = [personal];
     const seen: string[] = books.map((book: ApiBook) => book.guid);
     for (let page = 1; page <= 20; page++) {
       let result: ApiReply;
@@ -561,7 +723,7 @@ export class RustDeskApiService {
         if (row && typeof row.guid === 'string' && row.guid && !seen.includes(row.guid)) {
           seen.push(row.guid); added++;
           books.push({ guid: row.guid, name: (typeof row.name === 'string' ? row.name : '共享地址簿').slice(0, 100), legacy: false,
-            writable: row.rule === 2 || row.rule === 3 });
+            shared: true, writable: row.rule === 2 || row.rule === 3 });
         }
       }
       if (!added || result.data.length < 100 || (typeof result.total === 'number' && (result.total === 0 || page * 100 >= result.total))) break;
@@ -634,42 +796,123 @@ export class RustDeskApiService {
   sessionRevision(): number { return this.epoch; }
 
   addressBookScopeCurrent(revision: number): boolean {
-    return revision === this.epoch && this.isLoggedIn() && this.server.startsWith('https://') &&
+    return revision === this.epoch && this.transportReady && this.isLoggedIn() && this.server.startsWith('https://') &&
       this.bindingMatchesCurrentNetwork();
   }
 
-  // Fetch from the selected book using the current account. Credential fields
-  // never enter the public peer model, sync plan, import or local store.
-  async addressBookCredential(book: ApiBook, id: string): Promise<AddressBookCredential> {
+  invalidateBookCredentials(): void {
+    this.bookGeneration++;
+    this.lookup = undefined;
+    this.personalHash = undefined;
+    if (this.hashExpiry >= 0) clearTimeout(this.hashExpiry);
+    this.hashExpiry = -1;
+  }
+
+  // The home page never enumerates shared books or checks direct endpoints.
+  async personalCredential(id: string): Promise<AddressBookCredential | undefined> {
+    if (!/^[A-Za-z0-9_-]{1,64}$/.test(id) || !this.addressBookScopeCurrent(this.epoch)) return undefined;
+    return this.addressBookCredential(undefined, id);
+  }
+
+  // Only the last personal salted hash can outlive its request. Shared
+  // passwords are only shared by simultaneous requests for the same book.
+  async addressBookCredential(book: ApiBook | undefined, id: string): Promise<AddressBookCredential | undefined> {
     const revision = this.epoch;
     if (!this.addressBookScopeCurrent(revision)) {
+      this.invalidateBookCredentials();
       this.trace('address_book_connect phase=scope outcome=unbound_or_insecure');
+      if (this.transportRejected) throw new ApiFailure(this.connectionAuthorizationHint());
       throw new ApiFailure('地址簿凭证仅用于 HTTPS 登录且已关联当前 ID 服务器的账号。自建服务器请先启用连接权限认证并登录。');
     }
     if (!/^[A-Za-z0-9_-]{1,64}$/.test(id)) {
       throw new ApiFailure('只能对经过身份验证的设备 ID 使用地址簿凭证，请手动连接此设备。');
     }
+    const network = ApiConnectionPolicy.network();
+    const cached = this.personalHash;
+    const age = cached ? Date.now() - cached.created : -1;
+    if (cached && cached.revision === revision && cached.network === network && cached.id === id &&
+      age >= 0 && age < RustDeskApiService.HASH_TTL_MS && (!book ||
+        (book.shared === false && book.guid === cached.guid && book.legacy === !cached.guid))) {
+      this.trace('address_book_connect phase=cache outcome=personal_hit');
+      return { kind: 1, value: cached.hash };
+    }
+    const key = JSON.stringify([revision, network, id, book?.guid, book?.legacy, book?.shared]);
+    if (this.lookup?.key === key) {
+      this.trace('address_book_connect phase=lookup outcome=joined');
+      return this.lookup.result;
+    }
+    const generation = this.bookGeneration;
+    const pending: BookLookup = { key: key, result: this.lookupCredential(book, id, revision, generation, network) };
+    this.lookup = pending;
+    try {
+      return await pending.result;
+    } catch (error) {
+      if (generation === this.bookGeneration) this.invalidateBookCredentials();
+      throw error as Error;
+    } finally {
+      if (this.lookup === pending) this.lookup = undefined;
+    }
+  }
+
+  private async lookupCredential(book: ApiBook | undefined, id: string, revision: number,
+    generation: number, network: string): Promise<AddressBookCredential | undefined> {
+    const current = (): boolean => generation === this.bookGeneration && this.addressBookScopeCurrent(revision) &&
+      network === ApiConnectionPolicy.network();
+    const personal = await this.personalBook();
+    if (!current()) throw new ApiFailure('地址簿权限或网络已改变，请刷新后重试。');
     const matchingProfiles: ApiRow[] = [];
-    const currentBooks = await this.listBooks((row: ApiRow) => {
-      if (row.guid === book.guid) matchingProfiles.push(row);
-    });
-    const selected = currentBooks.find((item: ApiBook) => item.guid === book.guid && item.legacy === book.legacy);
-    if (!selected || matchingProfiles.length > 1 || !this.addressBookScopeCurrent(revision)) {
-      throw new ApiFailure('地址簿权限或网络已改变，请刷新后重试。');
+    let selected = personal;
+    if (book && (book.guid !== personal.guid || book.legacy !== personal.legacy || book.shared === true)) {
+      if (book.shared === false || book.legacy || !book.guid || book.guid === personal.guid) {
+        throw new ApiFailure('地址簿权限或网络已改变，请刷新后重试。');
+      }
+      const books = await this.listBooks(personal, (row: ApiRow) => {
+        if (row.guid === book.guid) matchingProfiles.push(row);
+      });
+      const found = books.find((item: ApiBook) => item.shared && item.guid === book.guid);
+      if (!found || matchingProfiles.length !== 1 || !current()) {
+        throw new ApiFailure('地址簿权限或网络已改变，请刷新后重试。');
+      }
+      selected = found;
     }
     const matchingPeers: ApiRow[] = [];
-    await this.readPeers(selected, true, (row: ApiRow) => {
-      if (row.id === id) matchingPeers.push(row);
-    });
+    try {
+      await this.readPeers(selected, true, (row: ApiRow) => {
+        if (row.id === id) matchingPeers.push(row);
+      });
+    } catch (error) {
+      // A server without either address-book API can still authenticate IDs.
+      if (!book && personal.legacy && current() && error instanceof ApiFailure && error.status === 404) return undefined;
+      throw error as Error;
+    }
+    if (!current()) {
+      throw new ApiFailure('地址簿权限或网络已改变，请刷新后重试。');
+    }
+    if (!book && matchingPeers.length === 0) {
+      this.trace('address_book_connect phase=lookup outcome=not_in_personal_book');
+      return undefined;
+    }
     const selectedRow = matchingPeers[0];
-    if (matchingPeers.length !== 1 || !selectedRow || selectedRow.same_server === false || !this.addressBookScopeCurrent(revision)) {
+    if (matchingPeers.length !== 1 || !selectedRow ||
+      (selectedRow.same_server !== undefined && selectedRow.same_server !== true)) {
       this.trace('address_book_connect phase=lookup outcome=peer_or_scope_changed');
       throw new ApiFailure('设备已不可用或不属于当前 ID 网络，请刷新地址簿后重试。');
     }
     const profile = matchingProfiles.length === 1 ? matchingProfiles[0] : undefined;
     const credential = RustDeskApiService.selectAddressBookCredential(selectedRow, profile);
-    this.trace(`address_book_connect phase=lookup outcome=${credential ? 'available' : 'unavailable'}`);
-    if (!credential) throw new ApiFailure('这条记录没有可用的地址簿凭证，请在首页输入远端密码连接。');
+    if (!credential && (profile ? selectedRow.password || profile.info?.password : selectedRow.hash)) {
+      this.trace('address_book_connect phase=lookup outcome=malformed');
+      throw new ApiFailure('这条记录没有可用的地址簿凭证，请在首页输入远端密码连接。');
+    }
+    if (credential && credential.kind === 1) {
+      this.personalHash = { id: id, guid: selected.guid, hash: credential.value, created: Date.now(),
+        revision: revision, network: network };
+      if (this.hashExpiry >= 0) clearTimeout(this.hashExpiry);
+      this.hashExpiry = setTimeout(() => {
+        this.personalHash = undefined; this.hashExpiry = -1;
+      }, RustDeskApiService.HASH_TTL_MS);
+    }
+    this.trace(`address_book_connect phase=lookup shared=${profile !== undefined} outcome=${credential ? 'available' : 'peer_challenge'}`);
     return credential;
   }
 
@@ -685,10 +928,12 @@ export class RustDeskApiService {
   }
 
   async peers(book: ApiBook, strict: boolean = false): Promise<ApiPeer[]> {
+    this.invalidateBookCredentials();
     return this.readPeers(book, strict);
   }
 
   async browsePeers(book: ApiBook): Promise<ApiPeer[]> {
+    this.invalidateBookCredentials();
     return this.readPeers(book, false, undefined, true);
   }
 
@@ -754,6 +999,7 @@ export class RustDeskApiService {
   }
 
   async writePeer(book: ApiBook, peer: ApiPeer, create: boolean): Promise<void> {
+    this.invalidateBookCredentials();
     if (!book.writable) throw new ApiFailure('当前地址簿为只读，不能上传或修改');
     if (!RustDeskApiService.validPeerId(peer.id)) throw new ApiFailure('设备 ID 不支持地址簿同步');
     const data: ApiRow = { id: peer.id, alias: peer.name.slice(0, 100), tags: peer.tags.slice(0, 20) };
@@ -763,6 +1009,7 @@ export class RustDeskApiService {
   }
 
   async deletePeer(book: ApiBook, id: string): Promise<void> {
+    this.invalidateBookCredentials();
     if (!book.writable) throw new ApiFailure('当前地址簿为只读，不能删除');
     if (book.legacy) { await this.editLegacyPeer({ id: id }, true); return; }
     await this.request(`/api/ab/peer/${encodeURIComponent(book.guid)}`, 'DELETE', JSON.stringify([id]));
@@ -858,7 +1105,7 @@ export class RustDeskApiService {
       if (response.statusCode >= 300 && response.statusCode < 400) throw new ApiFailure('API 地址发生跳转，请填写最终地址；为保护凭据已阻止跳转', response.statusCode, 'redirect_blocked');
       if (response.statusCode === 401 || (response.statusCode === 400 && path === '/api/currentUser')) {
         if (authenticated) {
-          RustDeskNapi.setApiAccountContext('');
+          this.clearTransport();
           this.token = ''; this.secret = ''; this.challenge = '';
           await ApiAccountStore.clear();
           this.trace(`credential_invalidated id=${requestId} reason=unauthorized credential_disabled=true`);
@@ -905,6 +1152,7 @@ export class RustDeskApiService {
       outcome = 'ok';
       return reply;
     } catch (error) {
+      if (authenticated && epoch === this.epoch && status !== 404) this.invalidateBookCredentials();
       if (error !== null && error !== undefined) {
         const code = (error as BusinessError).code;
         if (typeof code === 'number' && Number.isSafeInteger(code)) errorCode = code;

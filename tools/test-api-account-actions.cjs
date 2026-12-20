@@ -14,7 +14,8 @@ for (const prop of ['label: string', 'selected: boolean', 'isEnabled: boolean'])
 assert(action.includes('isEnabled: this.isEnabled'));
 assert(action.includes('SettingsAction({ label: translate(this.label, this.uiLanguage)'));
 assert(action.includes('if (this.isEnabled) this.onAction()'));
-assert.equal((dialog.match(/ApiAccountAction\(\{/g) || []).length, 19);
+assert.equal((dialog.match(/ApiAccountAction\(\{/g) || []).length, 20);
+assert(dialog.includes("label: '重新验证', isEnabled: !this.busy") && dialog.includes('this.accountStatusPanel();'));
 for (const label of ['官方公共服务器', '自建 Server Pro', '第三方 rustdesk-api']) {
   assert(dialog.includes(`label: '${label}'`), `missing account mode ${label}`);
 }

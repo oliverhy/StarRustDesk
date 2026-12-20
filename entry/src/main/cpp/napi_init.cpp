@@ -691,11 +691,63 @@ static bool IsSafeRustLifecycleEvent(const std::string& text) {
     return false;
 }
 
+// Only a wake-up crosses the worker/UI boundary. Rust owns the latest text:
+// back-to-back changes require at most one pending callback, never a queue of
+// clipboard contents. No N-API value is accessed on the Rust receive thread.
+static std::mutex g_clipboardWakeLock;
+static napi_threadsafe_function g_clipboardWake = nullptr;
+static napi_env g_clipboardEnv = nullptr;
+
+static void CloseClipboardWake(void* data) {
+    std::lock_guard<std::mutex> lock(g_clipboardWakeLock);
+    if (data != g_clipboardEnv) return;
+    if (g_clipboardWake) napi_release_threadsafe_function(g_clipboardWake, napi_tsfn_abort);
+    g_clipboardWake = nullptr;
+    g_clipboardEnv = nullptr;
+}
+
+static napi_value SetClipboardWake(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value arg = nullptr;
+    napi_valuetype type = napi_undefined;
+    napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr);
+    if (argc) napi_typeof(env, arg, &type);
+    napi_value result = nullptr;
+    napi_get_boolean(env, false, &result);
+    std::lock_guard<std::mutex> lock(g_clipboardWakeLock);
+    if (g_clipboardEnv && g_clipboardEnv != env) return result;
+    if (g_clipboardWake) {
+        napi_release_threadsafe_function(g_clipboardWake, napi_tsfn_abort);
+        g_clipboardWake = nullptr;
+    }
+    if (type == napi_function) {
+        if (!g_clipboardEnv) {
+            if (napi_add_env_cleanup_hook(env, CloseClipboardWake, env) != napi_ok) return result;
+            g_clipboardEnv = env;
+        }
+        napi_value name = nullptr;
+        if (napi_create_string_utf8(env, "RemoteClipboardWake", NAPI_AUTO_LENGTH, &name) != napi_ok ||
+            napi_create_threadsafe_function(env, arg, nullptr, name, 1, 1, nullptr, nullptr, nullptr,
+                                            nullptr, &g_clipboardWake) != napi_ok) return result;
+        napi_unref_threadsafe_function(env, g_clipboardWake);
+    }
+    napi_get_boolean(env, true, &result);
+    return result;
+}
+
 static void OnRustEvent(const char* message) {
     if (message == nullptr) {
         return;
     }
     const std::string text(message);
+    if (text == "remote clipboard text received") {
+        std::lock_guard<std::mutex> lock(g_clipboardWakeLock);
+        if (g_clipboardWake) {
+            const auto status = napi_call_threadsafe_function(g_clipboardWake, nullptr, napi_tsfn_nonblocking);
+            if (status == napi_closing) g_clipboardWake = nullptr;
+        }
+        return;
+    }
     if (g_connectionStatus.load() == 1) {
         if (text.rfind("peer-login: transport_ready ", 0) == 0) {
             int64_t unset = 0;
@@ -1391,6 +1443,12 @@ static napi_value SendImeEdit(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+static napi_value PeerPasswordAccepted(napi_env env, napi_callback_info info) {
+    napi_value ret;
+    napi_get_boolean(env, g_connectionStatus.load() == 2 && rust_peer_password_accepted() != 0, &ret);
+    return ret;
+}
+
 static napi_value SubmitPeerPassword(napi_env env, napi_callback_info info) {
     size_t argc = 1;
     napi_value args[1] = {nullptr};
@@ -1783,11 +1841,22 @@ static napi_value SendClipboardText(napi_env env, napi_callback_info info) {
     std::string text(textBuffer.data(), textLen);
 
     int result = rust_send_clipboard_text(text.c_str());
-    if (result != 0) {
-        OH_LOG_WARN(LOG_APP, "SendClipboardText len=%{public}zu result=%{public}d", textLen, result);
+    if (result < 0) {
+        OH_LOG_WARN(LOG_APP, "SendClipboardText result=%{public}d", result);
     }
     napi_value ret;
     napi_create_int32(env, result, &ret);
+    return ret;
+}
+
+static napi_value GetClipboardSendAgeMs(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value args[1] = {nullptr};
+    napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
+    int32_t ticket = 0;
+    napi_value ret;
+    if (argc == 1) napi_get_value_int32(env, args[0], &ticket);
+    napi_create_int32(env, rust_clipboard_send_age_ms(ticket), &ret);
     return ret;
 }
 
@@ -2339,6 +2408,7 @@ static napi_value CommitCloudRestore(napi_env env, napi_callback_info info) {
             ReadCloudRestoreStringArray(env, args[2], count, 8 * 1024 * 1024, values)) {
             static const std::vector<std::string> allowed = {
                 "saved-connections", "saved-connection-groups", "credential-aliases-v1",
+                "remote-security-options", "remote-os-password-server-binding",
                 "custom-rendezvous-server", "relay-server", "api-server", "key",
                 "cloud-sync-enabled", "cloud-sync-include-secrets", "cloud-sync-last-applied-at",
                 "cloud-sync-local-changed-at", "cloud-sync-last-success-at", "cloud-sync-baseline-established"
@@ -2346,7 +2416,12 @@ static napi_value CommitCloudRestore(napi_env env, napi_callback_info info) {
             std::map<std::string, std::string> before, after;
             bool valid = true;
             for (uint32_t i = 0; i < count; ++i) {
-                if (std::find(allowed.begin(), allowed.end(), keys[i]) == allowed.end() ||
+                // A book checkpoint belongs to the same transaction as its
+                // devices and groups. Only allow our fixed, hashed namespace.
+                const bool bookCheckpoint = keys[i].size() == 12 + 64 &&
+                    keys[i].compare(0, 12, "api-book-v3:") == 0 &&
+                    keys[i].find_first_not_of("0123456789abcdef", 12) == std::string::npos;
+                if ((!bookCheckpoint && std::find(allowed.begin(), allowed.end(), keys[i]) == allowed.end()) ||
                     !before.emplace(keys[i], expected[i]).second) { valid = false; break; }
                 after.emplace(keys[i], values[i]);
             }
@@ -2531,22 +2606,19 @@ static napi_value IsUsingPublicServer(napi_env env, napi_callback_info info) {
 // ===== Video Rendering =====
 
 static napi_value GetVideoFrame(napi_env env, napi_callback_info info) {
-    uint8_t* data = nullptr;
-    int length = 0, width = 0, height = 0;
-    bool hasFrame = VideoRender::instance().getLatestFrame(data, length, width, height);
-    uint64_t totalFrames = VideoRender::instance().receivedFrameCount();
-    uint64_t totalBytes = VideoRender::instance().receivedByteCount();
-    uint64_t decodedFrames = VideoRender::instance().decodedFrameCount();
-    uint64_t renderedFrames = VideoRender::instance().renderedFrameCount();
+    auto frame = VideoRender::instance().getLatestFrame();
     int queuedFrames = rust_get_game_mode() != 0 ? VideoRender::instance().queuedFrameCount() : -1;
     if (g_videoReadyGeneration.load() != g_connectionGeneration.load()) {
-        hasFrame = false;
-        totalFrames = totalBytes = decodedFrames = renderedFrames = 0;
-        width = height = length = 0;
+        frame = {};
         queuedFrames = -1;
     }
+    const bool hasFrame = frame.hasFrame;
+    const int length = frame.length, width = frame.width, height = frame.height;
+    const uint64_t totalFrames = frame.received, totalBytes = frame.bytes;
+    const uint64_t decodedFrames = frame.decoded, renderedFrames = frame.rendered;
     int codec = VideoRender::instance().activeCodec();
     int decoderMode = VideoRender::instance().activeDecodeMode();
+    const bool surfaceReady = XComponentRender::instance().isReady();
     auto color = VideoRender::instance().colorInfo();
     if (g_videoReadyGeneration.load() != g_connectionGeneration.load()) color = {};
     int64_t now = NowMs();
@@ -2572,6 +2644,10 @@ static napi_value GetVideoFrame(napi_env env, napi_callback_info info) {
             " bytes_total=" + std::to_string(totalBytes) +
             " decoded_total=" + std::to_string(decodedFrames) +
             " presented_total=" + std::to_string(renderedFrames) +
+            " surface_ready=" + std::string(surfaceReady ? "yes" : "no") +
+            " surface_revision=" + std::to_string(frame.surfaceRevision) +
+            " surface_input=" + (frame.surfaceHasInput ? "yes" : "no") +
+            " surface_decoded=" + (frame.surfaceHasDecoded ? "yes" : "no") +
             " app_queued_frames=" + std::to_string(queuedFrames) +
             " decoded_delta=" + std::to_string(decodedFrames - std::min(decodedFrames, previousDecoded)) +
             " frame=" + std::to_string(width) + "x" + std::to_string(height) +
@@ -2582,6 +2658,14 @@ static napi_value GetVideoFrame(napi_env env, napi_callback_info info) {
     napi_create_object(env, &obj);
     napi_value hasFrameVal; napi_get_boolean(env, hasFrame, &hasFrameVal); napi_set_named_property(env, obj, "hasFrame", hasFrameVal);
     napi_value presentedVal; napi_create_int64(env, renderedFrames, &presentedVal); napi_set_named_property(env, obj, "renderedFrames", presentedVal);
+    napi_value readyVal; napi_get_boolean(env, surfaceReady, &readyVal); napi_set_named_property(env, obj, "surfaceReady", readyVal);
+    napi_value revisionVal, inputVal, decodedVal;
+    napi_create_int64(env, static_cast<int64_t>(frame.surfaceRevision), &revisionVal);
+    napi_set_named_property(env, obj, "surfaceRevision", revisionVal);
+    napi_get_boolean(env, frame.surfaceHasInput, &inputVal);
+    napi_set_named_property(env, obj, "surfaceHasInput", inputVal);
+    napi_get_boolean(env, frame.surfaceHasDecoded, &decodedVal);
+    napi_set_named_property(env, obj, "surfaceHasDecoded", decodedVal);
     napi_value generationVal; napi_create_int64(env, g_connectionGeneration.load(), &generationVal); napi_set_named_property(env, obj, "generation", generationVal);
     napi_value securityVal; napi_create_int32(env, g_peerSecurityState.load(), &securityVal); napi_set_named_property(env, obj, "security", securityVal);
     napi_value widthVal; napi_create_int32(env, width, &widthVal); napi_set_named_property(env, obj, "width", widthVal);
@@ -2603,6 +2687,9 @@ static napi_value GetVideoFrame(napi_env env, napi_callback_info info) {
     napi_value colorOutputVal; napi_create_int32(env, static_cast<int>(color.output), &colorOutputVal); napi_set_named_property(env, obj, "colorOutput", colorOutputVal);
     napi_value bitDepthVal; napi_create_int32(env, color.bitDepth, &bitDepthVal); napi_set_named_property(env, obj, "bitDepth", bitDepthVal);
     const uint64_t delaySample = rust_get_connection_delay_sample();
+    napi_value interaction;
+    napi_create_int64(env, static_cast<int64_t>(rust_get_video_interaction_seq()), &interaction);
+    napi_set_named_property(env, obj, "interactionSeq", interaction);
     napi_value delayVal; napi_create_int32(env, static_cast<int32_t>(delaySample & 0xffffffffU), &delayVal); napi_set_named_property(env, obj, "delayMs", delayVal);
     napi_value delaySeqVal; napi_create_int64(env, static_cast<int64_t>(delaySample >> 32), &delaySeqVal); napi_set_named_property(env, obj, "delaySampleSeq", delaySeqVal);
     napi_value targetBitrateVal; napi_create_int32(env, rust_get_connection_target_bitrate_kb(), &targetBitrateVal); napi_set_named_property(env, obj, "targetBitrateKb", targetBitrateVal);
@@ -2859,7 +2946,7 @@ static napi_value SetSurfaceId(napi_env env, napi_callback_info info) {
     VideoRender::instance().setSurfaceId(surface);
 
     napi_value ret;
-    napi_create_int32(env, 0, &ret);
+    napi_create_int32(env, surface.empty() || XComponentRender::instance().isReady() ? 0 : -1, &ret);
     return ret;
 }
 
@@ -2881,7 +2968,7 @@ static napi_value RebindSurface(napi_env env, napi_callback_info info) {
     VideoRender::instance().rebindSurface(std::string(surfaceId, surfaceIdLen));
 
     napi_value ret;
-    napi_create_int32(env, 0, &ret);
+    napi_create_int32(env, XComponentRender::instance().isReady() ? 0 : -1, &ret);
     return ret;
 }
 
@@ -3125,6 +3212,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"sendImeEdit", nullptr, SendImeEdit, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"send2FA", nullptr, Send2FA, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitPeerPassword", nullptr, SubmitPeerPassword, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"peerPasswordAccepted", nullptr, PeerPasswordAccepted, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getEnableTrustedDevices", nullptr, GetEnableTrustedDevices, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeTrustedDeviceNotice", nullptr, TakeTrustedDeviceNotice, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendMouseEvent", nullptr, SendMouseEvent, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -3157,6 +3245,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getClipboardText", nullptr, GetClipboardText, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setClipboardText", nullptr, SetClipboardText, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendClipboardText", nullptr, SendClipboardText, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"getClipboardSendAgeMs", nullptr, GetClipboardSendAgeMs, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendChatMessage", nullptr, SendChatMessage, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeChatMessages", nullptr, TakeChatMessages, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"requestVoiceCall", nullptr, RequestVoiceCall, nullptr, nullptr, nullptr, napi_default, nullptr},
@@ -3177,6 +3266,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"getFileTransferStatus", nullptr, GetFileTransferStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cancelFileTransfer", nullptr, CancelFileTransfer, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeRemoteClipboardText", nullptr, TakeRemoteClipboardText, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"setClipboardWake", nullptr, SetClipboardWake, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"fileClipboardCommand", nullptr, FileClipboardCommand, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"fileClipboardStatus", nullptr, FileClipboardStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setApiAccountContext", nullptr, SetApiAccountContext, nullptr, nullptr, nullptr, napi_default, nullptr},

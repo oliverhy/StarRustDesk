@@ -237,7 +237,7 @@ test('both views reuse the exact connect and more actions; compact rows are full
   const f = fixture(), calls = [], item = f.page.savedConnections[0];
   for (const name of ['connectSavedConnection', 'requestForSavedConnection', 'onConnect',
     'showSavedConnectionDetails', 'openGroupPickerForConnection', 'openRenameConnectionDialog', 'editSavedConnection', 'deleteSavedConnection']) {
-    f.page[name] = arg => calls.push([name, arg]);
+    f.page[name] = (...args) => calls.push([name, ...args]);
   }
   f.context.item = item;
   const click = method('buildSavedConnectionConnectButton').match(/\.onClick\(\(\) => \{ ([^\n]+) \}\)/)[1];
@@ -246,13 +246,13 @@ test('both views reuse the exact connect and more actions; compact rows are full
   vm.runInContext(`globalThis.menu = (function(){return ${menu}}).call(page);`, f.context);
   assert.equal(f.context.menu.length, 6);
   f.context.menu.forEach(entry => entry.action());
-  assert.deepEqual(calls.map(([name]) => name), ['connectSavedConnection', 'showSavedConnectionDetails', 'requestForSavedConnection', 'onConnect',
+  assert.deepEqual(calls.map(([name]) => name), ['connectSavedConnection', 'showSavedConnectionDetails', 'connectSavedConnection',
     'openGroupPickerForConnection', 'openRenameConnectionDialog', 'editSavedConnection', 'deleteSavedConnection']);
-  assert.equal(calls[1][1], item); assert.equal(calls[3][1], true); assert.equal(calls[4][1], item.id);
+  assert.equal(calls[1][1], item); assert.equal(calls[2][1], item); assert.equal(calls[2][2], true); assert.equal(calls[3][1], item.id);
 });
 test('online dot respects the existing query switch and view never reloads cloud state', () => {
   assert.match(method('buildCompactSavedConnectionStatus'), /if \(this\.peerOnlineQueryEnabled\)/);
-  assert.match(method('buildCompactSavedConnectionStatus'), /peerOnlineStateColor\(item\.remoteId\)/);
+  assert.match(method('buildCompactSavedConnectionStatus'), /peerOnlineStateColor\(item\.remoteId, item\.serverScope/);
   assert(!method('onCloudConnectionsChanged').includes('loadSavedConnectionView'));
   assert(!method('setSavedConnectionView').includes('markLocalChanged'));
 });

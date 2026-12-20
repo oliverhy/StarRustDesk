@@ -36,8 +36,11 @@ const config = read('entry/src/main/cpp/core/config.cpp');
 for (const token of ['SRDCFG1\\n', 'StarRustDesk-local-config-v1:', '0x53, 0x74, 0x61, 0x72, 0x52, 0x75, 0x73, 0x74',
   '0x44, 0x65, 0x73, 0x6b, 0x48, 0x4d, 0x4f, 0x53', '/data/storage/el2/base/haps/entry/files']) assert(config.includes(token), `preserve config identity: ${token}`);
 const sign = read('tools/build-formal-app.ps1');
-for (const token of ['-keyAlias StarRustDesk2026', 'signing\\StarRustDesk.cer', 'signing\\StarRustDesk.p12',
-  'signing\\StarRustDeskRelease.p7b', 'STARRUSTDESK_SIGN_PASSWORD', 'StarRustDesk-default-unsigned.app']) assert(sign.includes(token));
+for (const token of ['-keyAlias StarRustDesk2026', "$SigningDirectory = Join-Path $root 'signing'",
+  "-appCertFile (Join-Path $SigningDirectory 'StarRustDesk.cer')",
+  "-keystoreFile (Join-Path $SigningDirectory 'StarRustDesk.p12')",
+  "-profileFile (Join-Path $SigningDirectory 'StarRustDeskRelease.p7b')",
+  'STARRUSTDESK_SIGN_PASSWORD', 'StarRustDesk-default-unsigned.app']) assert(sign.includes(token), token);
 const native = read('entry/src/main/rust/src/lib.rs');
 assert.equal((native.match(/my_name: "芝麻远控 HarmonyOS"/g) || []).length, 2, 'both remote/file-transfer login display names');
 
@@ -92,10 +95,12 @@ function load(name) {
     if (module === '@kit.ArkTS') return { util };
     if (module === '@kit.AssetStoreKit') return { asset };
     if (module === '@kit.CryptoArchitectureKit') return { cryptoFramework };
+    if (module === '../model/SavedConnectionEditing') return { SavedConnectionEditing: load('SavedConnectionEditing') };
     if (module === './RustDeskNapi') return { RustDeskNapi: { getOption: () => '' } };
     throw Error(module);
   } };
-  vm.runInNewContext(ts.transpileModule(read(service + name + '.ets'), { compilerOptions: {
+  const dir = name === 'SavedConnectionEditing' ? 'entry/src/main/ets/model/' : service;
+  vm.runInNewContext(ts.transpileModule(read(dir + name + '.ets'), { compilerOptions: {
     target: ts.ScriptTarget.ES2021, module: ts.ModuleKind.CommonJS
   } }).outputText, context, { filename: name });
   return exports[name];
