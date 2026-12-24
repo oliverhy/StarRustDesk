@@ -6,7 +6,7 @@ import native from 'libsesame_lan_host.so';
 import { PcHostBackground } from './PcHostBackground';
 import { PcHostDemo } from './PcHostDemo';
 import { PcDesktopControl } from './PcDesktopControl';
-import { validHostPair } from '../model/PcHostPolicy';
+import { pcHostRetryDelay, pcHostTrustHint, privatePcAddress, validHostPair } from '../model/PcHostPolicy';
 import { ConnectionStatus } from '../model/ConnectionModel';
 import { RustDeskNapi } from './RustDeskNapi';
 
@@ -18,10 +18,13 @@ export interface StandbyConfig {
   controller: string;
   internet?: boolean;
   relay?: string;
+  automatic?: boolean;
+  // Present only for an already authenticated foreground session. Never re-arm it here.
+  visitEpoch?: number;
 }
 
-// A foreground user gesture starts one revocable lease. No autostart, saved
-// switch, unattended pairing, scope expansion or re-grant on window restore.
+// One revocable lease: either an explicitly started background listener or
+// a single verified visit. No unattended pairing or re-grant on restore.
 export class PcHostStandby {
   private readonly task: PcHostBackground = new PcHostBackground();
   private generation: number = 0;
@@ -31,7 +34,7 @@ export class PcHostStandby {
   private config?: StandbyConfig;
   private listener?: (e: window.WindowEventType) => void;
   private owner?: PcDesktopControl;
-  private done?: (note: string) => void;
+  private done?: (note: string, resumeForeground: boolean) => void;
   private deadline: number = 0;
   private hidden: boolean = false;
   private hideObserved: boolean = false;
@@ -45,6 +48,7 @@ export class PcHostStandby {
   private granted: boolean = false;
   private retries: number = 0;
   private next: number = 0;
+  private lastTrustFailure: number = 0;
 
   private fail(reason: number, note: string): void {
     hilog.info(0x3331, 'SesameLanHost', 'stage=standby_blocked reason=%{public}d', reason);
@@ -61,7 +65,8 @@ export class PcHostStandby {
       c.server === RustDeskNapi.getOption('custom-rendezvous-server').trim() &&
       c.pin === RustDeskNapi.getOption('key').trim() &&
       (!c.internet || c.relay === RustDeskNapi.getOption('relay-server').trim()) &&
-      validHostPair(c.local, c.controller, c.internet === true);
+      (c.automatic ? (c.internet === true && !c.controller && privatePcAddress(c.local)) :
+        validHostPair(c.local, c.controller, c.internet === true));
   }
 
   private concealed(): boolean {
@@ -84,7 +89,7 @@ export class PcHostStandby {
   }
 
   async start(context: common.UIAbilityContext, config: StandbyConfig, owner: PcDesktopControl,
-    done: (note: string) => void): Promise<void> {
+    done: (note: string, resumeForeground: boolean) => void): Promise<void> {
     if (this.active()) return;
     const token = ++this.generation;
     this.config = config;
@@ -114,7 +119,7 @@ export class PcHostStandby {
       if (token !== this.generation) return;
       if (!unlocked || !power.isActive() || !this.eligible(config) || this.winId <= 0 ||
         !w.isFocused() || !w.isWindowShowing() || !PcHostDemo.mayOpen() ||
-        this.screen !== display.getDefaultDisplaySync().id) {
+        this.screen !== display.getDefaultDisplaySync().id || !this.enrolled(config)) {
         this.fail(4, '无法启动后台任务或窗口、屏幕状态已变化。');
         return;
       }
@@ -138,8 +143,15 @@ export class PcHostStandby {
   }
 
   private enrolled(c: StandbyConfig): boolean {
+    if (c.visitEpoch !== undefined) {
+      const s = native.status();
+      return c.automatic === true && c.visitEpoch > 0 && s.epoch === c.visitEpoch &&
+        s.state === 2 && !s.files && s.admission === 5 && s.trustCheck === 5 && s.access === 3;
+    }
     const value = native.fixed(0, c.server, c.pin, '', '', '');
-    return value > 0 && value % 10 === 1 && Math.floor(value / 10).toString() === c.id;
+    const policy = native.fixed(8, c.server, c.pin, '', '', '');
+    return value > 0 && value % 10 === 1 && Math.floor(value / 10).toString() === c.id &&
+      policy >= 64 && policy < 128 && (policy & 3) !== 2;
   }
 
   tick(): void {
@@ -171,7 +183,8 @@ export class PcHostStandby {
     const now = Date.now();
     try {
       const before = native.status();
-      const verify = now >= this.renewal || before.state === 2 || (before.state === 5 && !this.granted);
+      const verify = now >= this.renewal || (!this.started && now >= this.next) ||
+        before.state === 2 || (before.state === 5 && !before.viewOnly && !this.granted);
       const running = !verify || await this.task.valid();
       if (token !== this.generation) return;
       const unlocked = running && await screenLock.isScreenLocked() === false;
@@ -191,7 +204,15 @@ export class PcHostStandby {
       this.lastCheck = checked;
       if (!this.started) {
         if (checked < this.next) return;
-        const result = this.enrolled(c) ? native.fixed(5, c.server, c.pin, '', c.local, c.controller,
+        if (c.visitEpoch !== undefined) {
+          if (!this.enrolled(c) || !native.adoptTrusted(c.visitEpoch, this.winId)) {
+            this.fail(19, '本次可信连接已变化，未开启控制。');
+            return;
+          }
+          this.started = true;
+          return;
+        }
+        const result = this.enrolled(c) ? native.fixed(c.automatic ? 31 : 5, c.server, c.pin, '', c.local, c.controller,
           this.winId, c.internet === true, c.relay ?? '') : -6;
         if (result !== 1) {
           hilog.info(0x3331, 'SesameLanHost', 'stage=standby_registration_refused reason=%{public}d',
@@ -205,9 +226,25 @@ export class PcHostStandby {
       }
       native.desktopPresence(true);
       const s = native.status();
-      if (s.state === 1) return;
+      if (c.visitEpoch !== undefined && s.epoch !== c.visitEpoch) {
+        this.fail(20, '可信会话已更换，本次控制已停止。');
+        return;
+      }
+      if (s.state === 1 && c.visitEpoch === undefined) return;
       if (s.state >= 6) {
-        const connected = this.granted && s.access === 3 && s.frames > 0;
+        if (s.reason === 65) {
+          this.lastTrustFailure = s.trustCheck ?? 0;
+          RustDeskNapi.appendDiagnosticLog('pc-host',
+            'stage=standby_denied reason=65 check=' + this.lastTrustFailure);
+        }
+        const connected = this.sharing && (this.granted || s.viewOnly === 1) && s.access === 3 && s.frames > 0;
+        if (c.visitEpoch !== undefined) {
+          const ended = connected && (s.state === 6 || (s.state === 7 && s.reason === 13));
+          this.stop('本次可信设备连接已结束。', true, ended);
+          return;
+        }
+        const delay = !this.sharing && !this.granted && s.state === 7 && !s.frames ?
+          pcHostRetryDelay(s.reason, this.retries) : 0;
         this.owner.cancel(54, '', false);
         this.started = false;
         this.sharing = false;
@@ -216,22 +253,26 @@ export class PcHostStandby {
           this.retries = 0;
           this.next = checked + 2500;
           hilog.info(0x3331, 'SesameLanHost', 'stage=standby_return_wait');
-        } else if (s.state === 7 && [11, 17, 19, 66].includes(s.reason) && this.retries < 3) {
-          this.next = checked + 5000 * Math.pow(2, this.retries++);
+        } else if (delay > 0) {
+          this.next = checked + delay;
+          this.retries = Math.min(4, this.retries + 1);
+          hilog.info(0x3331, 'SesameLanHost', 'stage=standby_wait_retry reason=%{public}d delay_ms=%{public}d',
+            s.reason, delay);
         } else {
           this.fail(13, s.reason === 65 ? '主控未通过可信验证，请使用固定 ID 重新配对。' :
             '本次后台接入已结束。继续使用需在本机重新开启。');
         }
         return;
       }
-      if (s.access !== 3 || s.state < 2) {
+      if (s.access !== 3 || s.trustCheck !== 5 || s.admission !== 5 || s.files || s.state < 2) {
         this.fail(14, '主控未通过可信验证，已下线。');
         return;
       }
+      this.lastTrustFailure = 0;
       if (s.state === 2 && !this.sharing && before.state === 2) {
         this.sharing = true;
         if (native.allowShare() !== 0) this.fail(15, '无法共享主屏，已下线。');
-      } else if (s.state === 5 && s.frames > 0 && this.sharing && !this.granted && before.state === 5) {
+      } else if (s.state === 5 && s.frames > 0 && this.sharing && !s.viewOnly && !this.granted && before.state === 5) {
         if (!this.win || !this.owner.beginTrusted(this.win, this.winId)) {
           this.fail(16, '无法启用已授权的键鼠控制，已停止共享。');
           return;
@@ -247,15 +288,16 @@ export class PcHostStandby {
     }
   }
 
-  stop(note: string = '', restore: boolean = true): void {
+  stop(note: string = '', restore: boolean = true, resumeForeground: boolean = false): void {
     if (!this.active()) return;
     ++this.generation;
     const w = this.win;
     const done = this.done;
+    const visit = this.config?.visitEpoch;
     this.config = undefined;
     this.done = undefined;
     this.owner?.cancel(51, '', false);
-    if (this.started) native.stop();
+    if (visit === undefined ? this.started : native.status().epoch === visit) native.stop();
     this.task.close();
     if (w && this.listener) {
       try { w.off('windowEvent', this.listener); } catch (_) {}
@@ -278,10 +320,13 @@ export class PcHostStandby {
     this.granted = false;
     this.retries = 0;
     this.next = 0;
+    const hint = pcHostTrustHint(this.lastTrustFailure);
+    this.lastTrustFailure = 0;
+    if (hint && note) note += ' 上次后台连接被拒绝：' + hint;
     try {
       if (restore && w && !w.isWindowShowing() && power.isActive()) w.restore().catch(() => {});
     } catch (_) {}
     hilog.info(0x3331, 'SesameLanHost', 'stage=standby_offline');
-    done?.(note);
+    done?.(note, resumeForeground && visit !== undefined);
   }
 }

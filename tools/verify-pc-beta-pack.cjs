@@ -12,6 +12,8 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 const pack = json(app,'pack.info');
 const meta = JSON.parse(fs.readFileSync(path.join(__dirname,'..','AppScope/app.json5'),'utf8')).app;
 const kinds = ['mobile','pc'];
+const restricted = ['ohos.permission.CONTROL_DEVICE','ohos.permission.CUSTOM_SCREEN_RECORDING','ohos.permission.READ_PASTEBOARD'];
+let mobilePermissions;
 assert.equal(pack.summary.app.bundleName, meta.bundleName);
 assert.equal(pack.summary.app.version.code, meta.versionCode);
 assert.equal(pack.summary.app.version.name, meta.versionName);
@@ -35,10 +37,22 @@ for (const kind of kinds) {
   assert.deepEqual(pack.summary.modules.find(m=>m.deviceType.includes(types[0])).deviceType.slice().sort(),types);
   const pc = kind === 'pc';
   const acl = manifest.module.requestPermissions.map(p=>p.name).filter(n=>/CONTROL_DEVICE|CUSTOM_SCREEN_RECORDING|READ_PASTEBOARD/.test(n));
-  assert.deepEqual(acl.sort(),pc?['ohos.permission.CONTROL_DEVICE','ohos.permission.CUSTOM_SCREEN_RECORDING']:[]);
+  assert.deepEqual(acl.sort(),pc?restricted:[]);
+  const permissions = manifest.module.requestPermissions.map(p=>p.name).sort();
+  if (!pc) mobilePermissions = permissions;
+  else assert.deepEqual(permissions, [...mobilePermissions, ...restricted].sort(), 'unexpected PC/mobile permission difference');
   const files=tar('-tf',hap).toString().split(/\r?\n/);
   assert.deepEqual(files.filter(f=>f.endsWith('libsesame_lan_host.so')),pc?['libs/arm64-v8a/libsesame_lan_host.so']:[]);
   assert.equal(manifest.module.pages,pc?'$profile:pc_desktop_pages':'$profile:main_pages');
+  // EntryAbility and Settings contain a guarded URL on all devices. Check the
+  // actual packaged router and native call sites, not that literal URL.
+  const routes = json(hap, 'resources/base/profile/' + (pc?'pc_desktop_pages':'main_pages') + '.json').src;
+  assert.equal(routes.includes('pages/PcHostPage'), pc);
+  assert(routes.includes('pages/HomePage') && routes.includes('pages/RemotePage'));
+  const code = tar('-xOf',hap,'ets/modules.abc');
+  for (const api of ['pc-inbox','allowFiles','desktopPresence']) {
+    assert.equal(code.includes(api),pc,kind + ' unexpected host code: ' + api);
+  }
   assert.equal(digest(tar('-xOf',app,filename)),digest(fs.readFileSync(hap)));
 }
 console.log('Verified unsigned PC and mobile delivery:',meta.versionName);

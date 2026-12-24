@@ -15,9 +15,11 @@ try {
     if (!(Test-Path $cargo)) { $cargo = (Get-Command cargo -CommandType Application).Source }
     & $cargo build --locked --offline --release --manifest-path "$rust/Cargo.toml" --config entry/src/main/rust/.cargo/config.toml --target aarch64-unknown-linux-ohos --target-dir "$rust/target/ohos"
     if ($LASTEXITCODE) { throw 'Secure host compilation failed.' }
+    & $cargo build --locked --offline --release --manifest-path entry/src/main/rust/Cargo.toml --config entry/src/main/rust/.cargo/config.toml --target aarch64-unknown-linux-ohos --target-dir entry/src/main/rust/target/pc-home --features pc-home
+    if ($LASTEXITCODE) { throw 'PC controller compilation failed.' }
     foreach ($device in @('mobile', 'pc')) {
         $env:SESAME_RELEASE_DEVICE = $device
-        & $hvigor --mode module -p product=default -p module=entry@default -p buildMode=release assembleHap --no-daemon --no-incremental
+        & $hvigor --mode module -p product=default -p module=entry@default -p buildMode=release assembleHap --no-daemon --no-parallel --no-incremental
         if ($LASTEXITCODE) { throw "Failed to build $device." }
         $hap = Join-Path $out "entry-$device.hap"
         Copy-Item -LiteralPath 'entry/build/default/outputs/default/entry-default-unsigned.hap' -Destination $hap

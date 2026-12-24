@@ -7,6 +7,7 @@ import { deviceInfo } from '@kit.BasicServicesKit';
 export class PcHostDemo {
   static stage?: window.WindowStage;
   private static available: boolean = false;
+  static desktopHome: boolean = false;
   private static foreground: boolean = false;
   private static onStop?: () => void;
   private static onSuspend?: () => void;
@@ -18,6 +19,11 @@ export class PcHostDemo {
       deviceInfo.deviceType === '2in1' && deviceInfo.sdkApiVersion >= 26) {
       try { PcHostDemo.available = context.resourceManager.getBooleanByName(info.debug ? 'pc_host_demo' : 'pc_host_beta'); }
       catch (_e) { /* Ordinary packages have no host resources. */ }
+    }
+    PcHostDemo.desktopHome = PcHostDemo.available && !info.debug;
+    if (PcHostDemo.available && info.debug) {
+      try { PcHostDemo.desktopHome = context.resourceManager.getBooleanByName('pc_home_acl'); }
+      catch (_) { /* The separate pre-ACL lab builds retain their original entry. */ }
     }
     AppStorage.setOrCreate('pcHostAvailable', PcHostDemo.available);
   }

@@ -540,6 +540,57 @@ export class RustDeskApiService {
     return this.oidcOptions.map((name: string) => { return { name: name } as ApiLoginOption; });
   }
 
+  private webStartFailure(reason: string, message: string): ApiFailure {
+    this.trace('web_start_rejected reason=' + reason + ' raw_redacted=true');
+    return new ApiFailure(message, 0, 'invalid_response');
+  }
+
+  private webLoginAddress(value: string | undefined): string {
+    const invalid = '服务器返回的网页登录地址格式无效，请检查第三方登录配置';
+    const unsafe = '网页登录仅允许安全 HTTPS 地址，请检查服务器的第三方登录配置';
+    if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) {
+      throw this.webStartFailure('missing_url', '服务器未提供网页登录地址，请检查第三方登录配置');
+    }
+    // With the Unicode flag a valid surrogate pair counts as one scalar. Reject
+    // lone halves rather than silently replacing characters in a signed URL.
+    if (typeof value !== 'string' || value.length > 8192 || /^[?#]/.test(value) ||
+      /[\ud800-\udfff]/u.test(value) || /%(?![0-9a-f]{2})/i.test(value)) {
+      throw this.webStartFailure('invalid_url', invalid);
+    }
+    // Validate the reference before parsing: URL parsers can silently strip controls,
+    // treat backslashes as slashes, or reinterpret a network-path reference as a new host.
+    const absolute = /^https:\/\//i.test(value);
+    const path = value.split(/[?#]/, 1)[0];
+    if (/[\s\\\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]|%(?:[01][0-9a-f]|7f)/i.test(value) ||
+      value.startsWith('//') || (!absolute && (/^[^/]*:/.test(path) || /^%2f/i.test(path))) ||
+      (absolute && !/^https:\/\/[^/?#@%]+(?:[/?#]|$)/i.test(value)) || /%5c/i.test(path)) {
+      throw this.webStartFailure('unsafe_url', unsafe);
+    }
+
+    // The API endpoint may be mounted under a prefix. Treat it as a directory
+    // for path references; a leading slash instead starts at the origin root.
+    let base: url.URL;
+    let target: url.URL;
+    try {
+      base = new url.URL(this.server + '/');
+      target = absolute ? new url.URL(value) : new url.URL(value, base);
+    } catch (_e) {
+      throw this.webStartFailure('invalid_url', invalid);
+    }
+    if (target.protocol !== 'https:' || !target.hostname || target.username || target.password ||
+      /^\/(?:\/|%2f)/i.test(target.pathname) ||
+      (!absolute && (base.protocol !== 'https:' || target.hostname !== base.hostname || target.port !== base.port))) {
+      throw this.webStartFailure('unsafe_url', unsafe);
+    }
+    const address = target.toString();
+    if (address.length > 8192 || !address.startsWith('https://')) {
+      throw this.webStartFailure('invalid_url', invalid);
+    }
+    const kind = absolute ? 'absolute' : (value.startsWith('/') ? 'root_relative' : 'path_relative');
+    this.trace('web_authorization_ready timeout_ms=180000 url_kind=' + kind);
+    return address;
+  }
+
   async startWebLogin(op: string, remember: boolean, authorizeConnections: boolean): Promise<string> {
     this.trace(`login_start method=web remember=${remember} authorize_custom=${authorizeConnections}`);
     if (!this.oidcOptions.includes(op)) throw new ApiFailure('请先刷新服务器提供的网页登录方式');
@@ -550,19 +601,18 @@ export class RustDeskApiService {
     const identity = this.identity();
     const body: OidcRequest = { op: op, id: identity.id, uuid: identity.uuid, apiDomain: this.server,
       deviceInfo: { name: RustDeskNapi.getDeviceName(), os: 'HarmonyOS', type: 'client' } };
+    const epoch = this.epoch;
     const reply = await this.request('/api/oidc/auth', 'POST', JSON.stringify(body), false);
-    if (typeof reply.code !== 'string' || !reply.code || reply.code.length > 16384 ||
-      typeof reply.url !== 'string' || reply.url.length > 8192) throw new ApiFailure('网页登录响应无效');
-    let target: url.URL;
-    try { target = new url.URL(reply.url); } catch (_e) { throw new ApiFailure('网页登录地址无效'); }
-    if (target.protocol !== 'https:' || !target.hostname || target.username || target.password) {
-      this.trace('web_start_rejected reason=unsafe_url');
-      throw new ApiFailure('网页登录仅允许安全 HTTPS 地址');
+    if (epoch !== this.epoch) throw new ApiFailure('请求已取消', 0, 'cancelled');
+    this.checkLoginNetwork();
+    if (typeof reply.code !== 'string' || !reply.code.trim() || reply.code.length > 16384 ||
+      /[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(reply.code)) {
+      throw this.webStartFailure('invalid_code', '服务器未提供有效的网页登录确认码，请检查第三方登录配置');
     }
+    const address = this.webLoginAddress(reply.url);
     this.oidcCode = reply.code; this.oidcIdentity = identity; this.oidcDeadline = Date.now() + 180000;
     this.oidcPolls = 0;
-    this.trace('web_authorization_ready timeout_ms=180000');
-    return target.toString();
+    return address;
   }
 
   async pollWebLogin(): Promise<boolean> {
@@ -586,6 +636,15 @@ export class RustDeskApiService {
   }
 
   // Only a fixed allowlist of categories and bounded numeric metadata are logged.
+  recordWebLaunch(phase: string, attempt: number): void {
+    const count = Math.max(1, Math.min(9999, Math.floor(attempt)));
+    if (phase === 'start' || phase === 'complete') {
+      this.trace('web_browser_open_' + phase + ' attempt=' + count);
+    } else if (phase === 'authorization' || phase === 'browser') {
+      this.trace('web_launch_failed attempt=' + count + ' phase=' + phase + ' raw_redacted=true');
+    }
+  }
+
   recordWebRetry(error: ApiFailure, attempt: number, delayMs: number): void {
     const kind = ['network', 'server_busy', 'rate_limited'].includes(error.kind) ? error.kind : 'temporary';
     const count = Math.max(1, Math.min(9999, Math.floor(attempt)));

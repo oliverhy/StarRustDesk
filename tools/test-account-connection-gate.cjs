@@ -4,6 +4,8 @@ const assert = require('node:assert/strict');
 const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../entry/src/main/ets/service/ConnectionService.ets'), 'utf8');
 const methods = source.slice(source.indexOf('  static async connect('), source.indexOf('  static async recordNetworkSnapshot('));
+const recovery = source.slice(source.indexOf('  private static restartConnection('), source.indexOf('  static retryUnstableGameUdp('));
+const plaintext = source.slice(source.indexOf('  static canRetryWithoutEncryption('), source.indexOf('  static isRememberedInsecureSession('));
 const passwordMethods = source.slice(source.indexOf('  static peerPasswordAttempt('), source.indexOf('  static isRecoveryPending('));
 const password = 'sensitive-password-value';
 const options = new Map(); let calls = 0, wait, status = 0, revision = 1;
@@ -19,13 +21,13 @@ const native = { getOption: k => options.get(k) || '', setPerformancePreset: () 
   submitPeerPassword: candidate => { submitted.push(candidate); status = statuses.CONNECTING; return 0; },
   connect: (_peer, pass) => { dialed.push(pass); calls++; return 0; },
   connectWithServer: (_peer, pass) => { dialed.push(pass); calls++; return 0; } };
-const context = { RustDeskNapi: native, ConnectionStatus: statuses,
+const context = { RustDeskNapi: native, ConnectionStatus: statuses, ApiFailure: Error,
   RemotePeerPreferences: class { get() { return ''; } dispose() {} },
   RemoteSessionBackgroundTask: { syncForConnectionStatus: () => {} },
   AccountSession: { getApi: () => ({ sessionRevision: () => revision, personalCredential: async () => undefined,
     prepareConnection: async () => { if (wait) await wait; } }) } };
 vm.createContext(context);
-vm.runInContext(ts.transpileModule(`class ConnectionService { ${methods} ${passwordMethods} }
+vm.runInContext(ts.transpileModule(`class ConnectionService { ${methods} ${passwordMethods} ${recovery} ${plaintext} }
   globalThis.Service = ConnectionService;`, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, context);
 const S = context.Service;
 S.preparationGeneration = 0; S.resetTransientInputState = () => {}; S.recordNetworkSnapshot = () => {};
@@ -113,6 +115,43 @@ S.isDirectAddress = peer => peer.includes(':') || /^(\d+\.){3}\d+$/.test(peer);
   status = statuses.CONNECTED;
   S.observeSession(status);
   assert.deepEqual(saved, [password, '000712'], 'unchecked means session only');
+  let stops = 0;
+  const initial = calls;
+  const pc = (peer, releaseHost, files=false) => S.connect(peer, password, 'smooth', files,
+    {lockAfterDisconnect:true,privacyMode:true,autoUnlock:true}, 'unused', false, undefined, false,
+    undefined, false, true, true, releaseHost);
+  const ready = () => { ++stops; return true; };
+  wait = Promise.reject(Error('auth unavailable')); wait.catch(() => {});
+  await assert.rejects(pc('456', ready), /auth unavailable/);
+  wait = new Promise(resolve => { release = resolve; });
+  const replaced = pc('456', ready); options.set('relay-server','replacement.test'); release();
+  await assert.rejects(replaced, /配置/);
+  await assert.rejects(pc('192.0.2.1', ready), /中继/);
+  await assert.rejects(pc('456', ready, true), /仅观看/);
+  await assert.rejects(pc('456', () => false), /被控状态/);
+  assert.equal(stops,0); assert.equal(calls,initial);
+  await pc('456',ready);
+  assert.equal(calls,initial+1);assert.equal(stops,1);
+  assert.equal(native.pcObserver,true); assert.equal(S.pcRelayLocked,true);
+  assert(!S.retryOsPassword && !S.retrySecurity.autoUnlock && !S.retrySecurity.privacyMode && !S.retrySecurity.lockAfterDisconnect);
+  const retryCalls = [];
+  native.getConnectionRoute = () => 2;
+  native.getLastConnectionError = () => 'synthetic';
+  context.insecureReasonForError = () => 1;
+  native.disconnect = () => {};
+  S.releaseModifiers = () => {};
+  const previous = native.connectWithServer;
+  native.connectWithServer = (...params) => {
+    retryCalls.push([params[4], params[5], native.pcObserver, params[8]]);
+    return 0;
+  };
+  status = statuses.FAILED;
+  assert.equal(S.canRetryWithoutEncryption(),false);
+  assert.equal(S.restartConnection(false,'test_retry',1,1),true);
+  assert.deepEqual(retryCalls, [[true,false,true,'']]);
+  native.connectWithServer = previous;
+  await S.connect('456',password);
+  assert.equal(native.pcObserver,false);assert.equal(S.pcRelayLocked,false);
   const log = diagnostics.join('\n');
   for (const secret of ['012340', '001234', '000712']) assert(!log.includes(secret));
   for (const event of ['gate_start', 'gate_ready', 'gate_cancelled', 'gate_failed', 'direct_ip=true', 'network_changed=true']) assert(log.includes(event));

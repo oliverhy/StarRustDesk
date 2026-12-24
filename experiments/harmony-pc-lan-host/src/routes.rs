@@ -29,8 +29,8 @@ pub(crate) type Link = Box<dyn TcpStreamTrait + Send>;
 #[path = "route_tests.rs"]
 mod tests;
 pub(crate) const LAN: i32 = 1;
-const TCP: i32 = 2;
-const UDP: i32 = 3;
+pub(crate) const TCP: i32 = 2;
+pub(crate) const UDP: i32 = 3;
 pub(crate) const RELAY: i32 = 4;
 const DIRECT_WINDOW: Duration = Duration::from_secs(6);
 pub(crate) fn public_peer(ip: Ipv4Addr) -> bool {
@@ -84,7 +84,7 @@ impl Relay {
             licence: key.to_owned(),
         })
     }
-    fn name(&self) -> String {
+    pub(crate) fn name(&self) -> String {
         format!("{}:{}", self.host, self.port)
     }
     fn matches(&self, s: &str) -> bool {
@@ -164,7 +164,9 @@ impl Network<'_> {
         match msg {
             Union::RequestRelay(r) => {
                 if !r.secure
-                    || r.conn_type.enum_value() != Ok(ConnType::DEFAULT_CONN)
+                    || !(r.conn_type.enum_value() == Ok(ConnType::DEFAULT_CONN) ||
+                        (progress.automatic.load(std::sync::atomic::Ordering::Relaxed) &&
+                         r.conn_type.enum_value() == Ok(ConnType::FILE_TRANSFER)))
                     || (!r.id.is_empty() && r.id != self.device)
                     || !r.switch_code.is_empty()
                     || Uuid::parse_str(&r.uuid).map_or(true, |id| {
@@ -178,13 +180,16 @@ impl Network<'_> {
                     progress.mark(67);
                     bail!("relay not configured");
                 }
+                progress.last_relay_offer.store(1, std::sync::atomic::Ordering::Relaxed);
                 Ok(Some(Request::Forward(r.socket_addr, Some(r.uuid))))
             }
             Union::PunchHole(p) => {
-                if p.force_relay
-                    || p.nat_type.enum_value() == Ok(NatType::SYMMETRIC)
-                    || (p.udp_port == 0 && !p.webrtc_sdp_offer.is_empty())
-                {
+                let reason = if p.force_relay { 2 }
+                    else if p.nat_type.enum_value() == Ok(NatType::SYMMETRIC) { 3 }
+                    else if p.udp_port == 0 && !p.webrtc_sdp_offer.is_empty() { 4 }
+                    else { 0 };
+                if reason != 0 {
+                    progress.last_relay_offer.store(reason, std::sync::atomic::Ordering::Relaxed);
                     return Ok(Some(Request::Forward(p.socket_addr, None)));
                 }
                 let udp = p.udp_port != 0;
@@ -193,18 +198,22 @@ impl Network<'_> {
                     dest.set_port(p.udp_port.try_into().context("invalid UDP port")?);
                 }
                 if dest.port() < 1024 {
+                    progress.last_relay_offer.store(5, std::sync::atomic::Ordering::Relaxed);
                     return Ok(Some(Request::Forward(p.socket_addr, None)));
                 }
                 let info = PunchHoleSent {
                     socket_addr: p.socket_addr,
                     id: self.device.to_owned(),
                     relay_server: self.relay.name(),
-                    version: env!("CARGO_PKG_VERSION").to_owned(),
+                    version: crate::HOST_VERSION.to_owned(),
                     ..Default::default()
                 };
                 Ok(Some(Request::Direct(dest, info, udp)))
             }
-            Union::FetchLocalAddr(f) => Ok(Some(Request::Forward(f.socket_addr, None))),
+            Union::FetchLocalAddr(f) => {
+                progress.last_relay_offer.store(7, std::sync::atomic::Ordering::Relaxed);
+                Ok(Some(Request::Forward(f.socket_addr, None)))
+            }
             _ => Ok(None),
         }
     }
@@ -245,7 +254,7 @@ impl Network<'_> {
         let local = SocketAddrV4::new(self.local, 0);
         let mut response = RelayResponse {
             socket_addr: addr,
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: crate::HOST_VERSION.to_owned(),
             ..Default::default()
         };
         let uuid = match request {

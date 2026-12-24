@@ -211,25 +211,30 @@ export struct ApiAccountDialog {
   }
 
   async webLogin(op: string): Promise<void> {
-    this.busy = true; this.webWaiting = true; this.message = '正在打开安全登录网页…';
+    if (!this.alive || this.busy || this.loggedIn || this.challenge) return;
+    this.busy = true; this.webWaiting = true; this.message = '正在向服务器请求登录地址…';
     this.webRetryCount = 0;
     const attempt: number = ++this.webAttempt;
     let browserPhase: boolean = false;
     try {
       const address = await this.api.startWebLogin(op, this.remember, this.authorizationForLogin());
       if (!this.alive || attempt !== this.webAttempt) return;
-      const context = getContext(this) as common.UIAbilityContext;
       browserPhase = true;
-      RustDeskNapi.appendDiagnosticLog('api-account', `web_browser_open_start attempt=${attempt}`);
+      this.message = '正在打开安全登录网页…';
+      this.api.recordWebLaunch('start', attempt);
+      const context = this.getUIContext().getHostContext() as common.UIAbilityContext;
       await context.startAbility({ action: 'ohos.want.action.viewData', uri: address });
-      RustDeskNapi.appendDiagnosticLog('api-account', `web_browser_open_complete attempt=${attempt}`);
       if (!this.alive || attempt !== this.webAttempt) return;
+      this.api.recordWebLaunch('complete', attempt);
       this.message = '请在浏览器完成登录后返回，正在等待确认（最多 3 分钟）';
       this.pollWebLogin(attempt);
     } catch (error) {
-      RustDeskNapi.appendDiagnosticLog('api-account', `web_launch_failed attempt=${attempt} phase=${browserPhase ? 'browser' : 'authorization'} raw_redacted=true`);
-      if (this.alive && attempt === this.webAttempt) {
-        this.stopWebLogin(); this.busy = false;
+      if (!this.alive || attempt !== this.webAttempt) return;
+      this.api.recordWebLaunch(browserPhase ? 'browser' : 'authorization', attempt);
+      this.stopWebLogin(); this.busy = false;
+      if (browserPhase) {
+        this.showError(new ApiFailure('无法打开登录网页，请检查系统默认浏览器后重试'));
+      } else {
         this.showError(error as Error);
       }
     }
@@ -297,7 +302,7 @@ export struct ApiAccountDialog {
     // are queried after the user explicitly chooses to load login methods.
     if (this.alive && !this.loggedIn && !this.message && this.isOfficialPublic()) await this.loadLoginOptions();
   }
-  showError(error: Error): void {
+  showError(error: Error | ApiFailure): void {
     if (!this.alive) return;
     this.message = error instanceof ApiFailure ? error.message : '操作失败，请稍后重试';
     const wasLoggedIn = this.loggedIn;

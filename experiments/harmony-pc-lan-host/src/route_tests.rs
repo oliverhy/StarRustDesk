@@ -1,5 +1,14 @@
 #[tokio::test]
 async fn udp_nat_probe_replies_until_single_kcp_syn_then_transports_bytes() {
+    udp_session(Duration::ZERO).await;
+}
+
+#[tokio::test]
+async fn encrypted_socket_udp_kcp() {
+    udp_session(soak_duration()).await;
+}
+
+async fn udp_session(duration: Duration) {
     use hbb_common::{bytes::BytesMut, tokio::net::UdpSocket};
     use kcp_sys::{endpoint::KcpEndpoint, packet_def::KcpPacketHeader, stream::KcpStream};
     let broker = UdpSocket::bind((LOCAL, 0)).await.unwrap();
@@ -10,15 +19,8 @@ async fn udp_nat_probe_replies_until_single_kcp_syn_then_transports_bytes() {
     let msg = Union::PunchHole(punch(client.local_addr().unwrap().port(), true, false));
     let req = net.validate(msg, &Progress::default()).unwrap().unwrap();
     assert_eq!(req.path(), UDP);
-    timeout(Duration::from_secs(6),async{
-        tokio::join!(async{
-            let mut stream=net.open(req).await.unwrap();
-            let mut data=[0;3];
-            stream.read_exact(&mut data).await.unwrap();
-            assert_eq!(data,*b"udp");
-            stream.write_all(b"ok").await.unwrap();
-            stream.read_exact(&mut data[..1]).await.unwrap();
-        },async{
+    timeout(duration + Duration::from_secs(10), async {
+        let (host, (peer, _endpoint, io)) = tokio::join!(net.open(req), async {
             let mut buf=[0;1500];
             let (n,host)=broker.recv_from(&mut buf).await.unwrap();
             let msg=RendezvousMessage::parse_from_bytes(&buf[..n]).unwrap();
@@ -42,15 +44,23 @@ async fn udp_nat_probe_replies_until_single_kcp_syn_then_transports_bytes() {
                 }}
             });
             let cid=ep.connect(Duration::from_secs(2),0,0,Bytes::new()).await.unwrap();
-            let mut stream=KcpStream::new(&ep,cid).unwrap();
-            stream.write_all(b"udp").await.unwrap();
-            let mut ack=[0;2];
-            stream.read_exact(&mut ack).await.unwrap();
-            assert_eq!(ack,*b"ok");
-            stream.write_all(b".").await.unwrap();
-            tokio::time::sleep(Duration::from_millis(80)).await;
-            io.abort();
+            let peer = KcpStream::new(&ep, cid).unwrap();
+            (peer, ep, io)
         });
+        let mut host = host.unwrap();
+        let mut peer = peer;
+        if duration.is_zero() {
+            peer.write_all(b"udp").await.unwrap();
+            let mut data = [0; 3];
+            host.read_exact(&mut data).await.unwrap();
+            assert_eq!(data, *b"udp");
+            host.write_all(b"ok").await.unwrap();
+            peer.read_exact(&mut data[..2]).await.unwrap();
+            assert_eq!(&data[..2], b"ok");
+        } else {
+            crate::tests::socket_session(host, peer, duration, "udp-kcp").await;
+        }
+        io.abort();
     }).await.unwrap();
 }
 
@@ -234,6 +244,49 @@ async fn forced_and_requested_relay_use_official_framing_and_local_licence() {
         .unwrap();
     }
 }
+
+fn soak_duration() -> Duration {
+    Duration::from_secs(std::env::var("SESAME_PC_SOAK_SECONDS")
+        .ok().and_then(|s| s.parse().ok()).unwrap_or(1).clamp(1, 3600))
+}
+
+async fn session_route(via_relay: bool) {
+    let duration = soak_duration();
+    let hbbs = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let client = TcpListener::bind((LOCAL, 0)).await.unwrap();
+    let (id, pin) = server(hbbs.local_addr().unwrap().port());
+    let relay = Relay::configured(&id, &client.local_addr().unwrap().to_string(), &pin).unwrap();
+    let net = network(&id, &relay);
+    let msg = if via_relay {
+        Union::RequestRelay(relay_msg(&relay))
+    } else {
+        Union::PunchHole(punch(client.local_addr().unwrap().port(), false, false))
+    };
+    let req = net.validate(msg, &Progress::default()).unwrap().unwrap();
+    assert_eq!(req.path(), if via_relay { RELAY } else { TCP });
+    timeout(duration + Duration::from_secs(10), async {
+        let (link, other) = tokio::join!(net.open(req), async {
+            let (reply, _) = frame(hbbs.accept().await.unwrap().0).await;
+            let (peer, _) = client.accept().await.unwrap();
+            if via_relay {
+                assert!(reply.has_relay_response());
+                let (join, peer) = frame(peer).await;
+                assert_eq!(join.request_relay().licence_key, pin);
+                peer
+            } else {
+                assert!(reply.has_punch_hole_sent());
+                peer
+            }
+        });
+        crate::tests::socket_session(link.unwrap(), other, duration, if via_relay { "relay" } else { "tcp" }).await;
+    }).await.unwrap();
+}
+
+#[tokio::test]
+async fn encrypted_socket_direct() { session_route(false).await; }
+
+#[tokio::test]
+async fn encrypted_socket_relay() { session_route(true).await; }
 
 #[tokio::test]
 async fn tcp_punch_reuses_observed_endpoint() {

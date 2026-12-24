@@ -1,6 +1,7 @@
 # kcp-sys generates target-specific bindings for the Windows loopback tests.
-param([switch]$Offline, [string]$DevEcoPath='C:\Program Files\Huawei\DevEco Studio')
+param([switch]$Offline, [ValidateRange(0,3600)][int]$SoakSeconds=0, [string]$DevEcoPath='C:\Program Files\Huawei\DevEco Studio')
 $ErrorActionPreference = 'Stop'
+$oldSoak = $env:SESAME_PC_SOAK_SECONDS
 $oldClang = $env:LIBCLANG_PATH
 $oldArgs = $env:BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_msvc
 try {
@@ -22,9 +23,14 @@ try {
     if (!(Test-Path $cargo)) { $cargo = (Get-Command cargo -CommandType Application).Source }
     $arguments = @('--locked','--manifest-path',(Join-Path $PSScriptRoot '../experiments/harmony-pc-lan-host/Cargo.toml'))
     if ($Offline) { $arguments += '--offline' }
+    if ($SoakSeconds) {
+        $env:SESAME_PC_SOAK_SECONDS = $SoakSeconds.ToString()
+        $arguments += @('encrypted_socket_', '--', '--nocapture', '--test-threads=3')
+    }
     & $cargo test @arguments
     if ($LASTEXITCODE) { throw 'PC host tests failed.' }
 } finally {
+    $env:SESAME_PC_SOAK_SECONDS = $oldSoak
     $env:LIBCLANG_PATH = $oldClang
     $env:BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_msvc = $oldArgs
 }

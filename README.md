@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.0
+
+更新[鸿蒙 PC 首页和被控安全设置](docs/pc-host-beta.md)，可信设备免确认控制与无人值守可分别设置。优化临时协助、远程画面和触控双击，修复部分自建服务器 GitHub 登录无法跳转的问题。详见 [2.1.0 更新说明](docs/releases/2.1.0-2001000.md)。
+
 ## 2.0.23
 
 新增[鸿蒙 PC 被控（Beta）](docs/pc-host-beta.md)，默认关闭。修复仅更换中继服务器后无法使用已保存连接的问题，优化地址簿和备份恢复，调整折叠屏悬停角度。详见 [2.0.23 更新说明](docs/releases/2.0.23-2000023.md)。

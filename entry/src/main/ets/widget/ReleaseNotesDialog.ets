@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.0.23'
-export const RELEASE_NOTES_BUILD: string = '2000023'
+export const RELEASE_NOTES_VERSION: string = '2.1.0'
+export const RELEASE_NOTES_BUILD: string = '2001000'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,13 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.0（2001000）· 鸿蒙 PC 被控与远程操作', [
+            '鸿蒙 PC 首页和被控安全设置改版，可信设备免确认控制可单独开启，默认关闭。',
+            '临时协助中，主控正常断开后，PC 可自动等待下一次连接。本机主动结束后不会自动恢复。',
+            'PC 被控时可按次选择同步文字剪贴板、共享系统声音，文件传输需单独确认。',
+            '改善远程连接兼容性和中继画面稳定性，减少连接后画面迟迟不显示或中断的情况。',
+            '优化触控模式下的双击识别，修复部分自建服务器使用 GitHub 登录时无法跳转的问题。'
+          ])
           this.buildSection('2.0.23（2000023）· 鸿蒙 PC 被控与连接管理', [
             '鸿蒙 PC 新增「允许控制本机（Beta）」，默认关闭。支持临时协助、固定 ID 和可信设备后台控制。',
             '仅更换中继服务器时可继续使用已保存的连接和密码。旧记录无法自动确认时会提示核对服务器。',

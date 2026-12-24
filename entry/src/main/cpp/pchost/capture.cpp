@@ -9,6 +9,12 @@
 #include <window_manager/oh_window.h>
 #include <arpa/inet.h>
 #include "system_input.h"
+#include "playback.h"
+#if SESAME_DESKTOP_MODE == 2
+#include <accesstoken/ability_access_control.h>
+#endif
+#include <vector>
+#include <sys/statvfs.h>
 
 #include <algorithm>
 #include <array>
@@ -26,15 +32,28 @@ struct PadSnapshot {
 uint64_t slh_begin(uint32_t local, uint32_t broker, uint16_t port, uint32_t peer);
 int64_t slh_fixed(const char*, const char*, const char*, uint32_t, uint32_t, uint32_t, const char*);
 int32_t slh_route(uint64_t);
+int32_t slh_relay_history(uint64_t);
 int32_t slh_access(uint64_t);
+int32_t slh_admission(uint64_t);
+bool slh_accept_click(uint64_t);
+bool slh_view_only(uint64_t);
+uint64_t slh_files(uint64_t, uint32_t);
+bool slh_allow_files(uint64_t, const char*, uint64_t, size_t, const char* const*, const int32_t*);
 int32_t slh_state(uint64_t);
 int32_t slh_progress(uint64_t);
 int32_t slh_trust_result(uint64_t);
+bool slh_trusted_control(uint64_t);
+int32_t slh_peer_tail(uint64_t);
 int32_t slh_failure(uint64_t);
 uint64_t slh_sent(uint64_t);
+int32_t slh_stream_stat(uint64_t, int32_t);
+uint8_t slh_media(uint64_t, int32_t);
+uint64_t slh_audio_generation(uint64_t);
+void slh_opus(uint64_t, uint64_t, const uint8_t*, size_t);
+size_t slh_text(uint64_t, uint8_t*, size_t, bool);
 bool slh_input_enable(uint64_t, int32_t, int32_t, int32_t, int32_t, bool, bool (*)(int32_t, int32_t, int32_t, int32_t));
 bool slh_desktop_enable(uint64_t, int32_t, int32_t, bool (*)(int32_t, int32_t, int32_t, int32_t));
-void slh_input_pump(uint64_t);
+void slh_input_pump(uint64_t, bool, bool);
 void slh_input_disable(uint64_t, int32_t);
 void slh_input_snapshot(uint64_t, PadSnapshot*);
 bool slh_take_idr_request(uint64_t);
@@ -91,9 +110,20 @@ bool MinimizedWithGrants(int32_t id)
 bool TrustedStandby()
 {
     return standbyWindow && PresenceFresh() && slh_access(active) == 3 &&
-        slh_trust_result(active) == 5 && MinimizedWithGrants(standbyWindow);
+        slh_trust_result(active) == 5 && slh_trusted_control(active) && MinimizedWithGrants(standbyWindow);
 }
 OH_AVScreenCapture* capture = nullptr;
+PcPlayback playback;
+constexpr int TEXT = 1;
+constexpr int AUDIO = 2;
+bool HasPastePermission()
+{
+#if SESAME_DESKTOP_MODE == 2
+    return OH_AT_CheckSelfPermission("ohos.permission.READ_PASTEBOARD");
+#else
+    return false;
+#endif
+}
 OH_AVCodec* encoder = nullptr;
 OHNativeWindow* surface = nullptr;
 
@@ -110,6 +140,7 @@ struct Source {
     int32_t error = 0;
     bool waitForForeground = false;
     int32_t standby = 0;
+    bool frameRateApplied = false;
 };
 Source source;
 
@@ -141,7 +172,8 @@ void InputSummary(uint64_t epoch)
 
 void TryGrantLocked(bool checkedStandby = false)
 {
-    if (source.waitForForeground || !source.started || !source.selected || source.approved) return;
+    if (source.waitForForeground || !source.started || !source.selected ||
+        !source.frameRateApplied || source.approved) return;
     // In standby the OS callback only records STARTED. The next UI heartbeat
     // performs a fresh window and trust check before allowing the first frame.
     if (source.standby && !checkedStandby) return;
@@ -260,8 +292,28 @@ void OnOutput(OH_AVCodec* codec, uint32_t index, OH_AVBuffer* buffer, void* cook
     OH_VideoEncoder_FreeOutputBuffer(codec, index);
 }
 
+void OnPlayback(OH_AVScreenCapture*, OH_AVBuffer* buffer, OH_AVScreenCaptureBufferType kind,
+    int64_t, void* cookie)
+{
+    // Do not acquire, encode or forward microphone/other buffer types.
+    if (!buffer || kind != OH_SCREEN_CAPTURE_BUFFERTYPE_AUDIO_INNER) return;
+    const auto epoch = Epoch(cookie);
+    const auto generation = slh_audio_generation(epoch);
+    if (!generation) {
+        playback.mute(epoch);
+        return;
+    }
+    OH_AVCodecBufferAttr attr{};
+    auto* bytes = OH_AVBuffer_GetAddr(buffer);
+    const auto cap = OH_AVBuffer_GetCapacity(buffer);
+    if (!bytes || OH_AVBuffer_GetBufferAttr(buffer, &attr) != AV_ERR_OK ||
+        attr.offset < 0 || attr.size <= 0 || attr.offset > cap || attr.size > cap - attr.offset) return;
+    playback.feed(epoch, generation, bytes + attr.offset, static_cast<size_t>(attr.size), slh_opus);
+}
+
 void ReleaseResources()
 {
+    playback.stop();
     {
         std::lock_guard guard(sessionMutex);
         source.approved = false;
@@ -292,6 +344,71 @@ void RequestIdr()
     OH_AVFormat_Destroy(options);
 }
 
+struct VideoProfile {
+    int fps;
+    int64_t bitrate;
+};
+
+// Start a relay conservatively; raise the rate only on authenticated feedback.
+// Direct and local sessions retain their original encoder parameters.
+VideoProfile ProfileFor(bool relay, int tier)
+{
+    if (!relay) return {FRAME_RATE, 2'000'000};
+    switch (tier) {
+        case 1: return {10, 144'000};
+        case 2: return {16, 384'000};
+        case 3: return {FRAME_RATE, 960'000};
+        default: return {6, 48'000};
+    }
+}
+
+// Watch owns operations, so capture cannot be released here. Do not call the
+// capture API from an OS callback or while holding sessionMutex.
+void ApplyInitialCaptureRate(uint64_t epoch, bool relay)
+{
+    {
+        std::lock_guard guard(sessionMutex);
+        if (source.epoch != epoch || !source.started || source.frameRateApplied) return;
+    }
+    const auto mode = ProfileFor(relay, 0);
+    const int result = OH_AVScreenCapture_SetMaxVideoFrameRate(capture, mode.fps);
+    Stage("capture_fps_cap", result, epoch);
+    std::lock_guard guard(sessionMutex);
+    if (source.epoch != epoch || slh_state(epoch) != CHOOSER) return;
+    // Hardware without a capture cap can still use the sender's relay window.
+    source.frameRateApplied = true;
+    TryGrantLocked();
+}
+
+void DeliverySummary(uint64_t epoch)
+{
+    OH_LOG_Print(LOG_APP, LOG_INFO, 0x3331, "SesameLanHost",
+        "delivery first_bytes=%{public}d probes=%{public}d echoes=%{public}d rtt_ms=%{public}d "
+        "peak_ms=%{public}d tier=%{public}d full=%{public}d fault=%{public}d",
+        slh_stream_stat(epoch, 0), slh_stream_stat(epoch, 1), slh_stream_stat(epoch, 2),
+        slh_stream_stat(epoch, 3), slh_stream_stat(epoch, 4), slh_stream_stat(epoch, 5),
+        slh_stream_stat(epoch, 6), slh_stream_stat(epoch, 7));
+}
+
+bool AdjustRelay(uint64_t epoch, int tier)
+{
+    const auto mode = ProfileFor(true, tier);
+    auto* opts = OH_AVFormat_Create();
+    if (!opts) return false;
+    OH_AVFormat_SetLongValue(opts, OH_MD_KEY_BITRATE, mode.bitrate);
+    OH_AVFormat_SetDoubleValue(opts, OH_MD_KEY_FRAME_RATE, static_cast<double>(mode.fps));
+    const int rc = OH_VideoEncoder_SetParameter(encoder, opts);
+    OH_AVFormat_Destroy(opts);
+    if (rc) {
+        Stage("relay_encoder_rate_error", rc, epoch);
+        return false;
+    }
+    const int cap = OH_AVScreenCapture_SetMaxVideoFrameRate(capture, mode.fps);
+    if (cap) Stage("relay_capture_rate_error", cap, epoch);
+    Stage("relay_encoder_tier", tier, epoch);
+    return true;
+}
+
 void Watch(uint64_t epoch)
 {
     int lastProgress = 0;
@@ -301,6 +418,9 @@ void Watch(uint64_t epoch)
     auto videoDeadline = Clock::time_point::max();
     bool requested = false;
     bool firstFrame = false;
+    int appliedTier = 0;
+    auto nextAdjustment = Clock::time_point{};
+    auto nextDeliveryReport = Clock::time_point{};
     auto streamingSince = Clock::time_point{};
     auto nextStreamReport = Clock::time_point{};
     auto lastIdr = Clock::time_point::min();
@@ -313,6 +433,14 @@ void Watch(uint64_t epoch)
         const int route = slh_route(epoch);
         if (route && route != lastRoute) {
             Stage("transport", route, epoch);
+            if (route == 4) {
+                // 1/2: recent TCP/UDP candidate; 4/8: respective explicit failure.
+                // This never contains the remote endpoint or any account data.
+                Stage("relay_history", slh_relay_history(epoch), epoch);
+                // 1 request, 2 forced, 3 NAT, 4 WebRTC, 5 reserved port,
+                // 6 unverified source address, 7 local-address request.
+                Stage("last_relay_offer", slh_stream_stat(epoch, 9), epoch);
+            }
             lastRoute = route;
         }
         if (!trustLogged) {
@@ -329,13 +457,14 @@ void Watch(uint64_t epoch)
         if (state >= TERMINAL || state == 0) {
             CancelSystemInput(epoch);
             ReleaseResources();
+            DeliverySummary(epoch);
             InputSummary(epoch);
             Stage("stopped", slh_failure(epoch), epoch);
             return;
         }
         if (standbyWindow && (!HasScreenPermission() || !HasControlPermission() ||
             Clock::now() - lastPresence >= std::chrono::milliseconds(1000) ||
-            (state >= CHOOSER && slh_access(epoch) != 3))) {
+            (state >= CHOOSER && !slh_trusted_control(epoch)))) {
             slh_revoke(epoch, STOP_SCREEN_INACTIVE);
             CancelSystemInput(epoch);
             Stage("standby_guard_stop", STOP_SCREEN_INACTIVE, epoch);
@@ -350,6 +479,11 @@ void Watch(uint64_t epoch)
             Stage("screen_permission_revoked", STOP_SCREEN_PERMISSION, epoch);
             continue;
         }
+        if (state == STREAMING && (slh_media(epoch, -2) & TEXT) && !HasPastePermission()) {
+            slh_media(epoch, AUDIO);
+            Stage("clipboard_revoked", 0, epoch);
+        }
+        if (state == CHOOSER && capture) ApplyInitialCaptureRate(epoch, route == 4);
         if (state != GRANTED && state != STREAMING) continue;
         if (SESAME_DESKTOP_MODE != 0 && state == STREAMING) {
             const auto now = Clock::now();
@@ -364,24 +498,37 @@ void Watch(uint64_t epoch)
                 continue;
             }
         }
+        if (slh_files(epoch, 0)) continue; // No capture, geometry, IDR or desktop grant in file sessions.
         if (DesktopGrantExpired(epoch)) {
             slh_input_disable(epoch, 58);
             CancelSystemInput(epoch);
             if (standbyWindow) slh_revoke(epoch, 58);
             Stage("desktop_lease_ended", 58, epoch);
-        } else if (standbyWindow && state == STREAMING && Clock::now() >= nextStreamReport) {
+        } else if (SESAME_DESKTOP_MODE != 0 && state == STREAMING && Clock::now() >= nextStreamReport) {
             PadSnapshot p{};
             slh_input_snapshot(epoch, &p);
             // Session state and frame count only; never log individual input.
-            Stage("standby_streaming", p.enabled, epoch);
+            Stage(standbyWindow ? "standby_streaming" : "attended_streaming", p.enabled, epoch);
             nextStreamReport = Clock::now() + std::chrono::seconds(30);
+        }
+        const auto clockNow = Clock::now();
+        if (route == 4 && encoder && capture && clockNow >= nextAdjustment) {
+            const int tier = slh_stream_stat(epoch, 5);
+            if (tier != appliedTier) {
+                const bool changed = AdjustRelay(epoch, tier);
+                if (changed) appliedTier = tier;
+                nextAdjustment = clockNow + std::chrono::seconds(changed ? 1 : 5);
+            }
         }
         if (!requested && encoder) {
             requested = true;
-            videoDeadline = Clock::now() + std::chrono::seconds(6);
-            RequestIdr();
-            lastIdr = Clock::now();
-        } else if (encoder && Clock::now() - lastIdr >= std::chrono::milliseconds(450) &&
+            videoDeadline = clockNow + std::chrono::seconds(6);
+            nextDeliveryReport = clockNow + std::chrono::seconds(2);
+            // The first encoder IDR may already have been sent. Do not put a
+            // second large IDR immediately behind it on a slow link.
+            if (slh_sent(epoch) == 0 && slh_stream_stat(epoch, 8) == 0) RequestIdr();
+            lastIdr = clockNow;
+        } else if (encoder && clockNow - lastIdr >= std::chrono::milliseconds(450) &&
             slh_take_idr_request(epoch)) {
             RequestIdr();
             lastIdr = Clock::now();
@@ -401,6 +548,10 @@ void Watch(uint64_t epoch)
             slh_revoke(epoch, STOP_GEOMETRY);
             continue;
         }
+        if (requested && clockNow >= nextDeliveryReport) {
+            DeliverySummary(epoch);
+            nextDeliveryReport = clockNow + std::chrono::seconds(15);
+        }
         if (!firstFrame && slh_sent(epoch) > 0) {
             firstFrame = true;
             Stage("first_h264_sent", 0, epoch);
@@ -410,7 +561,7 @@ void Watch(uint64_t epoch)
     }
 }
 
-int32_t ConfigureCapture(uint64_t epoch)
+int32_t ConfigureCapture(uint64_t epoch, int channels)
 {
     uint64_t primary = 0;
     int32_t width = 0;
@@ -419,7 +570,9 @@ int32_t ConfigureCapture(uint64_t epoch)
         OH_NativeDisplayManager_GetDefaultDisplayWidth(&width) != 0 ||
         OH_NativeDisplayManager_GetDefaultDisplayHeight(&height) != 0 ||
         width < 16 || height < 16) return -11;
-    const auto factor = std::min(1.0, 1280.0 / std::max(width, height));
+    const bool relay = slh_route(epoch) == 4;
+    const auto mode = ProfileFor(relay, 0);
+    const auto factor = std::min(1.0, (relay ? 768.0 : 1280.0) / std::max(width, height));
     const auto w = static_cast<int32_t>(width * factor) & ~1;
     const auto h = static_cast<int32_t>(height * factor) & ~1;
     if (w < 16 || h < 16) return -12;
@@ -439,10 +592,10 @@ int32_t ConfigureCapture(uint64_t epoch)
     OH_AVFormat_SetIntValue(format, OH_MD_KEY_WIDTH, w);
     OH_AVFormat_SetIntValue(format, OH_MD_KEY_HEIGHT, h);
     OH_AVFormat_SetIntValue(format, OH_MD_KEY_PIXEL_FORMAT, AV_PIXEL_FORMAT_SURFACE_FORMAT);
-    OH_AVFormat_SetDoubleValue(format, OH_MD_KEY_FRAME_RATE, static_cast<double>(FRAME_RATE));
-    OH_AVFormat_SetLongValue(format, OH_MD_KEY_BITRATE, 2'000'000);
+    OH_AVFormat_SetDoubleValue(format, OH_MD_KEY_FRAME_RATE, static_cast<double>(mode.fps));
+    OH_AVFormat_SetLongValue(format, OH_MD_KEY_BITRATE, mode.bitrate);
     OH_AVFormat_SetIntValue(format, OH_MD_KEY_VIDEO_ENCODE_BITRATE_MODE, BITRATE_MODE_CBR);
-    OH_AVFormat_SetIntValue(format, OH_MD_KEY_I_FRAME_INTERVAL, 1000);
+    OH_AVFormat_SetIntValue(format, OH_MD_KEY_I_FRAME_INTERVAL, relay ? 4000 : 1000);
     auto err = OH_VideoEncoder_Configure(encoder, format);
     OH_AVFormat_Destroy(format);
     if (!err) err = OH_VideoEncoder_GetSurface(encoder, &surface);
@@ -475,11 +628,12 @@ int32_t ConfigureCapture(uint64_t epoch)
     } else if (!result) {
         result = OH_AVScreenCapture_SetDisplayCallback(capture, OnSelected, cookie);
     }
-    if (!result) result = OH_AVScreenCapture_Init(capture, config);
-    if (!result) {
-        const int32_t capResult = OH_AVScreenCapture_SetMaxVideoFrameRate(capture, FRAME_RATE);
-        Stage("capture_fps_cap", capResult, epoch);
+    if (!result && (channels & AUDIO)) {
+        config.audioInfo.innerCapInfo = {48000, 2, OH_ALL_PLAYBACK};
+        if (!playback.start(epoch)) return -20;
+        result = OH_AVScreenCapture_SetDataCallback(capture, OnPlayback, cookie);
     }
+    if (!result) result = OH_AVScreenCapture_Init(capture, config);
     if (!result) result = OH_AVScreenCapture_SetMicrophoneEnabled(capture, false);
     if (!result && standbyWindow && !TrustedStandby()) return -19;
     if (!result && slh_state(epoch) != CHOOSER) result = -17;
@@ -539,7 +693,8 @@ bool ReadString(napi_env env, napi_value input, std::array<char,N>& out)
     return std::find(out.begin(),out.begin()+size,'\0') == out.begin()+size;
 }
 
-// 0 query, 1 save/change password, 2 forget, 3 arm once, 4 scope, 5 trusted standby.
+// Actions 30/31 are ACL-only automatic foreground/standby. Automatic
+// never accepts a caller-selected peer or bypasses the standby window guard.
 napi_value Fixed(napi_env env, napi_callback_info info)
 {
     std::array<napi_value,9> args{};
@@ -551,25 +706,28 @@ napi_value Fixed(napi_env env, napi_callback_info info)
     int32_t windowId = 0;
     int64_t result = -2;
     if (SESAME_DESKTOP_MODE && napi_get_cb_info(env,info,&argc,args.data(),nullptr,nullptr) == napi_ok &&
-        argc >= 6 && napi_get_value_uint32(env,args[0],&action) == napi_ok && action <= 5 &&
-        ((action == 3 || action == 5) ?
+        argc >= 6 && napi_get_value_uint32(env,args[0],&action) == napi_ok && action <= 83 &&
+        (action <= 5 || SESAME_DESKTOP_MODE == 2) &&
+        (action != 83 || (HasScreenPermission() && HasControlPermission())) &&
+        ((action == 3 || action == 5 || action == 30 || action == 31) ?
             (argc == 9 && napi_get_value_int32(env,args[6],&windowId) == napi_ok &&
-             (action == 5 ? MinimizedWithGrants(windowId) : windowId == 0) &&
+             ((action == 5 || action == 31) ? MinimizedWithGrants(windowId) : windowId == 0) &&
              napi_get_value_bool(env,args[7],&internet) == napi_ok &&
              (!internet || (SESAME_DESKTOP_MODE == 2 && ReadString(env,args[8],relay)))) : argc == 6) &&
         ReadString(env,args[1],addr) && ReadString(env,args[2],key) && ReadString(env,args[3],secret) &&
-        ((action != 3 && action != 5) || (Ip(env,args[4],local) && Ip(env,args[5],peer)))) {
+        ((action == 30 || action == 31) ? (internet && Ip(env,args[4],local)) :
+            ((action != 3 && action != 5) || (Ip(env,args[4],local) && Ip(env,args[5],peer))))) {
         std::lock_guard lock(operations);
         if (active && slh_state(active) < TERMINAL) {
             result = -4;
         } else {
-            if (action == 3 || action == 5) {
+            if (action == 3 || action == 5 || action == 30 || action == 31) {
                 if (active) CancelSystemInput(active);
                 ReleaseResources();
             }
             result = slh_fixed(addr.data(), key.data(), secret.data(), action, local, peer,
                 internet ? relay.data() : nullptr);
-            if ((action == 3 || action == 5) && result > 0)
+            if ((action == 3 || action == 5 || action == 30 || action == 31) && result > 0)
                 result = WatchStart(static_cast<uint64_t>(result), windowId) ? 1 : -1;
         }
     }
@@ -601,16 +759,175 @@ napi_value Arm(napi_env env, napi_callback_info info)
     return ret;
 }
 
-napi_value AllowShare(napi_env env, napi_callback_info)
+napi_value AllowFiles(napi_env env, napi_callback_info info)
+{
+    std::lock_guard lock(operations);
+    std::array<napi_value, 5> args{};
+    size_t n = args.size();
+    int64_t epoch = 0;
+    bool incoming = false;
+    std::array<char, 512> root{};
+    constexpr size_t MAX = 32;
+    std::array<std::array<char, 241>, MAX> storage{};
+    const char* names[MAX]{};
+    int32_t fds[MAX]{};
+    uint32_t count = 0, countFds = 0;
+    bool ok = SESAME_DESKTOP_MODE == 2 && active && !standbyWindow && HasScreenPermission() &&
+        slh_state(active) == 2 && slh_files(active, 0) &&
+        napi_get_cb_info(env, info, &n, args.data(), nullptr, nullptr) == napi_ok && n == 5 &&
+        napi_get_value_int64(env, args[0], &epoch) == napi_ok && epoch > 0 &&
+        static_cast<uint64_t>(epoch) == active && ReadString(env, args[1], root) &&
+        napi_get_value_bool(env, args[2], &incoming) == napi_ok &&
+        napi_get_array_length(env, args[3], &count) == napi_ok && count <= MAX &&
+        napi_get_array_length(env, args[4], &countFds) == napi_ok && count == countFds && (count || incoming);
+    for (uint32_t i = 0; ok && i < count; ++i) {
+        napi_value name{}, fd{};
+        ok = napi_get_element(env, args[3], i, &name) == napi_ok && ReadString(env, name, storage[i]) &&
+            napi_get_element(env, args[4], i, &fd) == napi_ok &&
+            napi_get_value_int32(env, fd, &fds[i]) == napi_ok && fds[i] >= 0;
+        names[i] = storage[i].data();
+    }
+    uint64_t quota = 0;
+    if (ok && incoming) {
+        struct statvfs space{};
+        ok = statvfs(root.data(), &space) == 0;
+        // Leave at least 512 MiB and half the available space for the owner.
+        const uint64_t available = static_cast<uint64_t>(space.f_bavail) * space.f_frsize;
+        const uint64_t reserve = std::max<uint64_t>(512ULL << 20, available / 2);
+        ok = ok && available > reserve;
+        if (ok) quota = available - reserve;
+    }
+    ok = ok && slh_allow_files(active, root.data(), quota, count, names, fds);
+    if (ok) lastPresence = Clock::now();
+    napi_value result;
+    napi_get_boolean(env, ok, &result);
+    return result;
+}
+
+bool MediaSession(int64_t epoch)
+{
+    return SESAME_DESKTOP_MODE == 2 && epoch > 0 && static_cast<uint64_t>(epoch) == active &&
+        !standbyWindow && slh_state(active) == STREAMING && !slh_view_only(active) &&
+        HasScreenPermission() && PresenceFresh();
+}
+
+napi_value RestrictMedia(napi_env env, napi_callback_info info)
+{
+    std::lock_guard lock(operations);
+    napi_value args[2]{}, value{};
+    size_t n = 2;
+    int64_t epoch = 0;
+    int32_t mask = 0;
+    if (napi_get_cb_info(env, info, &n, args, nullptr, nullptr) == napi_ok && n == 2 &&
+        napi_get_value_int64(env, args[0], &epoch) == napi_ok && epoch > 0 && static_cast<uint64_t>(epoch) == active &&
+        napi_get_value_int32(env, args[1], &mask) == napi_ok && mask >= 0 && mask <= 3 &&
+        slh_state(active) == STREAMING) {
+        slh_media(active, mask);
+        if (!(mask & AUDIO)) playback.stop();
+    }
+    napi_get_undefined(env, &value);
+    return value;
+}
+
+napi_value PasteAccess(napi_env env, napi_callback_info)
+{
+    napi_value value;
+    napi_get_boolean(env, HasPastePermission(), &value);
+    return value;
+}
+
+// 1 argument: take the most recent text. 2 arguments: enqueue local text.
+// Reject stale reads when a permission, session or grant changed during IPC.
+napi_value ClipboardText(napi_env env, napi_callback_info info)
+{
+    std::lock_guard lock(operations);
+    constexpr size_t LIMIT = 65536;
+    napi_value args[2]{}, value{};
+    size_t n = 2;
+    int64_t epoch = 0;
+    napi_create_string_utf8(env, "", 0, &value);
+    if (napi_get_cb_info(env, info, &n, args, nullptr, nullptr) != napi_ok || n == 0 ||
+        napi_get_value_int64(env, args[0], &epoch) != napi_ok || !MediaSession(epoch) ||
+        !(slh_media(active, -1) & TEXT) || !HasControlPermission() || !HasPastePermission()) return value;
+    std::vector<uint8_t> buffer(LIMIT + 1);
+    auto* data = reinterpret_cast<char*>(buffer.data());
+    if (n == 2) {
+        size_t bytes = 0, written = 0;
+        if (napi_get_value_string_utf8(env, args[1], nullptr, 0, &bytes) == napi_ok && bytes > 0 && bytes <= LIMIT &&
+            napi_get_value_string_utf8(env, args[1], data, buffer.size(), &written) == napi_ok && written == bytes) {
+            if (slh_text(active, buffer.data(), bytes, true) == bytes)
+                napi_create_string_utf8(env, "ok", 2, &value);
+        }
+    } else {
+        size_t bytes = slh_text(active, buffer.data(), LIMIT, false);
+        if (bytes && bytes <= LIMIT) napi_create_string_utf8(env, data, bytes, &value);
+    }
+    for (auto& c : buffer) static_cast<volatile uint8_t&>(c) = 0;
+    return value;
+}
+
+napi_value AcceptClick(napi_env env, napi_callback_info info)
+{
+    std::lock_guard lock(operations);
+    napi_value arg, value;
+    size_t n = 1;
+    int64_t epoch = 0;
+    bool ok = SESAME_DESKTOP_MODE == 2 && !standbyWindow && HasScreenPermission() &&
+        napi_get_cb_info(env, info, &n, &arg, nullptr, nullptr) == napi_ok && n == 1 &&
+        napi_get_value_int64(env, arg, &epoch) == napi_ok && epoch > 0 &&
+        static_cast<uint64_t>(epoch) == active && slh_accept_click(active);
+    napi_get_boolean(env, ok, &value);
+    return value;
+}
+
+// Bind one authenticated foreground request to the same guarded, minimized
+// window as standby. No listener is restarted and the caller cannot grant trust.
+napi_value AdoptTrusted(napi_env env, napi_callback_info info)
+{
+    std::lock_guard lock(operations);
+    std::array<napi_value, 2> args{};
+    size_t argc = args.size();
+    int64_t epoch = 0;
+    int32_t windowId = 0;
+    const bool ok = napi_get_cb_info(env, info, &argc, args.data(), nullptr, nullptr) == napi_ok &&
+        argc == 2 && napi_get_value_int64(env, args[0], &epoch) == napi_ok && epoch > 0 &&
+        napi_get_value_int32(env, args[1], &windowId) == napi_ok && !standbyWindow &&
+        active == static_cast<uint64_t>(epoch) && slh_state(active) == 2 &&
+        slh_trusted_control(active) && MinimizedWithGrants(windowId);
+    if (ok) {
+        lastPresence = Clock::now();
+        standbyWindow = windowId;
+        Stage("trusted_visit_adopted", 0, active);
+    }
+    napi_value value;
+    napi_get_boolean(env, ok, &value);
+    return value;
+}
+
+napi_value AllowShare(napi_env env, napi_callback_info info)
 {
     std::lock_guard lock(operations);
     int32_t result = -21;
-    if (active && (!HasScreenPermission() || (standbyWindow && !TrustedStandby()))) {
+    std::array<napi_value, 2> args{};
+    size_t argc = args.size();
+    int64_t epoch = 0;
+    int32_t channels = 0;
+    if (napi_get_cb_info(env, info, &argc, args.data(), nullptr, nullptr) != napi_ok ||
+        (argc && (argc != 2 || standbyWindow || SESAME_DESKTOP_MODE != 2 ||
+         napi_get_value_int64(env, args[0], &epoch) != napi_ok || epoch <= 0 ||
+         static_cast<uint64_t>(epoch) != active ||
+         napi_get_value_int32(env, args[1], &channels) != napi_ok || channels < 0 || channels > 3))) {
+        result = -22;
+    } else if (active && (!HasScreenPermission() || (standbyWindow && !TrustedStandby()) ||
+        (!standbyWindow && slh_admission(active) == 5))) {
         slh_revoke(active, STOP_SCREEN_PERMISSION);
         result = -41;
     } else if (active && slh_begin_chooser(active)) {
         if (slh_access(active) > 0) Stage("fixed_share_request", slh_access(active), active);
-        result = ConfigureCapture(active);
+        if (slh_view_only(active) || slh_access(active) == 2 || standbyWindow) channels = 0;
+        if ((channels & TEXT) && !HasPastePermission()) channels &= ~TEXT;
+        channels &= slh_media(active, channels);
+        result = ConfigureCapture(active, channels);
         if (result != 0) {
             slh_revoke(active, STOP_CAPTURE_ERROR);
             Stage("capture_start_error", result, active);
@@ -698,7 +1015,7 @@ napi_value Foreground(napi_env env, napi_callback_info)
 napi_value InputRequest(napi_env env, napi_callback_info)
 {
     std::lock_guard lock(operations);
-    const int rc = slh_state(active) == STREAMING && slh_sent(active) > 0 &&
+    const int rc = slh_state(active) == STREAMING && !slh_view_only(active) && slh_sent(active) > 0 &&
         (!standbyWindow || TrustedStandby()) ? RequestSystemInput(active) : -1;
     Stage("system_input_request", rc, active);
     napi_value value;
@@ -766,7 +1083,7 @@ napi_value DesktopEnable(napi_env env, napi_callback_info info)
     std::array<napi_value, 8> args{};
     size_t argc = args.size();
     std::array<int32_t, 8> px{};
-    bool valid = SESAME_DESKTOP_MODE != 0 && active && PresenceFresh() && slh_state(active) == STREAMING &&
+    bool valid = SESAME_DESKTOP_MODE != 0 && active && PresenceFresh() && !slh_view_only(active) && slh_state(active) == STREAMING &&
         slh_sent(active) > 0 && napi_get_cb_info(env, info, &argc, args.data(), nullptr, nullptr) == napi_ok &&
         argc == args.size();
     for (size_t i = 0; i < args.size() && valid; ++i) {
@@ -796,14 +1113,16 @@ napi_value DesktopEnable(napi_env env, napi_callback_info info)
 napi_value DesktopPump(napi_env env, napi_callback_info info)
 {
     std::lock_guard lock(operations);
-    size_t argc = 1;
-    napi_value arg{};
-    bool focused = true;
+    size_t argc = 2;
+    napi_value args[2]{};
+    bool focused = true, current = false;
     if (SESAME_DESKTOP_MODE != 0 && active && PresenceFresh() && slh_state(active) == STREAMING &&
         (!standbyWindow || TrustedStandby()) &&
-        napi_get_cb_info(env, info, &argc, &arg, nullptr, nullptr) == napi_ok && argc == 1 &&
-        napi_get_value_bool(env, arg, &focused) == napi_ok && PrepareDesktopPump(active, focused)) {
-        slh_input_pump(active);
+        napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && (argc == 1 || argc == 2) &&
+        napi_get_value_bool(env, args[0], &focused) == napi_ok && PrepareDesktopPump(active, focused)) {
+        const bool text = !standbyWindow && argc == 2 && (slh_media(active, -1) & TEXT) &&
+            napi_get_value_bool(env, args[1], &current) == napi_ok && HasPastePermission();
+        slh_input_pump(active, text, text && current);
     } else if (active) {
         slh_input_disable(active, 58);
         CancelSystemInput(active);
@@ -816,7 +1135,7 @@ napi_value DesktopPump(napi_env env, napi_callback_info info)
 napi_value InputPump(napi_env env, napi_callback_info)
 {
     std::lock_guard lock(operations);
-    if (SESAME_DESKTOP_MODE == 0 && SystemInputStatus(active) == 2) slh_input_pump(active);
+    if (SESAME_DESKTOP_MODE == 0 && SystemInputStatus(active) == 2) slh_input_pump(active, false, false);
     else {
         slh_input_disable(active, 58);
         CancelSystemInput(active);
@@ -921,10 +1240,25 @@ napi_value Status(napi_env env, napi_callback_info info)
     }
     napi_value value;
     napi_create_object(env, &value);
+    SetNum(env, value, "epoch", static_cast<int64_t>(active));
+    SetNum(env, value, "media", slh_media(active, -1));
+    SetNum(env, value, "allowedMedia", slh_media(active, -2));
+    if (slh_files(active, 0)) {
+        SetNum(env, value, "files", 1);
+        SetNum(env, value, "received", slh_files(active, 1));
+        SetNum(env, value, "sentFiles", slh_files(active, 2));
+        SetNum(env, value, "fileBytes", slh_files(active, 3));
+        SetNum(env, value, "rejectedFiles", slh_files(active, 4));
+    }
     SetNum(env, value, "state", slh_state(active));
-    SetNum(env, value, "progress", slh_progress(active));
+    const int progress = slh_progress(active);
+    SetNum(env, value, "progress", progress);
+    SetNum(env, value, "viewOnly", slh_view_only(active) ? 1 : 0);
     SetNum(env, value, "route", slh_route(active));
     SetNum(env, value, "access", slh_access(active));
+    SetNum(env, value, "trustCheck", slh_trust_result(active));
+    SetNum(env, value, "admission", slh_admission(active));
+    SetNum(env, value, "peerTail", slh_peer_tail(active));
     SetNum(env, value, "reason", slh_failure(active));
     SetNum(env, value, "frames", slh_sent(active));
     {
@@ -939,7 +1273,8 @@ napi_value Status(napi_env env, napi_callback_info info)
     slh_pairing(active, id.data(), code.data());
     slh_broker_key(active, publicKey.data());
     SetText(env, value, "id", reinterpret_cast<const char*>(id.data()));
-    SetText(env, value, "code", reveal && !standbyWindow ? reinterpret_cast<const char*>(code.data()) : "");
+    SetText(env, value, "code", reveal && !standbyWindow && progress == slh_progress(active) &&
+        slh_state(active) == 1 ? reinterpret_cast<const char*>(code.data()) : "");
     SetText(env, value, "publicKey", reinterpret_cast<const char*>(publicKey.data()));
     for (auto& item : code) static_cast<volatile uint8_t&>(item) = 0;
     return value;
@@ -950,6 +1285,12 @@ napi_value Init(napi_env env, napi_value exports)
     napi_property_descriptor items[] = {
         {"arm", nullptr, Arm, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"fixed", nullptr, Fixed, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"restrictMedia", nullptr, RestrictMedia, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"clipboardText", nullptr, ClipboardText, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"pasteAccess", nullptr, PasteAccess, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"allowFiles", nullptr, AllowFiles, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"acceptClick", nullptr, AcceptClick, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"adoptTrusted", nullptr, AdoptTrusted, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"allowShare", nullptr, AllowShare, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"stop", nullptr, Stop, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"pageRemoved", nullptr, PageRemoved, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -76,6 +76,28 @@ export function pcHostState(state: number, controlling: boolean, progress: numbe
   }
 }
 
+// Only a new, independent invitation may follow a pre-auth failure. Never
+// replay login data, fall back to another transport after the handshake,
+// or grant input again as part of this retry. Unknown failures stay closed.
+export function pcHostRetryDelay(reason: number, previous: number): number {
+  if (![11, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 62, 64, 65, 66, 67, 68, 69].includes(reason)) return 0;
+  const initial = reason === 62 ? 30000 : 5000;
+  return Math.min(60000, initial * Math.pow(2, Math.min(4, Math.max(0, previous))));
+}
+
+// Local guidance only; the untrusted peer receives the same generic denial.
+export function pcHostTrustHint(result: number): string {
+  switch (result) {
+    case 1: return '主控未启用可信设备 V2。请使用官方 RustDesk 1.5.3 或支持 V2 的客户端，检查安全存储后在前台配对。';
+    case 2: return '本机没有有效的信任记录。请在前台使用永久密码完成设备配对。';
+    case 3: return '主控未发送信任凭证。请在前台用永久密码连接，验证时勾选「信任此设备」。';
+    case 4: return '信任凭证、主控身份或来源网络不匹配。请核对来访者，确认是本人后在前台重新配对。';
+    case 6: return '主控标识格式不受支持，无法登记信任。请使用同一 ID 服务和设备 ID 连接。';
+    case 7: return '可信设备已满。如需添加新设备，请先在「被控安全」中移除不再使用的设备。';
+    default: return '';
+  }
+}
+
 export function pcHostReason(reason: number, fixed: boolean = false): string {
   if (fixed) {
     switch (reason) {

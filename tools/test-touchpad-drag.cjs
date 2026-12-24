@@ -11,13 +11,16 @@ const method = name => {
   assert(start >= 0, name);
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 };
-const constants = source.slice(source.indexOf('const TOUCHPAD_POINTER_SPEED:'), source.indexOf('// RustDesk\'s controlled side'));
+const constants = source.slice(source.indexOf('const TOUCHPAD_POINTER_SPEED:'), source.indexOf('// RustDesk\'s controlled side')) +
+  source.split('\n').filter(line => line.startsWith('const VIEWPORT_PAN_')).join('\n');
+let compiledPage;
 function harness(queueResults = []) {
   let now = 1000, next = 0;
   const timers = new Map(), events = [], diagnostics = [];
   const TouchType = { Down: 0, Move: 1, Up: 2, Cancel: 3 };
   const context = { Date: { now: () => now }, Math, Number, TouchType,
-    ConnectionStatus: { CONNECTED: 2 }, INPUT_MODE_MOUSE: 'mouse',
+    ConnectionStatus: { CONNECTED: 2 }, INPUT_MODE_MOUSE: 'mouse', INPUT_MODE_TOUCH: 'touch',
+    SourceType: { Mouse: 77 }, SourceTool: { MOUSE: 78, TOUCHPAD: 79 },
     setTimeout: (fn, delay) => { const id = ++next; timers.set(id, { fn, at: now + delay }); return id; },
     clearTimeout: id => timers.delete(id),
     ConnectionService: { sendMouseEvent: (x, y, action) => {
@@ -27,13 +30,17 @@ function harness(queueResults = []) {
       sendRelativeMouseDelta: (x, y) => events.push({ x, y, action: 'relative' }) },
     RustDeskNapi: { appendDiagnosticLog: (tag, message) => diagnostics.push({ tag, message }) } };
   const names = ['handleTouchpadTouch', 'finishTouchpadTouch', 'isSecondTapNear', 'startRightClickTimer',
-    'handleDirectTouch', 'finishDirectTouch',
+    'handleRemoteTouch', 'handleDirectTouch', 'finishDirectTouch', 'finishSingleTouch', 'dispatchDirectTap',
+    'touchGesturePoint', 'updatePointerFromLocal', 'handleViewportPan', 'canTapDuringViewportPan',
+    'finishViewportPan', 'cancelActiveTouchGesture', 'releaseHeldMouseButtons', 'handleMultiTouch', 'finishMultiTouchGesture',
+    'resetViewportTransform',
     'clearLongPressTimer', 'queueTouchpadTap', 'flushPendingTap', 'clearTapTimer', 'updatePointerFromDelta',
     'syncOrdinaryMouseButtonPosition', 'sendLeftClick', 'sendLeftDown', 'sendLeftUp',
     'getDisplayWidth', 'getDisplayHeight', 'getDisplayLeft', 'getDisplayTop',
     'updateCursorOverlayFromPosition', 'updateCursorOverlayFromRemote'];
-  vm.runInNewContext(ts.transpile(tracker.replace('export class', 'class') + constants + '\nclass Page {' +
-    names.map(method).join('\n') + '}\nglobalThis.Page=Page;globalThis.Tracker=OrdinaryPointerDiagnostics;'), context);
+  compiledPage ??= ts.transpile(tracker.replace('export class', 'class') + constants + '\nclass Page {' +
+    names.map(method).join('\n') + '}\nglobalThis.Page=Page;globalThis.Tracker=OrdinaryPointerDiagnostics;');
+  vm.runInNewContext(compiledPage, context);
   const p = Object.assign(new context.Page(), {
     pointerDelivery: new context.Tracker(),
     lastAbsX: 100, lastAbsY: 100, zoomScale: 1, tapTimer: -1, longPressTimer: -1,
@@ -69,6 +76,184 @@ function harness(queueResults = []) {
 }
 let count = 0;
 function test(name, fn) { fn(); count++; console.log('PASS ' + name); }
+// Exercise the actual touch router, display mapping and button dispatch, not a simulated player.
+function directHarness(pan = false, options = {}, queue = []) {
+  const h = harness(queue);
+  const {p, TouchType: t} = h;
+  delete p.touchGesturePoint;
+  delete p.updatePointerFromLocal;
+  Object.assign(p, {
+    inputMode: 'touch', isPanMode: pan, remotePageVisible: true, desktopWindowActive: true,
+    componentWidth: 480, componentHeight: 270, offsetX: 0, offsetY: 0, currentDisplay: 0,
+    videoSessionGeneration: 1, touchSequenceMaxFingers: 0, remoteWheel: {reset(){}}, displaySwipe: {reset(){}},
+    discardViewportPanFrame(){}, flushViewportPanFrame(){}, clampViewportOffset(){}, keepRemoteKeyboardForPointer(){},
+    queueViewportPanFrame(dx,dy){ this.offsetX += dx; this.offsetY += dy; },
+    updateCursorOverlayFromPosition(x,y){ this.overlay = [x,y]; },
+    rememberKeyboardInputAnchor(x,y){ this.anchor = [x,y]; }, ...options
+  });
+  const finger = (x, y, id = 0) => ({id, windowX:x, windowY:y,
+    x:240 + (x - 240 - p.offsetX) / p.zoomScale, y:135 + (y - 135 - p.offsetY) / p.zoomScale});
+  function emit(type,x=240,y=135,retain=false,id=0) {
+    const pt = finger(x,y,id);
+    p.handleRemoteTouch({type, touches:type===t.Up && !retain ? [] : [pt], changedTouches:[pt]});
+  }
+  function tap(x=240,y=135,retain=false,id=0) {
+    emit(t.Down,x,y,false,id); h.advance(50); emit(t.Up,x,y,retain,id);
+  }
+  return Object.assign(h, {tap,emit,finger, actions:()=>h.events.map(e=>e.action),
+    presses:()=>h.events.filter(e=>e.action===1).map(e=>[e.x,e.y])});
+}
+test('touch double tap is immediate, sends exactly two clicks at the first point and never a third', () => {
+  for (const pan of [false,true]) for (const retain of [false,true]) for (const zoomScale of [1,2,4]) {
+    const h=directHarness(pan,{zoomScale});
+    h.tap(240,135,retain);
+    assert.deepEqual(h.actions(),[0,1,2], 'single click must not wait for a second tap');
+    h.advance(120);
+    h.tap(242,136,retain,1);
+    assert.deepEqual(h.presses(),[[960,540],[960,540]]);
+    assert.deepEqual(h.p.overlay,[960,540]);
+    assert.deepEqual(h.p.anchor,[960,540]);
+    assert.deepEqual([h.p.lastAbsX,h.p.lastAbsY],[960,540]);
+    h.advance(1000);
+    assert.deepEqual(h.actions(),[0,1,2,0,1,2]);
+    assert(h.events.every(e=>e.x===960 && e.y===540));
+  }
+});
+test('direct taps use the live window distance and a bounded time, not picture scale or the touchpad radius', () => {
+  for (const pan of [false,true]) for (const zoomScale of [1,4]) {
+    const h = directHarness(pan,{zoomScale});
+    h.tap();
+    h.advance(270); h.tap(248); // 320 ms between releases, 8 vp apart
+    h.tap(243);                // never pair a third click with the previous double
+    h.advance(271); h.tap(245);
+    h.tap(254);                // 9 vp apart, even when zoomed
+    h.tap(252);
+    assert.deepEqual(h.presses().map(a=>a[0]),[0,0,3,5,14,14].map(x=>960+4*x/zoomScale));
+    assert.deepEqual(h.actions(),Array(6).fill([0,1,2]).flat());
+  }
+});
+test('a little jitter cannot nudge the host away from the first click; an actual stroke cannot become a tap', () => {
+  for (const pan of [false,true]) for (const retain of [false,true]) {
+    const h = directHarness(pan), t = h.TouchType;
+    h.tap();
+    h.emit(t.Down,242); h.advance(25); h.emit(t.Move,246);
+    h.advance(25); h.emit(t.Up,246,135,retain);
+    assert(h.events.every(e=>e.x===960 && e.y===540));
+    h.tap(242);
+    h.emit(t.Down,242); h.advance(25); h.emit(t.Move,251); h.emit(t.Move,242); h.emit(t.Up,242,135,retain);
+    assert.equal(h.presses().length,3);
+    assert(!h.p.leftButtonHeld);
+    h.tap(244);
+    assert.equal(h.presses().at(-1)[0],976);
+  }
+});
+test('release-only movement, stale, duplicate and wrong-finger releases do not create clicks', () => {
+  for (const pan of [false,true]) for (const retain of [false,true]) {
+    const h = directHarness(pan), t = h.TouchType;
+    h.tap();
+    h.emit(t.Up,240,135,retain);
+    h.emit(t.Down,240); h.emit(t.Up,249,135,retain);
+    h.emit(t.Down,240); h.emit(t.Up,241,135,retain,3);
+    h.emit(t.Down,240); h.emit(t.Cancel,240); h.emit(t.Up,240,135,retain);
+    h.emit(t.Down,478); h.emit(t.Up,481,135,retain);
+    h.tap(242);
+    assert.deepEqual(h.presses(),[[960,540],[968,540]]);
+    h.advance(800);
+    assert.deepEqual(h.actions(),[0,1,2,0,1,2]);
+  }
+});
+test('a second touch dragged, cancelled mid-drag, or held keeps its own down coordinates and releases once', () => {
+  for (const cancel of [false,true]) {
+    const h = directHarness(), t = h.TouchType;
+    h.tap();
+    h.emit(t.Down,242); h.advance(30); h.emit(t.Move,262);
+    h.emit(cancel?t.Cancel:t.Up,262);
+    assert.deepEqual(h.presses(),[[960,540],[968,540]]);
+    assert.deepEqual(h.actions().filter(a=>a!==0),[1,2,1,2]);
+    assert(!h.p.leftButtonHeld);
+  }
+  const h = directHarness(), t = h.TouchType;
+  h.tap(); h.emit(t.Down,242); h.advance(620); h.emit(t.Up,242); h.advance(800);
+  assert.deepEqual(h.actions(),[0,1,2,0,3,4]);
+  assert.equal(h.events.at(-1).x,968);
+  const pan = directHarness(true);
+  pan.tap(); pan.emit(t.Down,242); pan.advance(620); pan.emit(t.Up,242);
+  assert.deepEqual(pan.actions(),[0,1,2]);
+});
+test('target changes, intervening gestures and window focus loss break touch pairing', () => {
+  for (const pan of [false,true]) for (const change of [
+    p=>p.videoSessionGeneration++, p=>p.currentDisplay++, p=>p.remoteHeight+=10,
+    p=>p.componentWidth+=20, p=>p.zoomScale=2, p=>p.offsetY+=15,
+    p=>p.isPanMode=!pan, p=>p.releaseHeldMouseButtons('input_blur'), p=>p.cancelActiveTouchGesture()
+  ]) {
+    const h=directHarness(pan);
+    h.tap(); change(h.p); h.tap(242);
+    assert.equal(h.presses().length,2);
+    assert.notEqual(h.presses()[1][0],960);
+  }
+});
+test('two-finger right click cannot reuse, complete or leave a pending double tap', () => {
+  for (const pan of [false,true]) {
+    const h=directHarness(pan), t=h.TouchType;
+    h.tap(); h.emit(t.Down,241);
+    const fingers=[h.finger(241,135),h.finger(245,135,1)];
+    h.p.handleRemoteTouch({type:t.Down, touches:fingers, changedTouches:[fingers[1]]});
+    h.p.handleRemoteTouch({type:t.Up,touches:[fingers[0]],changedTouches:[fingers[1]]});
+    h.emit(t.Up,241); h.tap(242);
+    assert.deepEqual(h.actions(),[0,1,2,0,3,4,0,1,2]);
+    assert.deepEqual(h.presses(),[[960,540],[968,540]]);
+  }
+});
+test('a rejected move never clicks the previous target; failed dispatch does not prime the next tap', () => {
+  for (const pan of [false,true]) for (const failure of [[-3],[0,-1,0],[0,0,-2]]) {
+    const h=directHarness(pan,{},[...failure]);
+    h.tap(); h.tap(242);
+    assert.deepEqual(h.actions(),failure.length===1 ? [0,0,1,2] : [0,1,2,0,1,2]);
+    assert.deepEqual(h.presses().at(-1),[968,540]);
+    assert.match(h.p.pointerDelivery.summary(1200,968,540,1,1),/touch_failed=1/);
+  }
+});
+test('blur while a second touch is held cannot inject a delayed right-click or a stale left-click', () => {
+  for (const pan of [false,true]) {
+    const h=directHarness(pan), t=h.TouchType;
+    h.tap(); h.emit(t.Down,242);
+    h.advance(30); h.p.releaseHeldMouseButtons('input_blur'); h.advance(30);
+    h.emit(t.Up,242); h.advance(800);
+    assert.deepEqual(h.actions(),[0,1,2]);
+    h.emit(t.Down,245); h.advance(30); h.p.releaseHeldMouseButtons('input_blur');
+    h.advance(750); h.emit(t.Up,245);
+    assert.deepEqual(h.actions(),[0,1,2]);
+  }
+});
+test('a resolution reset cancels a contact, releases an ongoing drag and never reuses the old anchor', () => {
+  for (const drag of [false,true]) {
+    const h=directHarness(), t=h.TouchType;
+    h.tap(); h.emit(t.Down,242); h.advance(30);
+    if (drag) h.emit(t.Move,262);
+    h.p.resetViewportTransform();
+    assert(!h.p.leftButtonHeld);
+    h.advance(700);
+    h.emit(t.Up,242);
+    assert.deepEqual(h.actions().filter(a=>a!==0),drag ? [1,2,1,2] : [1,2]);
+    h.tap(242);
+    assert.deepEqual(h.presses().at(-1),[968,540]);
+  }
+});
+test('touch diagnostics contain counts and reset with the reporting interval, without touch coordinates', () => {
+  for (const pan of [false,true]) {
+    const h=directHarness(pan), t=h.TouchType;
+    h.tap(231,129); h.tap(233,129);
+    h.tap(240); h.tap(255);
+    h.advance(450); h.tap(256);
+    h.p.currentDisplay++; h.tap(257);
+    h.emit(t.Down,257); h.emit(t.Move,266); h.emit(t.Up,266);
+    const summary=()=>h.p.pointerDelivery.summary(2000,1028,540,1,1);
+    assert.match(summary(), /touch_first=2 touch_paired=1 touch_far=1 touch_expired=1 touch_changed=1 touch_swipe=1 touch_failed=0/);
+    assert.doesNotMatch(summary(), /(?:^|[ _])[xy]=|window[XY]|remote[XY]|\b(?:231|129|924|516)\b|password|token|clipboard/);
+    h.p.pointerDelivery.clearInterval();
+    assert.match(summary(), /touch_first=0 touch_paired=0 touch_far=0 touch_expired=0 touch_changed=0 touch_swipe=0 touch_failed=0/);
+  }
+});
 test('drag buffers subthreshold motion and presses the original position before moving', () => {
   const h = harness(), { touch, TouchType: t, advance, events } = h;
   touch(t.Down); advance(30); touch(t.Up); advance(400); touch(t.Down);

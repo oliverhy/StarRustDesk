@@ -37,6 +37,7 @@ export class PcDesktopControl {
   private movedAway: boolean = false;
   private authorizing: boolean = false;
   private confirmAfter: number = 0;
+  clipboardCurrent?: () => boolean;
   private pump: number = -1;
   private generation: number = 0;
   private hiddenId: number = 0;
@@ -80,7 +81,8 @@ export class PcDesktopControl {
   beginTrusted(w: window.Window, id: number): boolean {
     const s = native.status();
     if (this.mode !== 2 || this.enabled || this.pending || id <= 0 || native.desktopPermissions() !== 3 ||
-      s.access !== 3 || s.state !== 5 || s.frames < 1 || w.isWindowShowing() || w.isFocused() ||
+      s.access !== 3 || s.trustCheck !== 5 || s.admission !== 5 || s.viewOnly || s.files ||
+      s.state !== 5 || s.frames < 1 || w.isWindowShowing() || w.isFocused() ||
       PcHostDemo.stage?.getMainWindowSync().getWindowProperties().id !== id) return false;
     this.target = w;
     this.managed = true;
@@ -300,7 +302,7 @@ export class PcDesktopControl {
       this.cancel(52, '本机已接管，远端仅可观看。');
       return;
     }
-    native.desktopPump(p.focused);
+    native.desktopPump(p.focused, this.clipboardCurrent?.() ?? false);
   }
 
   cancel(reason: number, note: string = '', restore: boolean = true): void {

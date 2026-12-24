@@ -65,6 +65,17 @@ impl Stream {
     }
 
     #[inline]
+    pub fn set_peer_cipher(&mut self, cipher: tcp::Encrypt) -> ResultType<()> {
+        match self {
+            #[cfg(feature = "webrtc")]
+            Stream::WebRTC(_) => anyhow::bail!("message cipher is not used with DTLS"),
+            Stream::WebSocket(s) => s.set_peer_cipher(cipher),
+            Stream::Tcp(s) => s.2 = Some(cipher),
+        }
+        Ok(())
+    }
+
+    #[inline]
     pub fn is_secured(&self) -> bool {
         match self {
             #[cfg(feature = "webrtc")]

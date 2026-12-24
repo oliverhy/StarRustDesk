@@ -7,9 +7,9 @@ const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_module
 const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, file), 'utf8');
 const source = read('entry/src/main/ets/widget/ApiAccountDialog.ets');
-const start = source.indexOf('  async pollWebLogin(');
+const start = source.indexOf('  async webLogin(');
 const end = source.indexOf('  async initialize()', start);
-assert(start >= 0 && end > start, 'real dialog polling method is available');
+assert(start >= 0 && end > start, 'real dialog launch and polling methods are available');
 const snippet = `class DialogHarness { ${source.slice(start, end)} } globalThis.DialogHarness = DialogHarness;`;
 const compiled = ts.transpileModule(snippet, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText;
 const policyStart = source.indexOf('  isOfficialPublic():');
@@ -57,7 +57,61 @@ async function runTimer(expectedDelay) {
   const timer = timers.shift(); assert(timer, 'expected scheduled poll'); assert.equal(timer.delay, expectedDelay);
   timer.fn(); await flush();
 }
+async function checkBrowserHandoff() {
+  const address = 'https://accounts.example.test/login?state=private-reference';
+  const opened = [];
+  context.getContext = () => ({ startAbility: async want => { opened.push(want); } });
+  const prepare = () => {
+    const dialog = makeDialog([]);
+    dialog.getUIContext = () => ({ getHostContext: context.getContext });
+    Object.assign(dialog, { busy: false, webWaiting: false, remember: true, authorizationForLogin: () => false });
+    dialog.api.recordWebLaunch = (phase, attempt) => dialog.events.push([phase, attempt]);
+    dialog.api.startWebLogin = async (op, remember, authorize) => {
+      assert.equal(op, 'github'); assert.equal(remember, true); assert.equal(authorize, false);
+      return address;
+    };
+    dialog.pollWebLogin = attempt => dialog.events.push(['poll', attempt]);
+    return dialog;
+  };
+  const happy = prepare();
+  const first = happy.webLogin('github');
+  assert.match(happy.message, /请求登录地址/);
+  await happy.webLogin('github'); await first;
+  assert.equal(opened.length, 1, 'repeated taps must not launch duplicate browsers');
+  assert.equal(opened[0].action, 'ohos.want.action.viewData');
+  assert.equal(opened[0].uri, address);
+  assert.deepEqual(happy.events, [['start', 8], ['complete', 8], ['poll', 8]]);
+  assert.match(happy.message, /浏览器完成登录/);
+
+  const invalid = prepare();
+  invalid.api.startWebLogin = async () => { throw new ApiFailure('服务器未提供网页登录地址'); };
+  await invalid.webLogin('github');
+  assert(invalid.stopped && !invalid.busy && !invalid.webWaiting);
+  assert.match(invalid.errors[0].message, /未提供网页登录地址/);
+  assert.deepEqual(invalid.events, [['authorization', 8]]);
+  assert.equal(opened.length, 1, 'invalid authorization must not reach the browser');
+  const cancelled = prepare();
+  const waiting = cancelled.webLogin('github'); cancelled.stopWebLogin(); await waiting;
+  assert.equal(opened.length, 1); assert.deepEqual(cancelled.events, []);
+
+  context.getContext = () => ({ startAbility: async () => { throw new ApiFailure(address); } });
+  const failed = prepare(); await failed.webLogin('github');
+  assert(failed.stopped && !failed.busy && !failed.webWaiting);
+  assert.deepEqual(failed.events, [['start', 8], ['browser', 8]]);
+  assert.match(failed.errors[0].message, /默认浏览器/);
+  assert(!failed.errors[0].message.includes('private-reference'));
+  let finishOpen;
+  context.getContext = () => ({ startAbility: () => new Promise(resolve => { finishOpen = resolve; }) });
+  const stale = prepare();
+  const launching = stale.webLogin('github'); await flush();
+  assert.match(stale.message, /打开安全登录网页/);
+  stale.stopWebLogin(); finishOpen(); await launching;
+  assert.deepEqual(stale.events, [['start', 8]], 'late browser completion must not resume a cancelled poll');
+  assert.equal(timers.length, 0);
+  console.log('PASS GitHub browser handoff, duplicate tap, cancellation, launch failure and safe feedback');
+}
 (async () => {
+  await checkBrowserHandoff();
   const network = new ApiFailure('private-network-detail', 'network', true);
   const busy = new ApiFailure('private-server-detail', 'server_busy', true);
   const dialog = makeDialog([network, busy, false, true]);

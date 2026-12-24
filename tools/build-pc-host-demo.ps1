@@ -17,12 +17,16 @@ try {
     $rust = 'experiments/harmony-pc-lan-host'
     $cargo = Join-Path $HOME '.cargo/bin/cargo.exe'
     if (!(Test-Path -LiteralPath $cargo)) { $cargo = (Get-Command cargo -CommandType Application).Source }
+    if ($Desktop -eq 'acl') {
+        & $cargo build --locked --offline --release --manifest-path entry/src/main/rust/Cargo.toml --config entry/src/main/rust/.cargo/config.toml --target aarch64-unknown-linux-ohos --target-dir entry/src/main/rust/target/pc-home --features pc-home
+        if ($LASTEXITCODE) { throw 'PC controller compilation failed.' }
+    }
     $argsRust = @('--locked', '--manifest-path', "$rust/Cargo.toml")
     if ($Offline) { $argsRust += '--offline' }
     & (Join-Path $PSScriptRoot 'test-pc-host-native.ps1') -Offline:$Offline
     & $cargo build @argsRust --config entry/src/main/rust/.cargo/config.toml --target aarch64-unknown-linux-ohos --target-dir "$rust/target/ohos"
     if ($LASTEXITCODE) { throw 'ARM64 host compilation failed.' }
-    & hvigorw --mode module -p product=default -p module=entry@default -p buildMode=debug assembleHap --no-daemon
+    & hvigorw --mode module -p product=default -p module=entry@default -p buildMode=debug assembleHap --no-daemon --no-parallel
     if ($LASTEXITCODE) { throw 'PC HAP build failed.' }
     $kind = if ($Desktop -eq 'off') { 'demo' } else { $Desktop }
     & node tools/test-pc-host-demo.cjs "--package=$kind"

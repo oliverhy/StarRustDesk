@@ -1,6 +1,9 @@
 use super::*;
 use hbb_common::message_proto::SignedId;
 
+#[path = "peer_kx_tests.rs"]
+mod peer_kx_tests;
+
 #[test]
 fn remote_file_operations_reject_roots_and_consume_their_own_results() {
     for path in ["", "/", "\\", "C:", "C:\\", "D:/", "/home/../", "../file", "a/./b", "a\nfile"] {
@@ -202,6 +205,7 @@ fn trusted_v2_file_login_and_2fa_use_the_same_scoped_store() {
         let msg = PeerMessage::parse_from_bytes(&peer.next_timeout(1500).await.unwrap().unwrap()).unwrap();
         let Some(message::Union::LoginRequest(request)) = msg.union else { panic!("expected file login"); };
         assert!(request.trusted_device_v2_supported && request.has_file_transfer());
+        assert!(request.os_login.is_none(), "file login must not request an empty OS session");
         let mut response = LoginResponse { trusted_device_v2_supported: true, ..Default::default() };
         assert!(trusted_challenge(&trust, &response));
         let code = CString::new("234567").unwrap(); let blank = CString::new("").unwrap();
@@ -322,6 +326,80 @@ fn login_challenge_reaches_the_network_and_diagnostics_never_include_secrets() {
     }
     *EVENT_CALLBACK.lock().unwrap() = previous_callback;
     PASSWORD_HASH.lock().unwrap().clear();
+}
+
+#[test]
+#[cfg(feature = "pc-home")]
+fn pc_target_preflight_uses_the_same_parser_as_the_transport() {
+    for input in ["345678901", "abc-123", "host.example:21118", "192.0.2.1", "[2001:db8::1]:21118"] {
+        assert!(observer::rust_pc_valid_target(CString::new(input).unwrap().as_ptr()));
+    }
+    for input in ["", " ", "192.0.2.300", "bad:port", "name:0", "host.example:65536",
+                  "192.0.2.1:65536", "example?key=secret", "[broken"] {
+        assert!(!observer::rust_pc_valid_target(CString::new(input).unwrap().as_ptr()));
+    }
+}
+
+#[test]
+#[cfg(feature = "pc-home")]
+fn pc_observer_wire_scope_blocks_input_clipboards_and_resets_next_session() {
+    use hbb_common::message_proto::option_message::BoolOption;
+    let id = advance_session_with_mode(true);
+    FILE_ONLY_SESSION.store(false, Ordering::SeqCst);
+    *PASSWORD_HASH.lock().unwrap() = b"observer-test-only".to_vec();
+    runtime().block_on(async {
+        let (client, mut peer) = stream_pair().await;
+        let trust = Arc::new(Mutex::new(trusted_device::Session::unavailable(id, false)));
+        install_trusted_session(id, &trust);
+        spawn_receive_loop(id, client, None, trust, None);
+        let mut challenge = PeerMessage::new();
+        challenge.set_hash(Hash { salt: "fake".into(), challenge: "case".into(), ..Default::default() });
+        peer.send(&challenge).await.unwrap();
+        let bytes = peer.next_timeout(2500).await.unwrap().unwrap();
+        let request = PeerMessage::parse_from_bytes(&bytes).unwrap();
+        let Some(message::Union::LoginRequest(login)) = request.union else { panic!("missing login"); };
+        assert!(login.os_login.is_none());
+        let opt = login.option.as_ref().unwrap();
+        assert_eq!(opt.disable_keyboard.enum_value(), Ok(BoolOption::Yes));
+        assert_eq!(opt.show_remote_cursor.enum_value(), Ok(BoolOption::Yes));
+        assert_eq!(opt.disable_clipboard.enum_value(), Ok(BoolOption::Yes));
+        assert_eq!(opt.enable_file_transfer.enum_value(), Ok(BoolOption::NotSet));
+        assert_eq!(opt.lock_after_session_end.enum_value(), Ok(BoolOption::NotSet));
+        assert!(clipboard_permission_revision(id).is_none());
+        assert!(!can_exchange_file_clipboard(id));
+        assert!(ensure_file_session().is_none());
+        let mut msg = PeerMessage::new();
+        msg.set_mouse_event(MouseEvent::new());
+        assert!(enqueue_peer_message_for_session(id, msg).is_err());
+        let mut key = PeerMessage::new();
+        key.set_key_event(Default::default());
+        assert!(!observer::allows_command(id, &QueuedPeerCommand::Message {
+            session_id: id, message: key, voice_timestamp: 0,
+        }));
+        let mut auth = PeerMessage::new();
+        auth.set_auth_2fa(Default::default());
+        assert!(observer::allows_message(&auth));
+        let mut refresh = Misc::new();
+        refresh.set_refresh_video(true);
+        let mut data = PeerMessage::new();
+        data.set_misc(refresh);
+        enqueue_peer_message_for_session(id, data).unwrap();
+        let next = peer.next_timeout(2500).await.unwrap().unwrap();
+        assert!(matches!(PeerMessage::parse_from_bytes(&next).unwrap().union,
+            Some(message::Union::Misc(msg)) if msg.refresh_video()));
+        drop(peer);
+    });
+    finish_peer_task(id, false);
+    let next = advance_session();
+    PASSWORD_HASH.lock().unwrap().clear();
+    assert!(!observer::active());
+    assert!(!observer::watching(id));
+    assert!(enqueue_peer_message_for_session(id, PeerMessage::new()).is_err());
+    let trust = Arc::new(Mutex::new(trusted_device::Session::unavailable(next, false)));
+    let normal = build_peer_login(next, &trust, vec![]).unwrap();
+    let login = normal.login_request();
+    assert!(login.os_login.is_none());
+    assert_eq!(login.option.as_ref().unwrap().enable_file_transfer.enum_value(), Ok(BoolOption::Yes));
 }
 
 #[test]
@@ -1060,14 +1138,18 @@ fn transient_peer_handshake_retries_once_via_fresh_authenticated_relay() {
     impl Drop for Restore { fn drop(&mut self) { *EVENT_CALLBACK.lock().unwrap() = self.0; } }
     let _restore = Restore(EVENT_CALLBACK.lock().unwrap().replace(capture));
     runtime().block_on(async {
-        for initial_route in [1, 2] {
+        for (initial_route, v1) in [(1, false), (2, false), (1, true)] {
             EVENTS.lock().unwrap().clear();
             let (server_pk, server_sk) = sign::gen_keypair();
             let (peer_pk, peer_sk) = sign::gen_keypair();
-            let (encryption_pk, _) = box_::gen_keypair();
+            let (encryption_pk, encryption_sk) = box_::gen_keypair();
             let key = base64::encode(&server_pk.0, Variant::Original);
             let signed = signed_identity("test-peer", peer_pk.0, &server_sk);
-            let peer_signed = signed_identity("test-peer", encryption_pk.0, &peer_sk);
+            let peer_signed = if v1 {
+                peer_kx_tests::relay_offer(&encryption_pk, &peer_sk)
+            } else {
+                signed_identity("test-peer", encryption_pk.0, &peer_sk)
+            };
             let rendezvous = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let rv_addr = rendezvous.local_addr().unwrap();
@@ -1106,6 +1188,9 @@ fn transient_peer_handshake_retries_once_via_fresh_authenticated_relay() {
                 let bytes = stream.next_timeout(1000).await.unwrap().unwrap();
                 assert!(matches!(PeerMessage::parse_from_bytes(&bytes).unwrap().union,
                     Some(message::Union::PublicKey(_))));
+                if v1 {
+                    peer_kx_tests::relay_challenge(&mut stream, &bytes, &encryption_pk, &encryption_sk).await;
+                }
             });
             let (client, peer) = stream_pair().await;
             drop(peer); // A closed transport is the real first-attempt failure.
@@ -1120,17 +1205,25 @@ fn transient_peer_handshake_retries_once_via_fresh_authenticated_relay() {
                 key: &key, relay_server: &relay_endpoint, rendezvous_server: &rv_endpoint, token: "",
                 require_tls: false, insecure_reason: INSECURE_NONE, session_id: 1, current_session: &current,
                 attempt_route: &route, attempt_transport: &transport };
-            let (connected, encrypted) = tokio::time::timeout(Duration::from_secs(3),
+            let (mut connected, encrypted) = tokio::time::timeout(Duration::from_secs(3),
                 secure_transport_with_recovery(selected, &context)).await.unwrap().unwrap();
             assert!(encrypted && connected.stream.is_secured());
             assert_eq!(connected.route, 2);
             assert_eq!(route.load(Ordering::SeqCst), 2);
             assert_eq!(transport.load(Ordering::SeqCst), TRANSPORT_TCP);
+            if v1 {
+                let challenge = connected.stream.next_timeout(2000).await.unwrap().unwrap();
+                assert!(&challenge[..] == b"relay challenge");
+                connected.stream.send_raw(b"relay proof".to_vec()).await.unwrap();
+            }
             relay_task.await.unwrap();
             rv_task.await.unwrap();
             let log = EVENTS.lock().unwrap().join("\n");
             assert!(log.contains("phase=peer_security_retry action=request_relay reason=receive_closed"));
             assert!(log.contains("phase=peer_security_retry outcome=secured attempt=2"));
+            assert!(log.contains(if v1 { "phase=peer_kx outcome=negotiated mode=v1" }
+                                    else { "phase=peer_kx outcome=negotiated mode=legacy" }));
+            assert!(!log.contains("relay proof") && !log.contains("relay challenge"));
             assert!(!log.contains("test-peer"));
             assert!(!log.contains(&key));
             assert!(!log.contains(&rv_endpoint));

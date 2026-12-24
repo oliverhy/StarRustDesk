@@ -7,15 +7,16 @@ const assert = require('node:assert/strict');
 const ts = require('C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmony/ets/build-tools/ets-loader/node_modules/typescript');
 const base = fs.readFileSync(path.join(__dirname, 'test-touch-center-follow.cjs'), 'utf8');
 const harness = base.slice(0, base.indexOf("test('first movement"));
-const { make, method, context, near, setNow } = new Function('require', '__dirname', harness +
-  '\nreturn {make, method, context, near, setNow: value => {now=value;}};')(require, __dirname);
-Object.assign(context, { VIEWPORT_PAN_SPEED: 1.5, VIEWPORT_PAN_TAP_MAX_MS: 300, TOUCH_MOVE_THRESHOLD: 8,
+const { make, method, context, near, setNow, source } = new Function('require', '__dirname', harness +
+  '\nreturn {make, method, context, near, source, setNow: value => {now=value;}};')(require, __dirname);
+Object.assign(context, { VIEWPORT_PAN_SPEED: 1.5, VIEWPORT_PAN_TAP_MAX_MS: 300,
   PINCH_DISTANCE_THRESHOLD: 10, MULTI_TOUCH_MOVE_THRESHOLD: 8, INPUT_MODE_TOUCH: 1,
   SourceType: { Mouse: 99 }, SourceTool: { MOUSE: 99, TOUCHPAD: 98 } });
-const methods = ['handleViewportPan', 'canTapDuringViewportPan', 'cancelActiveTouchGesture', 'handleDirectTouch',
+const methods = ['handleViewportPan', 'canTapDuringViewportPan', 'cancelActiveTouchGesture', 'handleDirectTouch', 'dispatchDirectTap',
   'handleMultiTouch', 'finishMultiTouchGesture', 'handleRemoteTouch',
   'applyPinchTransform', 'clampHorizontalOffset', 'clampVerticalOffset', 'clampOffsetToLimit'];
-vm.runInContext(ts.transpile('class Extra {' + methods.map(method).join('\n') +
+const directTapConstants = source.split('\n').filter(line=>line.startsWith('const DIRECT_DOUBLE_TAP_')).join('\n');
+vm.runInContext(ts.transpile(directTapConstants + '\nclass Extra {' + methods.map(method).join('\n') +
   '} globalThis.Extra=Extra;'), context);
 function page(overrides={}) {
   const p = make(overrides);
@@ -84,7 +85,9 @@ test('direct touch retains component hit coordinates but uses fixed window drag 
   p.updatePointerFromLocal=(x,y)=>{hit={x,y};return{x:500,y:500};};
   send(p,'handleDirectTouch',0,[[200,200]]);
   send(p,'handleDirectTouch',1,[[209,200]],1020);
-  assert(p.touchMoved);assert(p.leftButtonHeld);near(hit.x,202.25);
+  assert(p.touchTapSlopExceeded);assert(!p.touchMoved);assert(!p.leftButtonHeld);near(hit.x,202.25);
+  send(p,'handleDirectTouch',1,[[212,200]],1040);
+  assert(p.touchMoved);assert(p.leftButtonHeld);near(hit.x,203);
 });
 test('continuous pinch reaches 2x then 4x without oscillation; translated centroid stays anchored',()=>{
   const p=page({zoomScale:1,touchSequenceMaxFingers:2});
@@ -114,7 +117,7 @@ test('new Down immediately after pinch is delivered, residual fingers remain sup
 function panClickPage(overrides={}) {
   const p=page({isPanMode:true,inputMode:1,offsetX:80,offsetY:-25,...overrides});
   const clicks=[];
-  p.sendLeftClick=(x,y)=>clicks.push([x,y]);
+  p.sendLeftClick=(x,y)=>{ clicks.push([x,y]); return true; };
   p.updatePointerFromLocal=(x,y)=>({x:x*1000/p.getDisplayWidth(),y:y*1000/p.getDisplayHeight()});
   return {p,clicks};
 }
@@ -134,6 +137,9 @@ test('direct touch with Move view enabled sends one mapped tap; tiny motion leav
     release(p,217,183,1070,retain);
     release(p,217,183,1071,retain);
     assert.deepEqual(clicks,[[target.x*1000/400,target.y*1000/400]]);
+    send(p,'handleRemoteTouch',0,[[219,184]],1170);
+    release(p,219,184,1220,retain);
+    assert.deepEqual(clicks,[clicks[0],clicks[0]],'same anchor despite zoom, translation and duplicate Up');
   }
 });
 test('drag crosses the touch threshold with full displacement and never clicks, even after returning',()=>{

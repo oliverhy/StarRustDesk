@@ -180,7 +180,8 @@ async function main() {
   // The peer challenge now belongs to the active RemotePage session, not
   // the removed pre-connection home form. It must follow the discovered ID.
   assert.match(page, /let peerId: string = this\.normalizeRemoteId\(request\.draft\.remoteId\)/);
-  assert.match(page, /AppStorage\.setOrCreate<string>\('connectedPeerId', linked \?\? peerId\)/);
+  assert.match(page, /const target = linked \?\? peerId[\s\S]*?if \(!this\.pcPane\) AppStorage\.setOrCreate<string>\('connectedPeerId', target\)/);
+  assert.match(page, /const beforeDial = [\s\S]*?!this\.beforeRemote\(target, ticket\)\) return false\s+AppStorage\.setOrCreate<string>\('connectedPeerId', target\)/);
   assert.match(page, /security, osPassword, request\.lanDiscovery === true/);
   assert.match(page, /if \(!this\.homeTabActive\) this\.stopLanDiscovery\(\)/);
   assert.match(page, /stopLanDiscovery\(\): void \{[^}]*this\.lanDiscovery\.cancel\(\)[^}]*this\.lanPeers = \[\]/);

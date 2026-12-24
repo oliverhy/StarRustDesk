@@ -23,8 +23,15 @@ const between = (start, end) => {
 };
 
 const build = between('  build() {', '  @Builder\n  buildPageHeader()');
-const phone = build.slice(build.indexOf('} else {'));
-assert(phone.indexOf('this.buildConnectionForm()') < phone.indexOf('this.buildSavedConnections()'),
+const desktop = build.indexOf('if (this.pcPane)');
+const wide = build.indexOf('if (this.isWideDeviceLayout())');
+const tablet = build.indexOf('} else if (this.pageWidth >= 820', wide);
+const phoneStart = build.indexOf('} else {', tablet);
+assert(desktop >= 0 && wide > desktop && tablet > wide && phoneStart > tablet);
+assert.match(build.slice(desktop, wide), /this\.pcConnection\(\)\s*\} else \{/);
+assert.match(build.slice(wide, tablet), /this\.buildWideQuickConnect\(\)[\s\S]*this\.buildSavedConnections\(\)/);
+const phone = build.slice(phoneStart);
+assert(phone.includes('this.buildConnectionForm()') && phone.indexOf('this.buildConnectionForm()') < phone.indexOf('this.buildSavedConnections()'),
   'phone layout must place new connection before saved connections');
 
 const form = between('  buildConnectionForm() {', '  @Builder\n  buildUpdateBanner()');

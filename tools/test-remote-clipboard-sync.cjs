@@ -181,6 +181,25 @@ function clipboardApiHarness() {
 }
 
 (async () => {
+  await test('PC observer never subscribes, reads or publishes clipboard in either direction', async () => {
+    napi.pcObserver = true;
+    try {
+      const p = create();
+      assert(!listener && !peerWake);
+      remote = 'peer fixture';
+      copy('local fixture');
+      await poll(p);
+      await p.syncBeforeDesktopPaste(1);
+      assert(!p.receiveClipboardSnapshot());
+      p.clipboardPendingRemoteText = 'pending';
+      p.desktopWindowActive = false; p.clipboardInactiveAt = Date.now();
+      await p.applyRemoteClipboard(sequence, p.clipboardGeneration, 1);
+      p.startClipboardSync();
+      assert(!p.clipboardSyncEnabled && !listener && !peerWake);
+      assert.equal(sent.length + writes.length + wire.length, 0);
+      assert.equal(remote, 'peer fixture');
+    } finally { napi.pcObserver = false; }
+  });
   function pressPaste(p, mask = 1, source = 'native') {
     assert(p.handlePcClipboardPasteKey(25, 0, source, mask));
     assert(p.handlePcClipboardPasteKey(25, 1, source, 0));

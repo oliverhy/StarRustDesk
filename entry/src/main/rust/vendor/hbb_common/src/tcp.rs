@@ -1,5 +1,10 @@
 use crate::{bail, bytes_codec::BytesCodec, config::Socks5Server, proxy::Proxy, ResultType};
 use anyhow::Context as AnyhowCtx;
+use blake2::{
+    digest::{consts::U32, FixedOutput, KeyInit, Update},
+    Blake2bMac,
+};
+use zeroize::Zeroize;
 use bytes::{BufMut, Bytes, BytesMut};
 use futures::{SinkExt, StreamExt};
 use protobuf::Message;
@@ -24,8 +29,22 @@ use tokio_util::codec::Framed;
 pub trait TcpStreamTrait: AsyncRead + AsyncWrite + Unpin {}
 pub struct DynTcpStream(pub Box<dyn TcpStreamTrait + Send + Sync>);
 
-#[derive(Clone)]
-pub struct Encrypt(pub Key, pub u64, pub u64);
+pub struct Encrypt {
+    tx: Key,
+    // Only legacy peers (and the separate ID-server channel) use one key.
+    rx: Option<Key>,
+    sent: u64,
+    received: u64,
+}
+
+impl Drop for Encrypt {
+    fn drop(&mut self) {
+        self.tx.0.zeroize();
+        if let Some(rx) = &mut self.rx {
+            rx.0.zeroize();
+        }
+    }
+}
 
 pub struct FramedStream(
     pub Framed<DynTcpStream, BytesCodec>,
@@ -184,7 +203,7 @@ impl FramedStream {
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
         let mut msg = msg;
         if let Some(key) = self.2.as_mut() {
-            msg = key.enc(&msg);
+            msg = key.enc(&msg)?;
         }
         self.send_bytes(bytes::Bytes::from(msg)).await?;
         Ok(())
@@ -321,17 +340,56 @@ impl<R: AsyncRead + AsyncWrite + Unpin> TcpStreamTrait for R {}
 
 impl Encrypt {
     pub fn new(key: Key) -> Self {
-        Self(key, 0, 0)
+        Self { tx: key, rx: None, sent: 0, received: 0 }
+    }
+
+    /// RustDesk KX v1: the controller sent the sealed root (initiator).
+    /// The signed offer, including a future peer's larger maximum, is bound
+    /// separately from our selected version. Never install the root as a
+    /// legacy key on this path.
+    pub fn initiator_v1(
+        mut root: Key,
+        initiator: &[u8],
+        responder: &[u8; box_::PUBLICKEYBYTES],
+        advertised: u32,
+    ) -> ResultType<Self> {
+        let pair = (|| -> ResultType<Self> {
+            if advertised == 0 || initiator.len() != box_::PUBLICKEYBYTES {
+                bail!("invalid peer key exchange parameters");
+            }
+            let derive = |direction: u8| -> ResultType<Key> {
+                let mut mac = Blake2bMac::<U32>::new_from_slice(&root.0)
+                    .map_err(|_| anyhow::anyhow!("key derivation failed"))?;
+                mac.update(b"rdkx-spl");
+                mac.update(&[direction]);
+                mac.update(&advertised.to_le_bytes());
+                mac.update(&1u32.to_le_bytes());
+                mac.update(initiator);
+                mac.update(responder);
+                let mut bytes = mac.finalize_fixed();
+                let result = Key(bytes.into());
+                bytes.as_mut_slice().zeroize();
+                Ok(result)
+            };
+            let mut encrypted = Self::new(derive(1)?);
+            encrypted.rx = Some(derive(2)?);
+            Ok(encrypted)
+        })();
+        root.0.zeroize();
+        pair
     }
 
     pub fn dec(&mut self, bytes: &mut BytesMut) -> Result<(), Error> {
-        if bytes.len() <= 1 {
+        // Empty transport keepalives do not consume a message nonce.
+        if bytes.is_empty() || (self.rx.is_none() && bytes.len() == 1) {
             return Ok(());
         }
-        self.2 += 1;
-        let nonce = FramedStream::get_nonce(self.2);
-        match secretbox::open(bytes, &nonce, &self.0) {
+        let next = self.received.checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "receive sequence exhausted"))?;
+        let nonce = FramedStream::get_nonce(next);
+        match secretbox::open(bytes, &nonce, self.rx.as_ref().unwrap_or(&self.tx)) {
             Ok(res) => {
+                self.received = next;
                 bytes.clear();
                 bytes.put_slice(&res);
                 Ok(())
@@ -340,10 +398,15 @@ impl Encrypt {
         }
     }
 
-    pub fn enc(&mut self, data: &[u8]) -> Vec<u8> {
-        self.1 += 1;
-        let nonce = FramedStream::get_nonce(self.1);
-        secretbox::seal(&data, &nonce, &self.0)
+    pub fn enc(&mut self, data: &[u8]) -> Result<Vec<u8>, Error> {
+        let next = self.sent.checked_add(1)
+            .ok_or_else(|| Error::new(ErrorKind::InvalidData, "send sequence exhausted"))?;
+        let sealed = secretbox::seal(data, &FramedStream::get_nonce(next), &self.tx);
+        if sealed.is_empty() {
+            return Err(Error::new(ErrorKind::Other, "encryption failed"));
+        }
+        self.sent = next;
+        Ok(sealed)
     }
 
     pub fn decode(

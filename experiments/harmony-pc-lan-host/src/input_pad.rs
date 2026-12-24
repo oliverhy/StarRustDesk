@@ -21,10 +21,14 @@ const WHEEL: i32 = 4;
 const KEY_DOWN: i32 = 5;
 const KEY_UP: i32 = 6;
 const RELEASE: i32 = 7;
+// Only these two dedicated system actions, never an injected Ctrl/Alt/Meta key.
+const CLIP: i32 = 8;
+const COPY: i32 = 68;
+const PASTE: i32 = 69;
 const CAP: usize = 128;
 
 #[derive(Clone, Copy)]
-struct Dispatch(i32, i32, i32, i32);
+struct Dispatch(i32, i32, i32, i32, Option<(u64, std::time::Instant)>);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Rect {
@@ -96,6 +100,8 @@ struct Pad {
     keys: u128,
     // Keypad aliases share native digit slots, but only their own releases.
     keypad_keys: u128,
+    physical_ctrl: u8,
+    clip_held: u8,
     scope: Scope,
     sink: Option<Sink>,
     queue: VecDeque<Dispatch>,
@@ -206,7 +212,10 @@ impl InputPad {
         p.snapshot.stop_reason = reason;
         self.changed.send_replace(false);
     }
-    pub(crate) fn pump(&self) {
+    #[cfg(test)]
+    pub(crate) fn pump(&self) { self.pump_authorized(|| None); }
+
+    pub(crate) fn pump_authorized(&self, clip: impl Fn() -> Option<(u64, bool)>) {
         let Ok(mut p) = self.pad.lock() else {
             return;
         };
@@ -214,9 +223,26 @@ impl InputPad {
             return;
         };
         for _ in 0..32 {
-            let Some(Dispatch(kind, value, x, y)) = p.queue.pop_front() else {
+            let Some(dispatch @ Dispatch(kind, value, x, y, guard)) = p.queue.pop_front() else {
                 break;
             };
+            if kind == CLIP {
+                let (Some((expected, queued)), Some((revision, ready))) = (guard, clip()) else { continue };
+                if queued.elapsed() >= std::time::Duration::from_millis(300) { continue; }
+                if value == PASTE {
+                    if revision == 0 || expected != revision { continue; }
+                    if !ready {
+                        // A short barrier, never an async replay after a revoke.
+                        p.queue.push_front(dispatch);
+                        return;
+                    }
+                }
+                if !sink(KEY_DOWN, value, x, y) || !sink(KEY_UP, value, x, y) {
+                    self.disable_locked(&mut p, 56);
+                    break;
+                }
+                continue;
+            }
             if !sink(kind, value, x, y) {
                 self.disable_locked(&mut p, 56);
                 break;
@@ -234,9 +260,12 @@ impl InputPad {
             }
         }
     }
-    pub(crate) fn key(&self, event: KeyEvent) {
+    #[cfg(test)]
+    pub(crate) fn key(&self, event: KeyEvent) { self.authorized_key(event, None); }
+
+    pub(crate) fn authorized_key(&self, event: KeyEvent, clipboard: Option<u64>) {
         if let Ok(mut p) = self.pad.lock() {
-            p.key(event);
+            if !p.clipboard_key(&event, clipboard) { p.key(event); }
             if p.overflow {
                 self.disable_locked(&mut p, 57);
             }
@@ -249,7 +278,7 @@ impl Pad {
         if self.sink.is_none() || self.overflow {
             return;
         }
-        let frame = Dispatch(kind, value, self.snapshot.x, self.snapshot.y);
+        let frame = Dispatch(kind, value, self.snapshot.x, self.snapshot.y, None);
         if kind == MOVE && self.queue.back().is_some_and(|entry| entry.0 == MOVE) {
             *self.queue.back_mut().unwrap() = frame;
             return;
@@ -279,6 +308,9 @@ impl Pad {
         self.snapshot.up = self.snapshot.up.saturating_add(buttons);
         self.keys = 0;
         self.keypad_keys = 0;
+        self.physical_ctrl = 0;
+        self.clip_held = 0;
+        self.queue.retain(|event| event.0 != CLIP);
         self.snapshot.keys = 0;
         self.snapshot.buttons = 0;
     }
@@ -349,6 +381,54 @@ impl Pad {
             }
             _ => {}
         }
+    }
+
+    fn clipboard_key(&mut self, e: &KeyEvent, clipboard: Option<u64>) -> bool {
+        if self.scope != Scope::Desktop || self.rect.is_none() || self.snapshot.visible_pointer == 0 {
+            return false;
+        }
+        let mapped = matches!(e.mode.enum_value(), Ok(KeyboardMode::Map | KeyboardMode::Translate));
+        let modifier = match e.union.as_ref() {
+            Some(key_event::Union::ControlKey(k)) => match k.enum_value() {
+                Ok(ControlKey::Control) => 1, Ok(ControlKey::RControl) => 2, _ => 0,
+            },
+            Some(key_event::Union::Chr(29)) if mapped => 1,
+            Some(key_event::Union::Chr(97 | 0xe01d)) if mapped => 2,
+            _ => 0,
+        };
+        if modifier != 0 {
+            if e.down && !e.press { self.physical_ctrl |= modifier; }
+            else { self.physical_ctrl &= !modifier; }
+            return true;
+        }
+        let ctrl = self.physical_ctrl != 0 || e.modifiers.iter().any(|k|
+            matches!(k.enum_value(), Ok(ControlKey::Control | ControlKey::RControl)));
+        let action = match e.union.as_ref() {
+            Some(key_event::Union::Chr(67 | 99)) if e.mode.enum_value() == Ok(KeyboardMode::Legacy) => COPY,
+            Some(key_event::Union::Chr(86 | 118)) if e.mode.enum_value() == Ok(KeyboardMode::Legacy) => PASTE,
+            Some(key_event::Union::Chr(46)) if mapped => COPY,
+            Some(key_event::Union::Chr(47)) if mapped => PASTE,
+            _ => return ctrl && (e.down || e.press),
+        };
+        let bit = if action == COPY { 1 } else { 2 };
+        if !e.down && !e.press {
+            self.clip_held &= !bit;
+            return false; // Always allow releases of any plain letter already down.
+        }
+        if !ctrl { return false; }
+        let Some(revision) = clipboard else { return true; };
+        if self.clip_held & bit != 0 || self.keys != 0 || self.keypad_keys != 0 ||
+            self.snapshot.buttons != 0 || e.modifiers.iter().any(|k| !matches!(k.enum_value(),
+                Ok(ControlKey::Control | ControlKey::RControl | ControlKey::NumLock |
+                   ControlKey::CapsLock | ControlKey::Scroll))) { return true; }
+        if !e.press { self.clip_held |= bit; }
+        if self.queue.len() >= CAP {
+            self.overflow = true;
+        } else {
+            self.queue.push_back(Dispatch(CLIP, action, self.snapshot.x, self.snapshot.y,
+                Some((revision, std::time::Instant::now()))));
+        }
+        true
     }
 
     fn key(&mut self, e: KeyEvent) {
@@ -612,6 +692,57 @@ mod tests {
             right: 1280,
             bottom: 852,
         }
+    }
+
+    #[test]
+    fn copy_and_paste_only_for_the_current_granted_desktop_text() {
+        static ACTIONS: Mutex<Vec<(i32, i32)>> = Mutex::new(Vec::new());
+        extern "C" fn check(kind: i32, value: i32, _: i32, _: i32) -> bool {
+            if kind == KEY_DOWN || kind == KEY_UP { ACTIONS.lock().unwrap().push((kind,value)); }
+            true
+        }
+        let p = InputPad::default();
+        assert!(p.enable_mode(screen(), Some(check), Scope::Desktop, || true));
+        p.mouse(mouse(0,220,150));
+        let key = |n, down| {
+            let mut e = KeyEvent { down, ..Default::default() };
+            e.set_chr(n);
+            e.modifiers.push(ControlKey::Control.into());
+            e
+        };
+        p.authorized_key(key(67,true),None);
+        let mut extra = key(67,true);
+        extra.modifiers.push(ControlKey::Alt.into());
+        p.authorized_key(extra,Some(0));
+        p.authorized_key(key(83,true),Some(0));
+        p.authorized_key(key(86,true),Some(0));
+        p.authorized_key(key(86,false),Some(0));
+        p.pump_authorized(|| Some((0,true)));
+        assert!(ACTIONS.lock().unwrap().is_empty());
+        for _ in 0..2 { p.authorized_key(key(67,true),Some(0)); }
+        p.authorized_key(key(67,false),Some(0));
+        p.pump_authorized(|| Some((0,false)));
+        assert_eq!(std::mem::take(&mut *ACTIONS.lock().unwrap()), vec![(KEY_DOWN,COPY),(KEY_UP,COPY)]);
+        let mapped = |n,down| {
+            let mut e = KeyEvent { down, mode: KeyboardMode::Map.into(), ..Default::default() };
+            e.set_chr(n);
+            e
+        };
+        for (n,down) in [(29,true),(47,true),(47,false),(29,false)] {
+            p.authorized_key(mapped(n,down),Some(1));
+        }
+        p.pump_authorized(|| Some((1,false)));
+        assert!(ACTIONS.lock().unwrap().is_empty());
+        p.pump_authorized(|| Some((1,true)));
+        assert_eq!(std::mem::take(&mut *ACTIONS.lock().unwrap()), vec![(KEY_DOWN,PASTE),(KEY_UP,PASTE)]);
+        for now in [None, Some((3,true)),Some((2,false))] {
+            p.authorized_key(key(86,true),Some(2));
+            p.authorized_key(key(86,false),Some(2));
+            p.pump_authorized(|| now);
+        }
+        p.disable(54);
+        p.pump_authorized(|| Some((2,true)));
+        assert!(ACTIONS.lock().unwrap().is_empty());
     }
 
     #[test]

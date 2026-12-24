@@ -16,6 +16,13 @@ int rust_connect(const char* peer_id, const char* password,
                  int allow_insecure_fallback, int file_only,
                  int lock_after_disconnect, int privacy_mode, const char* os_password,
                  int transport_policy);
+#ifdef SESAME_PC_OBSERVER
+bool rust_pc_valid_target(const char* peer_id);
+int rust_connect_observer(const char* peer_id, const char* password, const char* rendezvous_server,
+                 const char* relay_server, const char* server_key, const char* client_hwid,
+                 const char* client_id, int force_relay, int insecure_reason, int transport_policy,
+                 int credential_kind, const char* credential_value);
+#endif
 int rust_connect_with_address_book(const char* peer_id, const char* rendezvous_server,
                  const char* relay_server, const char* server_key, const char* client_hwid,
                  const char* client_id, int force_relay, int transport_policy,

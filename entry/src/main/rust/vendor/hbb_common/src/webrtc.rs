@@ -118,6 +118,11 @@ impl WebRTCStream {
     }
 
     #[inline]
+    pub async fn remote_dtls_fingerprint(&self) -> ResultType<String> {
+        Self::get_key_for_peer(&self.pc, false).await
+    }
+
+    #[inline]
     fn get_key_for_sdp_json(sdp_json: &str) -> ResultType<String> {
         if sdp_json.is_empty() {
             return Ok("".to_string());

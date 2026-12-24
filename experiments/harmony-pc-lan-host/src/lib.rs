@@ -35,10 +35,13 @@ use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, Zeroizing};
 
 mod avc;
+mod delivery;
 mod bridge;
 mod fixed;
+mod exchange;
 mod input_pad;
 mod lab_broker;
+mod media;
 pub mod lan;
 mod routes;
 mod udp_host;
@@ -47,9 +50,18 @@ mod udp_host;
 // key material or user input through the diagnostic ABI.
 #[derive(Default)]
 struct Progress {
+    automatic: std::sync::atomic::AtomicBool,
+    admission: AtomicI32,
+    trusted_until: std::sync::OnceLock<fixed::TrustDeadline>,
+    manual_offer: std::sync::atomic::AtomicBool,
+    accepted: hbb_common::tokio::sync::Notify,
     stage: AtomicI32,
     route: AtomicI32,
+    relay_history: AtomicI32,
+    last_relay_offer: AtomicI32,
+    delivery: delivery::Stats,
     trust: AtomicI32,
+    peer_tail: AtomicI32,
 }
 
 // Only categorical results, and only after the permanent password has passed.
@@ -61,11 +73,18 @@ enum TrustCheck {
     Missing = 3,
     Mismatch = 4,
     Verified = 5,
+    InvalidPeer = 6,
+    Full = 7,
 }
 
 impl Progress {
     fn mark(&self, stage: i32) {
         self.stage.fetch_max(stage, Ordering::Relaxed);
+    }
+    // Only path selection can return to waiting. Never rewind a handshake
+    // or a terminal policy/registration failure.
+    fn route_idle(&self) {
+        let _ = self.stage.compare_exchange(18, 17, Ordering::Relaxed, Ordering::Relaxed);
     }
     fn get(&self) -> i32 {
         self.stage.load(Ordering::Relaxed)
@@ -78,6 +97,8 @@ impl Progress {
 const KX_V1: u32 = 1;
 const ID_PK_KX_FIELD: u32 = 4;
 const PUBLIC_KEY_KX_FIELD: u32 = 3;
+// The protocol peer is the application, not the internal helper crate.
+const HOST_VERSION: &str = env!("SESAME_HOST_VERSION");
 const CONTROL_CAP: usize = 16 * 1024;
 const VIDEO_CAP: usize = 2 * 1024 * 1024;
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -105,10 +126,14 @@ impl Liveness {
             ..Default::default()
         })
     }
-    fn reply(&mut self, delay: &TestDelay) {
-        if !delay.from_client && self.pending.is_some_and(|(stamp, _)| stamp == delay.time) {
-            self.pending = None;
+    fn reply(&mut self, delay: &TestDelay) -> Option<Duration> {
+        let (stamp, sent) = self.pending?;
+        let elapsed = sent.elapsed();
+        if delay.from_client || stamp != delay.time || elapsed >= LIVENESS_MAX {
+            return None;
         }
+        self.pending = None;
+        Some(elapsed)
     }
     fn expired(&self, now: Instant) -> bool {
         self.pending
@@ -153,6 +178,11 @@ impl PairingCode {
         // Short code is limited to a single attempt over the pinned, encrypted
         // LAN session; the local operator must still separately grant capture.
         Self(format!("{:06}", OsRng.gen_range(0..1_000_000_u32)))
+    }
+
+    fn temporary(len: usize) -> Option<Self> {
+        matches!(len, 6 | 8 | 10).then(|| Self((0..len)
+            .map(|_| char::from(OsRng.gen_range(b'0'..=b'9'))).collect()))
     }
 
     pub fn for_local_display(&self) -> &str {
@@ -265,12 +295,13 @@ impl<S: TcpStreamTrait> Channel<S> {
         &mut self,
         host_id: &str,
         fixed: bool,
+        files: bool,
     ) -> ResultType<hbb_common::message_proto::LoginRequest> {
         let Some(message::Union::LoginRequest(login)) = self.read().await?.union else {
             bail!("expected encrypted login request");
         };
         ensure!(
-            login.union.is_none()
+            (login.union.is_none() || (files && login.has_file_transfer()))
                 && !login.os_login.is_some()
                 && (login.trusted_device_v2_token.is_empty()
                     || (fixed
@@ -302,12 +333,27 @@ fn exact_kx_v1(key: &PublicKey) -> bool {
         && versions.next().is_none()
 }
 
-/// Successful login proof, not yet authorized to view or control.
+#[derive(Default, PartialEq, Eq, Copy, Clone, Debug)]
+enum Admission {
+    #[default]
+    Confirm,
+    Click,
+    AcceptedClick,
+    Password,
+    TrustedControl,
+}
+
+/// A request awaiting local authorization. No access before consent.
 /// Intentionally exposes neither the transport nor a method that reads input.
 pub struct Pending<S> {
     channel: Channel<S>,
     until: Instant,
+    duration: Option<Duration>,
+    admission: Admission,
+    peer_channels: u8,
+    files: bool,
     trusted: bool,
+    view_only: bool,
     standby: Option<fixed::TrustDeadline>,
     enrollment: Option<fixed::Enrollment>,
 }
@@ -412,25 +458,79 @@ async fn authenticate_host<S: TcpStreamTrait>(
             Some(p) => p.account.expected(&challenge.challenge),
             None => Zeroizing::new(proof(code.for_local_display(), &challenge)),
         };
+        let temporary = profile.as_ref().filter(|p| !p.trusted_only)
+            .and_then(|p| p.temporary.as_ref())
+            .map(|otp| Zeroizing::new(proof(otp.for_local_display(), &challenge)));
         let mut hash = Message::new();
         hash.set_hash(challenge);
         channel.send(hash, CONTROL_CAP).await?;
         progress.mark(21);
-        let mut login = channel.read_login(host_id, profile.is_some()).await?;
-        // Some official client builds send an empty request before opening the password UI.
-        // Allow one empty opener, then exactly one credential attempt on this session.
-        if login.password.is_empty() {
+        let automatic = progress.automatic.load(Ordering::Relaxed);
+        let attended = profile.as_ref().filter(|p| automatic && !p.trusted_only);
+        // A trusted exception never makes a different controller eligible for
+        // password-only admission, even if the last token expired while listening.
+        let trusted_policy = attended.is_some_and(|p| p.account.trusted_policy());
+        let mut login = channel.read_login(host_id, profile.is_some(), attended.is_some()).await?;
+        let files = login.has_file_transfer();
+        // A password prompt can cause the client to resend LoginRequest with
+        // only a subset of its options. Omission must never expand the grant.
+        let first_view_only = media::view_only(&login.option);
+        let first_channels = media::remote_mask(media::TEXT | media::AUDIO, &login.option);
+        ensure!(!files || !first_view_only, "file session conflicts with view-only mode");
+        let mode = attended.map(|p| p.account.mode()).unwrap_or_default();
+        let mut duration = attended.map_or(Some(ATTENDED_SESSION), |p| p.account.duration());
+        let mut admission = Admission::Confirm;
+        // Only the foreground PC home exposes manual acceptance. A password
+        // failure, the LAN demo and a minimized lease never offer this path.
+        if mode == fixed::Approval::Click {
+            ensure!(fixed::valid_peer(&login.my_id), "invalid caller");
+            channel.login_notice("No Password Access").await?;
+            admission = Admission::Click;
+        } else if login.password.is_empty() {
             channel.login_notice("Empty Password").await?;
-            login = channel.read_login(host_id, profile.is_some()).await?;
+            if mode == fixed::Approval::Either && fixed::valid_peer(&login.my_id) {
+                progress.peer_tail.store(fixed::display_peer(&login.my_id) as i32, Ordering::Relaxed);
+                progress.manual_offer.store(true, Ordering::Release);
+                let second = select! {
+                    biased;
+                    // A submitted credential takes precedence. Never turn a
+                    // wrong password into a password-free login.
+                    input = channel.read_login(host_id, true, files) => Some(input),
+                    _ = progress.accepted.notified() => None,
+                };
+                progress.manual_offer.store(false, Ordering::Release);
+                if let Some(second) = second {
+                    let second = second?;
+                    ensure!(second.my_id == login.my_id && second.has_file_transfer() == login.has_file_transfer(),
+                        "caller changed during approval");
+                    login = second;
+                } else {
+                    admission = Admission::AcceptedClick;
+                    channel.login_notice("No Password Access").await?;
+                }
+            } else {
+                let second = channel.read_login(host_id, profile.is_some(), files).await?;
+                ensure!(second.has_file_transfer() == files, "session type changed");
+                // The encrypted password retry belongs to the same controller.
+                // Do not transfer a proof to another ID or another server suffix.
+                ensure!(login.my_id.is_empty() || login.my_id == second.my_id,
+                    "caller changed during password prompt");
+                login = second;
+            }
         }
-        if !bool::from(login.password.as_ref().ct_eq(expected.as_slice())) {
+        let manual = matches!(admission, Admission::Click | Admission::AcceptedClick);
+        let primary_ok = !manual && bool::from(login.password.as_ref().ct_eq(expected.as_slice()))
+            && profile.as_ref().is_none_or(|p| p.account.permanent());
+        let temporary_ok = temporary.as_ref().is_some_and(|value|
+            bool::from(login.password.as_ref().ct_eq(value.as_slice())));
+        if !manual && !primary_ok && !temporary_ok {
             progress.mark(22);
             if profile.is_some() {
                 channel.login_notice("Wrong Password").await?;
             }
             bail!("invalid code");
         }
-        if !login
+        if !files && !login
             .option
             .supported_decoding
             .as_ref()
@@ -442,18 +542,29 @@ async fn authenticate_host<S: TcpStreamTrait>(
                 .await?;
             bail!("H.264 not advertised");
         }
+        let view_only = first_view_only || media::view_only(&login.option);
+        ensure!(!files || !view_only, "file session conflicts with view-only mode");
         let mut trusted = false;
         let mut standby = None;
         let mut enrollment = None;
-        if let Some(fixed::LoginProfile { account, controller: ip, trusted_only }) = profile {
-            let supports = login.trusted_device_v2_supported && fixed::valid_peer(&login.my_id);
-            let check = if !supports {
+        // A temporary proof admits only an attended request. It can never
+        // enroll, unlock standby, or stand in for the separate 2FA challenge.
+        progress.peer_tail.store(fixed::display_peer(&login.my_id) as i32, Ordering::Relaxed);
+        if let Some(fixed::LoginProfile { account, controller: ip, trusted_only, .. }) = profile.filter(|_| primary_ok) {
+            let slot = account.matched(&login.trusted_device_v2_token, &login.my_id, ip);
+            let valid_id = fixed::valid_trusted_peer(&login.my_id);
+            let supports = login.trusted_device_v2_supported && valid_id;
+            let check = if !login.trusted_device_v2_supported {
                 TrustCheck::Unsupported
+            } else if !valid_id {
+                TrustCheck::InvalidPeer
             } else if !account.enrolled() {
                 TrustCheck::NotEnrolled
+            } else if slot.is_none() && !account.has_space() && !trusted_only && !files {
+                TrustCheck::Full
             } else if login.trusted_device_v2_token.is_empty() {
                 TrustCheck::Missing
-            } else if account.trusts(&login.trusted_device_v2_token, &login.my_id, ip) {
+            } else if slot.is_some() {
                 TrustCheck::Verified
             } else {
                 TrustCheck::Mismatch
@@ -462,17 +573,22 @@ async fn authenticate_host<S: TcpStreamTrait>(
             trusted = check == TrustCheck::Verified;
             login.trusted_device_v2_token.clear();
             // Background mode never offers pairing or replacement of an existing trust.
-            if trusted_only && !trusted {
+            let auto_control = (trusted_only || automatic) && !files && trusted && account.trusted_control();
+            if trusted_only && !auto_control {
                 progress.mark(65);
                 channel.login_notice("Connection not allowed").await?;
                 bail!("trusted controller required");
             }
-            if trusted_only {
-                standby = Some(account.trust_deadline().context("trust expired")?);
+            if auto_control {
+                admission = Admission::TrustedControl;
+                // Only explicitly armed background sessions have no attended timer.
+                if trusted_only { duration = None; }
+                standby = Some(account.trust_deadline(slot.context("missing trust")?).context("trust expired")?);
             }
             if !trusted {
                 let mut res = LoginResponse::new();
                 res.set_error("2FA Required".to_owned());
+                let supports = supports && !files && account.has_space();
                 res.enable_trusted_devices = supports;
                 res.trusted_device_v2_supported = supports;
                 let mut msg = Message::new();
@@ -502,11 +618,19 @@ async fn authenticate_host<S: TcpStreamTrait>(
                 }
             }
         }
+        if !trusted_policy && !manual && enrollment.is_none() && matches!(mode, fixed::Approval::Password | fixed::Approval::Either) {
+            admission = Admission::Password;
+        }
         drop(code);
         Ok(Pending {
+            admission,
+            duration,
+            files,
+            peer_channels: first_channels & media::remote_mask(media::TEXT | media::AUDIO, &login.option),
             channel,
             until: Instant::now() + APPROVAL_TIMEOUT,
             trusted,
+            view_only,
             standby,
             enrollment,
         })
@@ -522,7 +646,7 @@ async fn authenticate_host<S: TcpStreamTrait>(
 /// capture grant. No automatic trust. The system callback must stop/drop this on revocation.
 struct Viewing<S> {
     channel: Channel<S>,
-    until: Instant,
+    until: Option<Instant>,
     standby: Option<fixed::TrustDeadline>,
     needs_keyframe: bool,
 }
@@ -551,7 +675,7 @@ impl<S: TcpStreamTrait> Pending<S> {
         video: mpsc::Receiver<AccessUnit>,
         revoked: oneshot::Receiver<()>,
     ) -> ResultType<()> {
-        self.serve_counted(width, height, video, revoked, None, None)
+        self.serve_counted(width, height, video, revoked, None, None, None)
             .await
     }
 
@@ -561,19 +685,29 @@ impl<S: TcpStreamTrait> Pending<S> {
         height: i32,
         mut video: mpsc::Receiver<AccessUnit>,
         mut revoked: oneshot::Receiver<()>,
-        sent: Option<&AtomicU64>,
+        progress: Option<&Progress>,
         pad: Option<&input_pad::InputPad>,
+        channels: Option<&media::Channels>,
     ) -> ResultType<()> {
         select! {
             biased;
             _ = &mut revoked => Ok(()),
             result = async move {
+                let view_only = self.view_only;
+                let channels = channels.filter(|_| !view_only && self.standby.is_none());
+                let mut remote = self.peer_channels;
+                let mut announced = 0;
                 let mut viewing = self.approve_primary_capture(width, height).await?;
-                timeout(viewing.until.saturating_duration_since(Instant::now()), async {
-                    let mut input_permission = pad.map(input_pad::InputPad::subscribe);
-                    let mut heartbeat = interval(LIVENESS_PROBE);
-                    heartbeat.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                if let Some(c) = channels {
+                    c.peer(remote);
+                    viewing.channel.wire.codec_mut().set_max_packet_length(media::MEDIA_CAP);
+                }
+                within_session(viewing.until, async {
+                    let mut input_permission = pad.filter(|_| !view_only).map(input_pad::InputPad::subscribe);
+                    let mut next_probe = Instant::now();
                     let mut liveness = Liveness::default();
+                    let local = Progress::default();
+                    let mut flow = delivery::Flow::new(progress.unwrap_or(&local), pad.is_some());
                     for permission in [
                         Permission::Keyboard, Permission::Clipboard, Permission::Audio,
                         Permission::File, Permission::Restart, Permission::Recording,
@@ -583,35 +717,86 @@ impl<S: TcpStreamTrait> Pending<S> {
                     }
                     loop {
                         viewing.ensure_live()?;
+                        let now = Instant::now();
+                        if liveness.expired(now) {
+                            flow.fail(delivery::LOST_ECHO);
+                            if let Some(pad) = pad { pad.disable(59); }
+                            bail!("encrypted transport liveness timed out");
+                        }
+                        let media_ready = flow.ready();
+                        let wakeup = match liveness.pending {
+                            Some((_, start)) => start + LIVENESS_MAX,
+                            None if !media_ready => now,
+                            None => next_probe,
+                        };
                         select! {
                             // Fair selection: incoming messages and captured frames cannot starve
                             // one another. Incoming messages cannot grant capture or input.
                             // The pad queues accepted input for the locally gated UI pump.
-                            frame = video.recv() => {
+                            frame = video.recv(), if media_ready => {
                                 let Some(frame) = frame else { return Ok(()); };
                                 if pad.is_some_and(input_pad::InputPad::blackholed) { continue; }
-                                viewing.send_h264(frame.annex_b, frame.key, frame.pts_ms).await?;
-                                if let Some(sent) = sent { sent.fetch_add(1, Ordering::Relaxed); }
+                                let bytes = frame.annex_b.len();
+                                viewing.send_h264(frame.annex_b, frame.key, frame.pts_ms).await
+                                    .inspect_err(|_| flow.fail(delivery::VIDEO_FAILED))?;
+                                flow.frame(bytes);
                             }
                             enabled = input_permission_changed(&mut input_permission) => {
+                                if let Some(c) = channels { c.keyboard(enabled); }
                                 viewing.permission(Permission::Keyboard, enabled).await?;
                             }
-                            _ = heartbeat.tick(), if pad.is_some() => {
+                            Some(c) = async {
+                                let c = channels?;
+                                c.wake.notified().await;
+                                Some(c)
+                            }, if channels.is_some() => {
+                                viewing.ensure_live()?;
+                                if pad.is_some_and(input_pad::InputPad::blackholed) { continue; }
+                                let bits = c.mask();
+                                if (announced ^ bits) & media::TEXT != 0 {
+                                    viewing.permission(Permission::Clipboard, bits & media::TEXT != 0).await?;
+                                }
+                                if (announced ^ bits) & media::AUDIO != 0 {
+                                    let on = bits & media::AUDIO != 0;
+                                    viewing.permission(Permission::Audio, on).await?;
+                                    if on { viewing.channel.send(media::format(), CONTROL_CAP).await?; }
+                                }
+                                announced = bits;
+                                if let Some((kind, msg)) = c.pop() {
+                                    // Discard stale playback samples while the first echo or
+                                    // a backed-up video window is outstanding. Never delay revocation.
+                                    if kind == media::AUDIO && !media_ready { continue; }
+                                    if kind & c.mask() & announced != 0 && (kind != media::TEXT ||
+                                        pad.is_some_and(|p| p.snapshot().enabled != 0)) {
+                                        viewing.channel.send(msg, media::MEDIA_CAP).await?;
+                                    }
+                                }
+                            }
+                            _ = hbb_common::tokio::time::sleep_until(wakeup), if pad.is_some() => {
                                 let now = Instant::now();
                                 if liveness.expired(now) {
+                                    flow.fail(delivery::LOST_ECHO);
                                     if let Some(pad) = pad { pad.disable(59); }
                                     bail!("encrypted transport liveness timed out");
                                 }
                                 if let Some(pulse) = liveness.probe(now) {
+                                    next_probe = now + LIVENESS_PROBE;
+                                    flow.probe();
                                     if !pad.is_some_and(input_pad::InputPad::blackholed) {
                                         let mut msg = Message::new();
                                         msg.set_test_delay(pulse);
-                                        viewing.channel.send(msg, CONTROL_CAP).await?;
+                                        viewing.channel.send(msg, CONTROL_CAP).await
+                                            .inspect_err(|_| flow.fail(delivery::PROBE_FAILED))?;
                                     }
                                 }
                             }
                             input = viewing.channel.read() => {
-                                let input = input?;
+                                let input = input.inspect_err(|_| flow.fail(delivery::READ_FAILED))?;
+                                if liveness.expired(Instant::now()) {
+                                    flow.fail(delivery::LOST_ECHO);
+                                    if let Some(pad) = pad { pad.disable(59); }
+                                    bail!("encrypted transport liveness timed out");
+                                }
                                 viewing.ensure_live()?;
                                 if pad.is_some_and(input_pad::InputPad::blackholed) { continue; }
                                 match input.union {
@@ -620,13 +805,32 @@ impl<S: TcpStreamTrait> Pending<S> {
                                         msg.set_test_delay(delay);
                                         viewing.channel.send(msg, CONTROL_CAP).await?;
                                     }
-                                    Some(message::Union::TestDelay(delay)) => liveness.reply(&delay),
+                                    Some(message::Union::TestDelay(delay)) => {
+                                        if let Some(rtt) = liveness.reply(&delay) { flow.echo(rtt); }
+                                    }
                                     Some(message::Union::Misc(m)) if m.has_close_reason() => return Ok(()),
-                                    Some(message::Union::MouseEvent(e)) => {
+                                    Some(message::Union::Misc(m)) if m.has_option() => {
+                                        if let Some(c) = channels {
+                                            remote = media::remote_mask(remote, m.option());
+                                            c.peer(remote);
+                                        }
+                                    }
+                                    Some(message::Union::Clipboard(clip)) if announced & media::TEXT != 0 => {
+                                        if let Some(c) = channels { c.receive(clip); }
+                                    }
+                                    Some(message::Union::MultiClipboards(list)) if announced & media::TEXT != 0 => {
+                                        if let Some(c) = channels {
+                                            c.receive_list(list.clipboards);
+                                        }
+                                    }
+                                    Some(message::Union::MouseEvent(e)) if !view_only => {
                                         if let Some(pad) = pad { pad.mouse(e); }
                                     }
-                                    Some(message::Union::KeyEvent(e)) => {
-                                        if let Some(pad) = pad { pad.key(e); }
+                                    Some(message::Union::KeyEvent(e)) if !view_only => {
+                                        if let Some(pad) = pad {
+                                            let text = channels.and_then(media::Channels::clipboard_state);
+                                            pad.authorized_key(e, text.map(|(revision, _)| revision));
+                                        }
                                     }
                                     _ => {}
                                 }
@@ -639,7 +843,7 @@ impl<S: TcpStreamTrait> Pending<S> {
     }
 
     async fn approve_primary_capture(mut self, width: i32, height: i32) -> ResultType<Viewing<S>> {
-        ensure!(Instant::now() < self.until, "approval expired");
+        ensure!(!self.files && Instant::now() < self.until, "invalid screen approval");
         if let Some(limit) = self.standby {
             ensure!(self.trusted && limit.valid(), "trusted session expired");
         }
@@ -650,9 +854,9 @@ impl<S: TcpStreamTrait> Pending<S> {
         let mut login = LoginResponse::new();
         login.set_peer_info(PeerInfo {
             username: "HarmonyOS PC".to_owned(),
-            hostname: "芝麻远控局域网测试".to_owned(),
+            hostname: "芝麻远控 · 鸿蒙 PC".to_owned(),
             platform: "HarmonyOS".to_owned(),
-            version: env!("CARGO_PKG_VERSION").to_owned(),
+            version: HOST_VERSION.to_owned(),
             displays: vec![DisplayInfo {
                 width,
                 height,
@@ -676,10 +880,20 @@ impl<S: TcpStreamTrait> Pending<S> {
         self.channel.send(msg, CONTROL_CAP).await?;
         Ok(Viewing {
             channel: self.channel,
-            until: self.standby.map_or_else(|| Instant::now() + ATTENDED_SESSION, |limit| limit.until),
+            until: self.standby.map(|limit| limit.until).into_iter()
+                .chain(self.duration.map(|duration| Instant::now() + duration)).min(),
             standby: self.standby,
             needs_keyframe: true,
         })
+    }
+}
+
+async fn within_session<F: std::future::Future>(
+    end: Option<Instant>, work: F,
+) -> Result<F::Output, hbb_common::tokio::time::error::Elapsed> {
+    match end {
+        Some(end) => hbb_common::tokio::time::timeout_at(end, work).await,
+        None => Ok(work.await),
     }
 }
 
@@ -707,7 +921,7 @@ impl<S: TcpStreamTrait> Viewing<S> {
         self.channel.send(msg, CONTROL_CAP).await
     }
     fn ensure_live(&self) -> ResultType<()> {
-        ensure!(Instant::now() < self.until, "session expired");
+        ensure!(self.until.is_none_or(|end| Instant::now() < end), "session expired");
         if let Some(limit) = self.standby {
             ensure!(limit.valid(), "trusted session expired");
         }
@@ -739,9 +953,9 @@ impl<S: TcpStreamTrait> Viewing<S> {
         msg.set_video_frame(video);
         // Disarm before awaiting: abandoned/failed writes cannot retry a partial frame.
         let until = self.until;
-        self.until = Instant::now();
-        timeout(
-            until.saturating_duration_since(Instant::now()),
+        self.until = Some(Instant::now());
+        within_session(
+            until,
             self.channel.send(msg, VIDEO_CAP),
         )
         .await??;

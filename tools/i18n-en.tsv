@@ -950,6 +950,12 @@ API 登录与地址簿	API login and address book
 ✓ 经典圆润	✓ Classic rounded
 服务器没有提供网页登录方式，可使用账号密码登录	No web login methods available; use username and password
 正在打开安全登录网页…	Opening secure login page…
+正在向服务器请求登录地址…	Requesting a sign-in URL from the server…
+无法打开登录网页，请检查系统默认浏览器后重试	Could not open the sign-in page. Check the default browser and try again.
+服务器未提供网页登录地址，请检查第三方登录配置	No sign-in URL was provided. Check the server’s third-party sign-in settings.
+服务器返回的网页登录地址格式无效，请检查第三方登录配置	The server returned an invalid sign-in URL. Check the third-party sign-in settings.
+网页登录仅允许安全 HTTPS 地址，请检查服务器的第三方登录配置	Web sign-in requires a secure HTTPS URL. Check the server’s third-party sign-in settings.
+服务器未提供有效的网页登录确认码，请检查第三方登录配置	The server did not provide a valid sign-in confirmation code. Check the third-party sign-in settings.
 请在浏览器完成登录后返回，正在等待确认（最多 3 分钟）	Complete login in the browser, then return. Waiting for confirmation (up to 3 minutes).
 登录成功	Login successful
 操作失败，请稍后重试	Operation failed; retry later
@@ -1278,6 +1284,12 @@ ID 服务器拒绝了连接请求	ID server rejected the connection request
 等待被控端确认连接	Waiting for the remote device to approve the connection
 未能提交连接密码，请重试	Could not submit the connection password. Try again.
 连接成功，但未能保存密码	Connected, but the password could not be saved.
+2.1.0（2001000）· 鸿蒙 PC 被控与远程操作	2.1.0 (2001000) · HarmonyOS PC hosting and remote input
+鸿蒙 PC 首页和被控安全设置改版，可信设备免确认控制可单独开启，默认关闭。	Redesigned the HarmonyOS PC home screen and host security settings. Control without confirmation for trusted devices is a separate option, off by default.
+临时协助中，主控正常断开后，PC 可自动等待下一次连接。本机主动结束后不会自动恢复。	After a guest disconnects normally, the PC can wait for another assistance request. Ending assistance on the PC stops this behavior.
+PC 被控时可按次选择同步文字剪贴板、共享系统声音，文件传输需单独确认。	Choose text clipboard sync and system audio for each PC session. File transfers require separate approval.
+改善远程连接兼容性和中继画面稳定性，减少连接后画面迟迟不显示或中断的情况。	Improved connection compatibility and relay stability to reduce delays before the first frame and unexpected interruptions.
+优化触控模式下的双击识别，修复部分自建服务器使用 GitHub 登录时无法跳转的问题。	Improved double-tap detection in touch mode and fixed GitHub sign-in redirects on some self-hosted servers.
 2.0.23（2000023）· 鸿蒙 PC 被控与连接管理	2.0.23 (2000023) · HarmonyOS PC hosting and saved connections
 鸿蒙 PC 新增「允许控制本机（Beta）」，默认关闭。支持临时协助、固定 ID 和可信设备后台控制。	HarmonyOS PCs now offer “Allow remote control (Beta)”. Off by default, it supports one-time assistance, a fixed ID and background control by a trusted device.
 仅更换中继服务器时可继续使用已保存的连接和密码。旧记录无法自动确认时会提示核对服务器。	Changing only the relay keeps saved connections and passwords available. If an older entry cannot be verified, you will be asked to confirm its server.

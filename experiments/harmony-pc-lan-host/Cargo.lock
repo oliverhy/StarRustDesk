@@ -973,6 +973,7 @@ dependencies = [
  "async-recursion",
  "backtrace",
  "base64",
+ "blake2",
  "bytes",
  "chrono",
  "confy",
@@ -1022,6 +1023,7 @@ dependencies = [
  "whoami",
  "winapi",
  "x11",
+ "zeroize",
  "zstd",
 ]
 
@@ -2213,6 +2215,7 @@ dependencies = [
  "kcp-sys",
  "subtle",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]

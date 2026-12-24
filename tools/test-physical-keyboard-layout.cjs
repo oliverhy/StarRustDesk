@@ -25,6 +25,7 @@ function harness(disk = new Map()) {
       off(_, fn) { listeners.delete(fn); },
     },
     RustDeskNapi: new Proxy({}, { get(_, name) {
+      if (name === 'pcObserver') return false;
       if (name === 'getInputCapabilities') return () => 8;
       if (name === 'appendDiagnosticLog') return (...args) => logs.push(args);
       if (name === 'getOption') return key => disk.get(key) || '';

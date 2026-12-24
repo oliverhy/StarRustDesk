@@ -218,6 +218,11 @@ export interface PeerOnlineResult {
 }
 
 export class RustDeskNapi {
+  // Session-scoped, selected before connect. Retries preserve this local input gate.
+  static pcObserver: boolean = false
+  static validPcTarget(peer: string): boolean {
+    try { return (rustdeskNapi as ESObject).validPcTarget(peer) === true } catch (_) { return false }
+  }
   static getInputCapabilities(): number {
     return (rustdeskNapi as ESObject).getInputCapabilities()
   }
@@ -227,6 +232,7 @@ export class RustDeskNapi {
   }
 
   static sendMouseRelative(dx: number, dy: number, modifierMask: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).sendMouseRelative(dx, dy, modifierMask)
   }
 
@@ -258,7 +264,7 @@ export class RustDeskNapi {
     addressBook?: AddressBookCredential): number {
     return rustdeskNapi.connect(peerId, password, '', '', false, allowInsecureFallback, fileOnly,
       security.lockAfterDisconnect, security.privacyMode, security.autoUnlock ? osPassword : '', insecureReason, transportPolicy,
-      addressBook?.kind ?? 0, addressBook?.value ?? '')
+      addressBook?.kind ?? 0, addressBook?.value ?? '', RustDeskNapi.pcObserver)
   }
 
   static connectWithServer(peerId: string, password: string, rendezvousServer: string, relayServer: string,
@@ -268,7 +274,7 @@ export class RustDeskNapi {
     addressBook?: AddressBookCredential): number {
     return rustdeskNapi.connect(peerId, password, rendezvousServer, relayServer, forceRelay, allowInsecureFallback, fileOnly,
       security.lockAfterDisconnect, security.privacyMode, security.autoUnlock ? osPassword : '', insecureReason, transportPolicy,
-      addressBook?.kind ?? 0, addressBook?.value ?? '')
+      addressBook?.kind ?? 0, addressBook?.value ?? '', RustDeskNapi.pcObserver)
   }
 
   static restartVideoDecoder(): number {
@@ -300,6 +306,7 @@ export class RustDeskNapi {
   }
 
   static setPrivacyMode(enabled: boolean): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.setPrivacyMode(enabled)
   }
 
@@ -308,14 +315,17 @@ export class RustDeskNapi {
   }
 
   static sendKeyEvent(keyCode: number, action: number, modifierMask: number = 0): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.sendKeyEvent(keyCode, action, modifierMask)
   }
 
   static sendPrintableShortcutKey(keyCode: number, modifierMask: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.sendPrintableShortcutKey(keyCode, modifierMask)
   }
 
   static sendCtrlAltDel(): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).sendCtrlAltDel()
   }
 
@@ -324,14 +334,17 @@ export class RustDeskNapi {
   }
 
   static sendPhysicalKeyEvent(hidCode: number, action: number, modifierMask: number = 0): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).sendPhysicalKeyEvent(hidCode, action, modifierMask)
   }
 
   static sendText(text: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).sendText(text)
   }
 
   static sendImeEdit(editId: number, backspaces: number, text: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.sendImeEdit(editId, backspaces, text)
   }
 
@@ -356,14 +369,17 @@ export class RustDeskNapi {
   }
 
   static sendMouseEvent(x: number, y: number, action: number, modifierMask: number = 0): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.sendMouseEvent(x, y, action, modifierMask)
   }
 
   static sendMouseWheel(deltaX: number, deltaY: number, modifierMask: number = 0): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).sendMouseWheel(deltaX, deltaY, modifierMask)
   }
 
   static sendMobileAction(action: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).sendMobileAction(action)
   }
 
@@ -417,6 +433,7 @@ export class RustDeskNapi {
   }
 
   static requestDisplayResolution(display: number, width: number, height: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.requestDisplayResolution(display, width, height);
   }
 
@@ -425,6 +442,7 @@ export class RustDeskNapi {
   }
 
   static addVirtualDisplay(): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.addVirtualDisplay();
   }
 
@@ -537,6 +555,7 @@ export class RustDeskNapi {
   // The remote synchronizer must distinguish an empty clipboard from a
   // permission/read failure, without logging or persisting clipboard contents.
   static async getClipboardTextForSyncAsync(explicitFileRead: boolean = false): Promise<ClipboardPasteReadResult> {
+    if (RustDeskNapi.pcObserver) return { text: '', fileUris: [], containsFiles: false, failed: true, code: -1 }
     try {
       // A type-only check on ordinary focus/poll avoids invoking a deferred
       // file provider when the platform exposes the file type directly.
@@ -641,6 +660,7 @@ export class RustDeskNapi {
   }
 
   static fileClipboardCommand(command: FileClipboardCommand, data: string = '', session?: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     const expected: number = session ?? RustDeskNapi.getFileClipboardStatus().session
     if (!Number.isSafeInteger(expected) || expected <= 0) return -1
     return rustdeskNapi.fileClipboardCommand(command, expected, data)
@@ -656,6 +676,7 @@ export class RustDeskNapi {
   }
 
   static async setLocalFileClipboard(paths: string[], folders: string[] = []): Promise<string[]> {
+    if (RustDeskNapi.pcObserver) return []
     if (paths.length === 0 || paths.length > MAX_FILE_CLIPBOARD_ROOTS) return []
     try {
       const uris: string[] = paths.map((path: string) => fileUri.getUriFromPath(path))
@@ -746,6 +767,7 @@ export class RustDeskNapi {
 
   // Returns a positive local transport ticket. This is not a peer acknowledgement.
   static sendClipboardText(text: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     // The native transport accepts a C string. Do not silently send a prefix
     // and then paste it as if the entire clipboard had reached the peer.
     if (text.indexOf('\u0000') >= 0) return -2
@@ -757,6 +779,7 @@ export class RustDeskNapi {
   }
 
   static async setClipboardTextAsync(text: string, fromPeer: boolean = false): Promise<number> {
+    if (fromPeer && RustDeskNapi.pcObserver) return -1
     try {
       let pasteData: pasteboard.PasteData = pasteboard.createData(pasteboard.MIMETYPE_TEXT_PLAIN, text)
       if (fromPeer) {
@@ -773,10 +796,12 @@ export class RustDeskNapi {
   }
 
   static requestRemoteDirectory(path: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).requestRemoteDirectory(path)
   }
 
   static remoteFileOperation(kind: number, path: string, name: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.remoteFileOperation(kind, path, name)
   }
   static takeFileOperationResult(): string { return rustdeskNapi.takeFileOperationResult() }
@@ -790,10 +815,12 @@ export class RustDeskNapi {
   }
 
   static startFileUpload(path: string, name: string, remoteDirectory: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).startFileUpload(path, name, remoteDirectory)
   }
 
   static startFileDownloadBatch(requests: FileDownloadRequest[], localRoot: string): number {
+    if (RustDeskNapi.pcObserver) return -1
     return (rustdeskNapi as ESObject).startFileDownloadBatch(JSON.stringify(requests), localRoot)
   }
 
@@ -806,6 +833,7 @@ export class RustDeskNapi {
   }
 
   static takeRemoteClipboardText(): string {
+    if (RustDeskNapi.pcObserver) return ''
     return (rustdeskNapi as ESObject).takeRemoteClipboardText()
   }
 
@@ -858,6 +886,7 @@ export class RustDeskNapi {
   }
 
   static startSecondaryDisplay(surfaceId: string, display: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.startSecondaryDisplay(surfaceId, display)
   }
 
@@ -868,10 +897,12 @@ export class RustDeskNapi {
   static getSecondaryDisplayState(): SecondaryDisplayState { return rustdeskNapi.getSecondaryDisplayState() }
 
   static sendSecondaryPointer(token: number, x: number, y: number, action: number, modifiers: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.sendSecondaryPointer(token, x, y, action, modifiers)
   }
 
   static sendSecondaryWheel(token: number, x: number, y: number, dx: number, dy: number, modifiers: number): number {
+    if (RustDeskNapi.pcObserver) return -1
     return rustdeskNapi.sendSecondaryWheel(token, x, y, dx, dy, modifiers)
   }
 

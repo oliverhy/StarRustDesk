@@ -1,7 +1,18 @@
 type PointerDeliveryStage = 'move' | 'final' | 'before_press' | 'press';
+type DirectTapResult = 'first' | 'paired' | 'far' | 'expired' | 'changed' | 'swipe' | 'failed';
 type PointerSkipReason = 'virtual' | 'relative' | 'disconnected' | 'invalid_target' | 'cancelled';
 type PointerFeedback = 'none' | 'deferred_geometry' | 'superseded' | 'virtual_drag' |
   'outside_display' | 'local_guard' | 'applied';
+
+class DirectTapCounts {
+  first: number = 0;
+  paired: number = 0;
+  far: number = 0;
+  expired: number = 0;
+  changed: number = 0;
+  swipe: number = 0;
+  failed: number = 0;
+}
 
 export class OrdinaryPointerDiagnostics {
   private gesture: number = 0;
@@ -24,6 +35,20 @@ export class OrdinaryPointerDiagnostics {
   private pressFailed: number = 0;
   private moveFailed: number = 0;
   private recentEvents: string[] = [];
+  // Only aggregate gesture decisions. Do not retain touch positions, IDs or timestamps.
+  private directTaps: DirectTapCounts = new DirectTapCounts();
+
+  noteDirectTap(result: DirectTapResult): void {
+    switch (result) {
+      case 'first': this.directTaps.first++; break;
+      case 'paired': this.directTaps.paired++; break;
+      case 'far': this.directTaps.far++; break;
+      case 'expired': this.directTaps.expired++; break;
+      case 'changed': this.directTaps.changed++; break;
+      case 'swipe': this.directTaps.swipe++; break;
+      case 'failed': this.directTaps.failed++; break;
+    }
+  }
 
   nextGesture(): number {
     return ++this.gesture;
@@ -81,6 +106,9 @@ export class OrdinaryPointerDiagnostics {
       `final_move_queue=${this.finalQueued}/${this.finalFailed}/${this.finalSkipped} ` +
       `before_press_queue=${this.prepQueued}/${this.prepFailed}/${this.prepSkipped} ` +
       `press_queue=${this.pressQueued}/${this.pressFailed} ` +
+      `touch_first=${this.directTaps.first} touch_paired=${this.directTaps.paired} touch_far=${this.directTaps.far} ` +
+      `touch_expired=${this.directTaps.expired} touch_changed=${this.directTaps.changed} ` +
+      `touch_swipe=${this.directTaps.swipe} touch_failed=${this.directTaps.failed} ` +
       `pointer_events=${this.recentEvents.length > 0 ? this.recentEvents.join(',') : 'none'} ` +
       `remote_cursor_feedback=${this.feedback} cursor_feedback_samples=${this.feedbackCount} ` +
       `cursor_feedback_applied=${this.feedbackApplied} cursor_feedback_local_guard=${this.feedbackLocalGuard} ` +
@@ -88,6 +116,7 @@ export class OrdinaryPointerDiagnostics {
   }
 
   clearInterval(): void {
+    this.directTaps = new DirectTapCounts();
     this.finalQueued = 0;
     this.finalFailed = 0;
     this.finalSkipped = 0;

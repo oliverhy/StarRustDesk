@@ -977,8 +977,8 @@ static std::string ConnectionResultToMessage(int result) {
 }
 
 static napi_value Connect(napi_env env, napi_callback_info info) {
-    size_t argc = 14;
-    napi_value args[14] = {nullptr};
+    size_t argc = 15;
+    napi_value args[15] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool forceRelay = false;
     bool allowInsecureFallback = false;
@@ -1039,7 +1039,13 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
         }
         std::fill(std::begin(buffer), std::end(buffer), 0);
     }
-    if (peer.empty() || (addressBookKind != 0 &&
+    bool viewOnly = false;
+    bool invalidMode = argc >= 15 && napi_get_value_bool(env, args[14], &viewOnly) != napi_ok;
+#ifndef SESAME_PC_OBSERVER
+    invalidMode = invalidMode || viewOnly;
+#endif
+    if (peer.empty() || invalidMode || (viewOnly && (fileOnly || lockAfterDisconnect || privacyMode || !osPass.empty())) ||
+        (addressBookKind != 0 &&
         ((addressBookKind != 1 && addressBookKind != 2) || bookCredential.empty() || !pass.empty() ||
          allowInsecureFallback || fileOnly || lockAfterDisconnect || privacyMode || !osPass.empty()))) {
         napi_value ret;
@@ -1079,7 +1085,7 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
     std::thread([peer, pass, rendezvous, relay, serverKey, clientHwid, clientId,
                  osPass = std::move(osPass), generation, forceRelay, insecureReason,
                  fileOnly, lockAfterDisconnect, privacyMode, transportPolicy,
-                 addressBookKind, bookCredential = std::move(bookCredential)]() mutable {
+                 viewOnly, addressBookKind, bookCredential = std::move(bookCredential)]() mutable {
         {
             std::unique_lock<std::mutex> lock(g_connectionLifecycleMutex);
             g_disconnectFinished.wait(lock, []() { return !g_disconnectInProgress.load(); });
@@ -1097,7 +1103,13 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
         OH_LOG_INFO(LOG_APP, "rust_connect thread entered generation=%{public}llu", static_cast<unsigned long long>(generation));
         DiagnosticLog::instance().append("I", "connection",
             "rust_connect_started generation=" + std::to_string(generation));
-        int result = addressBookKind != 0
+        int result =
+#ifdef SESAME_PC_OBSERVER
+            viewOnly ? rust_connect_observer(peer.c_str(), pass.c_str(), rendezvous.c_str(), relay.c_str(),
+                  serverKey.c_str(), clientHwid.c_str(), clientId.c_str(), forceRelay ? 1 : 0,
+                  insecureReason, transportPolicy, addressBookKind, bookCredential.c_str()) :
+#endif
+            addressBookKind != 0
             ? rust_connect_with_address_book(peer.c_str(), rendezvous.c_str(), relay.c_str(),
                   serverKey.c_str(), clientHwid.c_str(), clientId.c_str(), forceRelay ? 1 : 0,
                   transportPolicy, addressBookKind, bookCredential.c_str())
@@ -1959,6 +1971,19 @@ static std::string GetStringArgument(napi_env env, napi_value value) {
     napi_get_value_string_utf8(env, value, buffer.data(), buffer.size(), &length);
     return std::string(buffer.data(), length);
 }
+
+#ifdef SESAME_PC_OBSERVER
+static napi_value ValidPcTarget(napi_env env, napi_callback_info info) {
+    size_t argc = 1;
+    napi_value value = nullptr;
+    napi_get_cb_info(env, info, &argc, &value, nullptr, nullptr);
+    const auto id = argc == 1 ? GetStringArgument(env, value) : std::string();
+    napi_value result;
+    napi_get_boolean(env, !id.empty() && id.size() < 128 && id.find('\0') == std::string::npos &&
+        rust_pc_valid_target(id.c_str()), &result);
+    return result;
+}
+#endif
 
 static napi_value QueryPeerOnlineStates(napi_env env, napi_callback_info info) {
     size_t argc = 2;
@@ -3185,6 +3210,9 @@ static napi_value Init(napi_env env, napi_value exports) {
 
     napi_property_descriptor desc[] = {
         {"connect", nullptr, Connect, nullptr, nullptr, nullptr, napi_default, nullptr},
+#ifdef SESAME_PC_OBSERVER
+        {"validPcTarget", nullptr, ValidPcTarget, nullptr, nullptr, nullptr, napi_default, nullptr},
+#endif
         {"initializeDiagnosticLog", nullptr, InitializeDiagnosticLog, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setDiagnosticLogEnabled", nullptr, SetDiagnosticLogEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appendDiagnosticLog", nullptr, AppendDiagnosticLog, nullptr, nullptr, nullptr, napi_default, nullptr},

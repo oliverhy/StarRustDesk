@@ -107,7 +107,7 @@ if (-not $profile.verifiedPassed -or $profile.content.type -ne 'release') {
 }
 if ($PcBeta) {
   $acl = $profile.acls.'allowed-acls'
-  foreach ($permission in @('ohos.permission.CONTROL_DEVICE','ohos.permission.CUSTOM_SCREEN_RECORDING')) {
+  foreach ($permission in @('ohos.permission.CONTROL_DEVICE','ohos.permission.CUSTOM_SCREEN_RECORDING','ohos.permission.READ_PASTEBOARD')) {
     if ($acl -notcontains $permission) { throw "Release profile missing $permission." }
   }
 }

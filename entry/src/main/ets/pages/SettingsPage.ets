@@ -99,6 +99,7 @@ function settingsCard(dark: boolean, compact: boolean) {
 
 @Component
 export struct SettingsPage {
+  openHostSecurity?: () => void
   @StorageLink('sunshineTestAvailable') private sunshineAvailable: boolean = false
   @StorageLink('pcHostAvailable') private pcHostAvailable: boolean = false
   @StorageLink('sunshineTestEnabled') private sunshineEnabled: boolean = false
@@ -365,7 +366,9 @@ export struct SettingsPage {
             title: '允许控制本机（Beta）', description: '固定 ID、临时协助与可信设备 · 默认关闭', icon: 'screen',
             compact: this.compact(), featured: true, itemId: 'settings-pc-host',
             onAction: () => {
-              if (PcHostDemo.mayOpen()) {
+              if (this.openHostSecurity) {
+                this.openHostSecurity()
+              } else if (PcHostDemo.mayOpen()) {
                 this.getUIContext().getRouter().pushUrl({ url: 'pages/PcHostPage' }).catch(() => {
                   this.getUIContext().getPromptAction().showToast({ message: '暂时无法打开本机控制，请重试' })
                 })

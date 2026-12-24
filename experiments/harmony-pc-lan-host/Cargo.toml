@@ -14,6 +14,7 @@ blake2 = "0.10"
 curve25519-dalek = "4.1"
 subtle = "2.6"
 zeroize = "1.8"
+zstd = "0.13"
 
 [profile.release]
 strip = "debuginfo"

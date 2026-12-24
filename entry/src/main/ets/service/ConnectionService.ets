@@ -98,6 +98,7 @@ export class ConnectionService {
   private static retryRendezvous: string = ''
   private static retryRelay: string = ''
   private static relayRetryUsed: boolean = false
+  private static pcRelayLocked: boolean = false
   private static rendezvousRetryCount: number = 0
   private static relayFailureRetryCount: number = 0
   private static loginTimeoutRetryUsed: boolean = false
@@ -423,7 +424,8 @@ export class ConnectionService {
     osPassword: string = '', discoveryRequiresConsent: boolean = false,
     addressBook?: ApiBook, verifiedIdOnly: boolean = false,
     onRememberVerifiedPassword?: (password: string) => Promise<void>,
-    usedSavedPassword: boolean = false): Promise<ConnectionStatus> {
+    usedSavedPassword: boolean = false, pcForceRelay: boolean = false, pcWatch: boolean = false,
+    beforeDial?: () => boolean): Promise<ConnectionStatus> {
     if (verifiedIdOnly && !SavedConnectionEditing.validDeviceId(remoteId)) throw new Error('关联设备 ID 无效，请修改连接')
     ConnectionService.cancelRecovery()
     ConnectionService.recoveryAttempts = 0
@@ -441,6 +443,12 @@ export class ConnectionService {
     const started: number = Date.now()
     const peerId = remoteId.replace(/[\s\u200B-\u200D\uFEFF]+/g, '')
     const direct: boolean = ConnectionService.isDirectAddress(peerId)
+    if (direct && pcForceRelay) throw new ApiFailure('强制中继需要使用设备 ID')
+    if (pcWatch) {
+      if (fileOnly) throw new ApiFailure('仅观看不支持文件传输，请切换操作方式')
+      security = { lockAfterDisconnect: false, privacyMode: false, autoUnlock: false }
+      osPassword = ''
+    }
     if (addressBook && (direct || remoteId !== peerId)) {
       throw new ApiFailure('只能对经过身份验证的设备 ID 使用地址簿凭证，请手动连接此设备。')
     }
@@ -468,6 +476,8 @@ export class ConnectionService {
       ((credential || addressBook) && !account.addressBookScopeCurrent(bookRevision))) {
       throw new ApiFailure('地址簿账号或网络已改变，请重试')
     }
+    // Only now is it safe for a PC to give up its incoming invitation.
+    if (beforeDial && !beforeDial()) throw new ApiFailure('连接状态已变化，请检查本机被控状态后重试')
     RustDeskNapi.appendDiagnosticLog('connection-auth', `gate_ready generation=${generation} elapsed_ms=${Date.now() - started}`)
     ConnectionService.relativeMouse = false
     ConnectionService.keyboardMode = 0
@@ -485,7 +495,8 @@ export class ConnectionService {
     ConnectionService.retryOsPassword = security.autoUnlock ? osPassword : ''
     ConnectionService.retryRendezvous = rendezvousServer
     ConnectionService.retryRelay = relayServer
-    ConnectionService.relayRetryUsed = false
+    ConnectionService.pcRelayLocked = pcForceRelay
+    ConnectionService.relayRetryUsed = pcForceRelay
     ConnectionService.rendezvousRetryCount = 0
     ConnectionService.relayFailureRetryCount = 0
     ConnectionService.loginTimeoutRetryUsed = false
@@ -500,14 +511,14 @@ export class ConnectionService {
       ConnectionService.canRememberPeerPassword()
     ConnectionService.fileOnly = fileOnly
     const preferences: RemotePeerPreferences = new RemotePeerPreferences(rendezvousServer, peerId)
-    ConnectionService.gameTransportEnabled = !fileOnly && preferences.get('game-mode') === '1'
+    ConnectionService.gameTransportEnabled = !fileOnly && !pcForceRelay && !pcWatch && preferences.get('game-mode') === '1'
     preferences.dispose()
     ConnectionService.gameTransportAttemptPolicy = ConnectionService.gameTransportEnabled ? 1 : 0
     ConnectionService.gameTcpFallbackUsed = false
     ConnectionService.lastEstablishedTransport = 0
     RustDeskNapi.appendDiagnosticLog('game-transport',
       `initial_policy=${ConnectionService.gameTransportAttemptPolicy} direct_endpoint=${direct ? 1 : 0}`)
-    RustDeskNapi.appendDiagnosticLog('connection', `session_mode=${fileOnly ? 'file_transfer_only' : 'remote_control'} generation=${generation}`)
+    RustDeskNapi.appendDiagnosticLog('connection', `session_mode=${fileOnly ? 'file_transfer_only' : pcWatch ? 'view_only' : 'remote_control'} generation=${generation}`)
     RustDeskNapi.appendDiagnosticLog('remote-security',
       `session_options lock=${security.lockAfterDisconnect} privacy=${security.privacyMode} ` +
       `auto_unlock=${security.autoUnlock} os_password_configured=${ConnectionService.retryOsPassword.length > 0}`)
@@ -516,8 +527,9 @@ export class ConnectionService {
     RustDeskNapi.setHighPerformance(false)
     RustDeskNapi.setPerformancePreset(performancePreset)
     let result: number
-    if (rendezvousServer.length > 0) {
-      result = RustDeskNapi.connectWithServer(peerId, password, rendezvousServer, relayServer, false, false, fileOnly,
+    RustDeskNapi.pcObserver = pcWatch
+    if (rendezvousServer.length > 0 || pcForceRelay) {
+      result = RustDeskNapi.connectWithServer(peerId, password, rendezvousServer, relayServer, pcForceRelay, false, fileOnly,
         security, ConnectionService.retryOsPassword, 0, ConnectionService.gameTransportAttemptPolicy, credential)
     } else {
       result = RustDeskNapi.connect(peerId, password, false, fileOnly, security, ConnectionService.retryOsPassword,
@@ -674,6 +686,7 @@ export class ConnectionService {
   }
 
   private static restartConnection(forceRelay: boolean, reason: string, attempt: number, maximum: number): boolean {
+    forceRelay = forceRelay || ConnectionService.pcRelayLocked === true
     const credential = ConnectionService.addressBookCredential
     if (ConnectionService.verifiedIdOnly && ConnectionService.sessionSettings !== ConnectionService.authNetworkSnapshot()) {
       ConnectionService.manualRetryError = '服务器配置或账号已改变，请返回首页重新连接'
@@ -759,7 +772,7 @@ export class ConnectionService {
 
   static canRetryWithoutEncryption(): boolean {
     const message: string = RustDeskNapi.getLastConnectionError()
-    return !ConnectionService.verifiedIdOnly && !ConnectionService.addressBookCredential && ConnectionService.retryPeer.length > 0 &&
+    return !ConnectionService.pcRelayLocked && !ConnectionService.verifiedIdOnly && !ConnectionService.addressBookCredential && ConnectionService.retryPeer.length > 0 &&
       RustDeskNapi.getConnectionStatus() === ConnectionStatus.FAILED &&
       insecureReasonForError(message) !== 0 &&
       !ConnectionService.insecureRetryReasons.includes(insecureReasonForError(message))

@@ -70,6 +70,107 @@ async function login(api, provider = 'official') {
   respond({ type: 'access_token', access_token: 'private-token', user: { name: 'alice' } }, '/api/login');
   assert.equal(await api.login('alice', 'private-password', true), true);
 }
+async function checkAuthorizationUrls() {
+  const start = diagnostics.length;
+  const origin = 'https://login-private.test:8443';
+  const api = new Api();
+  api.configure(origin + '/tenant/api/', 'thirdParty', false);
+  respond(['oidc/github'], '/api/login-options');
+  await api.loginOptions();
+  const signed = '?state=private-state%2B%2F%3D&redirect_uri=https%3A%2F%2Fcb.test%2F%3Fa%3D1&n=1&n=2#private-fragment';
+  const code = 'private-confirmation+/=';
+  const provider = 'https://github.com/login/oauth/authorize';
+  for (const [url, expected, kind] of [
+    ['/relative', origin + '/relative', 'root_relative'],
+    ['login/github', origin + '/tenant/login/github', 'path_relative'],
+    ['login/a%2Fb', origin + '/tenant/login/a%2Fb', 'path_relative'],
+    [provider + '/a%2Fb', provider + '/a%2Fb', 'absolute'],
+    ['/login/😀', origin + '/login/%F0%9F%98%80', 'root_relative'],
+    ['./login/%E7%99%BB%E5%BD%95', origin + '/tenant/login/%E7%99%BB%E5%BD%95', 'path_relative'],
+    ['../login', origin + '/login', 'path_relative'],
+    [provider, provider, 'absolute']
+  ]) {
+    respond({ code, url: url + signed }, '/tenant/api/oidc/auth');
+    const address = await api.startWebLogin('github', false, false);
+    assert.equal(address, expected + signed, 'preserve provider parameters, port and API base');
+    assert.equal(JSON.parse(calls.at(-1).content).apiDomain, origin + '/tenant');
+    assert.equal(calls.at(-1).headers.Authorization, undefined);
+    assert(diagnostics.at(-1).message.includes('url_kind=' + kind));
+    respond({ error: 'No authed oidc is found' });
+    assert.equal(await api.pollWebLogin(), false);
+    assert(calls.at(-1).url.startsWith(origin + '/tenant/api/oidc/auth-query?code=' + encodeURIComponent(code) + '&id='));
+  }
+  const reject = async (body, reason, text) => {
+    respond(body, '/api/oidc/auth');
+    await assert.rejects(api.startWebLogin('github', false, false), error =>
+      error.kind === 'invalid_response' && !error.retryable && text.test(error.message) && !error.message.includes('private'));
+    assert(diagnostics.at(-1).message.endsWith('web_start_rejected reason=' + reason + ' raw_redacted=true'));
+    const before = calls.length;
+    await assert.rejects(api.pollWebLogin(), /取消/);
+    assert.equal(calls.length, before, 'invalid response must not start or resume a poll');
+  };
+  for (const url of [undefined, null, '', '   ']) await reject({ code, url }, 'missing_url', /未提供网页登录地址/);
+  for (const url of [true, {}, 42, '?state=private', '#fragment', '/foo%z', '/login?' + 'a'.repeat(8180),
+    '/login?state=\ud800', 'https://private.test:99999/path', 'https://[broken/']) await reject({ code, url }, 'invalid_url', /格式无效/);
+  for (const url of ['//other.test/path', '//login-private.test:8443/', '///host', '\\\\host', '/\\host', ' https://other.test/',
+    'http://other.test/', 'javascript:alert(1)', 'data:text/html,private', 'file:///tmp/', 'intent://test', 'https:/host',
+    'https:other.test', 'https:///other.test/', 'https://@other.test/', 'https://user:private@other.test/', '/%2fother.test',
+    '/login/..//other.test', '%2f%2fother.test', '/a/../%2fother.test', '/log%09in',
+    '/a%5cb', '/log\nin', '/a?state=%0D%0a', '/login\u202e', '/a%00b']) await reject({ code, url }, 'unsafe_url', /HTTPS/);
+  for (const value of [undefined, 42, null, '', '   ', 'a\nb', '\ud800', 'a'.repeat(16385)]) {
+    await reject({ code: value, url: provider }, 'invalid_code', /确认码/);
+  }
+  api.configure('http://192.0.2.1:21114', 'thirdParty', true);
+  respond(['oidc/github']); await api.loginOptions();
+  await reject({ code, url: '/login' }, 'unsafe_url', /HTTPS/);
+  api.configure('https://[2001:db8::1]:21114/api/', 'thirdParty', false);
+  respond(['oidc/github']); await api.loginOptions();
+  respond({ code, url: '/login' });
+  assert.equal(await api.startWebLogin('github', false, false), 'https://[2001:db8::1]:21114/login');
+  let release;
+  pending.push({ body: { code, url: provider }, check: () => new Promise(resolve => { release = resolve; }) });
+  const late = api.startWebLogin('github', false, false);
+  api.cancel(); release();
+  await assert.rejects(late, /取消/);
+  await assert.rejects(api.pollWebLogin(), /取消/);
+  const previousServer = options.get('api-server');
+  const switchServer = () => options.set('api-server', 'https://different-private.test');
+  const restoreServer = () => previousServer === undefined ? options.delete('api-server') : options.set('api-server', previousServer);
+  pending.push({ body: { code, url: '/login' }, check: switchServer });
+  await assert.rejects(api.startWebLogin('github', false, false), /服务器配置已改变/);
+  restoreServer();
+  await assert.rejects(api.pollWebLogin(), /取消/);
+  respond({ code, url: '/login' });
+  await api.startWebLogin('github', false, false);
+  pending.push({ body: { type: 'access_token', access_token: 'private-late-token' }, check: switchServer });
+  await assert.rejects(api.pollWebLogin(), /服务器配置已改变/);
+  restoreServer();
+  assert(!api.isLoggedIn());
+  assert.equal(transportContext, '');
+  const write = native.appendDiagnosticLog;
+  try {
+    native.appendDiagnosticLog = () => { throw Error('private diagnostic failure'); };
+    respond({ code, url: provider });
+    assert.equal(await api.startWebLogin('github', false, false), provider);
+    api.recordWebLaunch('start', 7);
+    api.cancel();
+  } finally { native.appendDiagnosticLog = write; }
+  for (const phase of ['start', 'complete', 'authorization', 'browser', 'private-injected-phase']) {
+    api.recordWebLaunch(phase, 8);
+  }
+  const log = diagnostics.slice(start).map(e => e.message).join('\n');
+  for (const phase of ['web_browser_open_start', 'web_browser_open_complete', 'phase=browser', 'phase=authorization']) {
+    assert(log.includes(phase));
+  }
+  assert(!/private|github|https?:|state=|tenant|2001:db8|redirect_uri/i.test(log), 'never log providers, URLs, codes or parameters');
+  options.set('diagnostic-log-enabled', '0');
+  const size = diagnostics.length;
+  api.recordWebLaunch('browser', 9);
+  respond({ code, url: '' }); await assert.rejects(api.startWebLogin('github', false, false));
+  assert.equal(diagnostics.length, size);
+  options.set('diagnostic-log-enabled', '1');
+  console.log('PASS GitHub HTTPS/relative authorization, origin and state preservation, rejection, cancellation and redaction');
+}
 (async () => {
   assert.equal(Api.normalizeServer('https://example.test/api/', false), 'https://example.test');
   for (const bad of ['http://example.test', 'https://user:pass@example.test', 'https://example.test?q=1', 'file:///tmp/x']) {
@@ -268,6 +369,7 @@ async function login(api, provider = 'official') {
   assert.equal(JSON.parse(transportContext).rendezvous, '@public', 'old official sessions acquire safe public binding');
   const expired = new Api(); respond({}, undefined, 401);
   await assert.rejects(expired.prepareConnection(), /恢复/); assert.equal(stored, undefined);
+  await checkAuthorizationUrls();
   const web = new Api(); web.configure(Api.PUBLIC_API, 'official', false);
   respond(['oidc/github', 'common-oidc/[{"name":"company"}]', 'oidc/github']);
   const webOptions = await web.loginOptions(); assert.equal(webOptions.length, 2);

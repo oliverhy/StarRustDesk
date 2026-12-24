@@ -700,6 +700,15 @@ impl TransferJob {
         }
     }
 
+    /// Tokio can return from write_all while the blocking write is still pending.
+    /// Wait for the handle itself before publishing the final download name.
+    pub async fn flush_download(&mut self) -> ResultType<()> {
+        if let Some(DataStream::FileStream(file)) = self.data_stream.as_mut() {
+            file.flush().await?;
+        }
+        Ok(())
+    }
+
     pub fn modify_time(&self) {
         if self.r#type == JobType::Printer {
             return;

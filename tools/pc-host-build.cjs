@@ -51,7 +51,8 @@ function configurePcHost(ctx, env = process.env) {
   m.module.deviceTypes = ['2in1'];
   m.module.pages = desktop === 'off' ? '$profile:pc_host_pages' : '$profile:pc_desktop_pages';
   if (desktop === 'acl') {
-    for (const permission of ['CUSTOM_SCREEN_RECORDING', 'CONTROL_DEVICE']) {
+    t.resource.directories.push('./src/pcHome/resources');
+    for (const permission of ['CUSTOM_SCREEN_RECORDING', 'CONTROL_DEVICE', 'READ_PASTEBOARD']) {
       m.module.requestPermissions.push({
         name: 'ohos.permission.' + permission,
         reason: '$string:pc_host_' + permission.toLowerCase(),

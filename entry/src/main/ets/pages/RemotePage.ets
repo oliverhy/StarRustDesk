@@ -122,9 +122,24 @@ interface RemotePoint {
   x: number;
   y: number;
 }
-interface ViewportPanTap extends RemotePoint {
+interface TouchTapStart extends RemotePoint {
   id: number;
   time: number;
+}
+interface DirectTapAnchor extends RemotePoint {
+  time: number;
+  windowX: number;
+  windowY: number;
+  generation: number;
+  display: number;
+  width: number;
+  height: number;
+  viewportWidth: number;
+  viewportHeight: number;
+  zoom: number;
+  offsetX: number;
+  offsetY: number;
+  pan: boolean;
 }
 
 // A memory-only copy of the outgoing video. Geometry is frozen independently
@@ -202,6 +217,10 @@ const FLOATING_LAUNCHER_ICON_SIZE: number = 26;
 const TOUCH_MOVE_THRESHOLD: number = 12;
 const TOUCHPAD_DOUBLE_TAP_TIMEOUT_MS: number = 450;
 const TOUCHPAD_DOUBLE_TAP_DISTANCE: number = 48;
+// Direct taps select targets, unlike touchpad taps. Allow fingertip jitter,
+// not the much larger touchpad radius that could join neighbouring controls.
+const DIRECT_DOUBLE_TAP_MS: number = 320;
+const DIRECT_DOUBLE_TAP_DISTANCE: number = 8;
 const FOLD_PAD_TAP_SLOP: number = 5;
 const FOLD_PAD_TAP_MAX_MS: number = 300;
 const FOLD_PAD_PAIR_JOIN_MS: number = 150;
@@ -606,7 +625,7 @@ struct RemotePage {
   private foldPadStartY: number = 0;
   private foldPadButton: number = 0;
   private foldPadButtonTouchId: number = -1;
-  @State clipboardSyncEnabled: boolean = true;
+  @State clipboardSyncEnabled: boolean = !RustDeskNapi.pcObserver;
   @State pcClipboardPermission: string = 'unknown';
   private pcClipboardRequestPending: boolean = false;
   @State fileClipboardStatus: FileClipboardStatus = new FileClipboardStatus();
@@ -701,6 +720,8 @@ struct RemotePage {
   private pendingTapRemoteY: number = 0;
   private pendingTapLocalX: number = 0;
   private pendingTapLocalY: number = 0;
+  private directTouchStart: TouchTapStart | undefined;
+  private directTapAnchor: DirectTapAnchor | undefined;
   private touchpadDragCandidate: boolean = false;
   private touchTapSlopExceeded: boolean = false;
   private touchpadDragOriginX: number = 0;
@@ -840,7 +861,7 @@ struct RemotePage {
   private viewportPanUsesKeyboardShift: boolean = false;
   private viewportPanLastX: number = 0;
   private viewportPanLastY: number = 0;
-  private viewportPanTap: ViewportPanTap | undefined;
+  private viewportPanTap: TouchTapStart | undefined;
   private directKeyboardCommittedText: string = KEYBOARD_CAPTURE_SENTINEL;
   private keyboardEditId: number = 0;
   // Unsent input stays in memory only. It is never included in diagnostics.
@@ -1284,6 +1305,9 @@ struct RemotePage {
         }
         if (this.highPerformanceEnabled) RustDeskNapi.setHighPerformance(true);
       } else if (status !== ConnectionStatus.CONNECTED) {
+        if (this.directTouchStart) this.cancelActiveTouchGesture();
+        this.directTapAnchor = undefined;
+        this.viewportPanTap = undefined;
         this.inputCompatibilityLoaded = false;
         this.remoteToolbarHoverCursorSuppressed = false;
         this.waylandTextAllowed = false;
@@ -1478,6 +1502,8 @@ struct RemotePage {
   }
 
   onAppForegroundEpochChanged(): void {
+    if (this.directTouchStart || this.viewportPanActive) this.cancelActiveTouchGesture();
+    this.directTapAnchor = undefined;
     if (this.desktopPaste) this.cancelClipboardShortcut();
     this.remoteToolbarHoverCursorSuppressed = false;
     this.relativePointerSampleValid = false;
@@ -1516,6 +1542,10 @@ struct RemotePage {
   }
 
   resetViewportTransform(): void {
+    // A live resize can happen with a finger holding the left button down.
+    if (this.directTouchStart) this.cancelActiveTouchGesture();
+    this.directTapAnchor = undefined;
+    this.viewportPanTap = undefined;
     this.discardViewportPanFrame();
     this.touchpadFinalMovePending = false;
     this.relativePointerSampleValid = false;
@@ -1559,6 +1589,11 @@ struct RemotePage {
     const zoom: number = Number(this.peerPreferences?.get('handheld-zoom') || '1');
     this.rememberedHandheldZoomScale = this.peerPreferences && !this.isPcDevice() && Number.isFinite(zoom) ?
       Math.max(0.5, Math.min(5, zoom)) : 1;
+    // Never send an old session's button release to the newly connected peer.
+    if (this.directTouchStart) {
+      this.clearLongPressTimer();
+      this.directTouchStart = undefined;
+    }
     this.resetViewportTransform();
     this.physicalMouseDeduplicator.clear();
     this.compatibilityLeftSequence = false;
@@ -1978,6 +2013,7 @@ struct RemotePage {
   }
 
   noteProjectedPhysicalPointer(): void {
+    this.directTapAnchor = undefined;
     if (this.remoteExternalDisplay) this.projectedPhysicalPointer = true;
   }
 
@@ -9279,6 +9315,8 @@ struct RemotePage {
   }
 
   setVirtualMouseEnabled(enabled: boolean): void {
+    if (this.directTouchStart || this.viewportPanActive) this.cancelActiveTouchGesture();
+    this.directTapAnchor = undefined;
     this.releaseVirtualMouseButtons();
     if (this.showVirtualMouse !== enabled) this.pointerDelivery?.invalidateQueuedMove();
     this.showVirtualMouse = enabled;
@@ -9475,7 +9513,9 @@ struct RemotePage {
   }
 
   cancelActiveTouchGesture(): void {
-    if (this.viewportPanActive) this.touchSequenceDraining = true;
+    if (this.viewportPanActive || this.directTouchStart) this.touchSequenceDraining = true;
+    this.directTapAnchor = undefined;
+    this.directTouchStart = undefined;
     this.remoteWheel.reset();
     this.touchpadFinalMovePending = false;
     this.discardViewportPanFrame();
@@ -9515,6 +9555,7 @@ struct RemotePage {
     const pointerCompatibilityEvent: boolean = event.source === SourceType.Mouse ||
       event.sourceTool === SourceTool.MOUSE || event.sourceTool === SourceTool.TOUCHPAD;
     if (pointerCompatibilityEvent) {
+      this.directTapAnchor = undefined;
       this.handlePointerCompatibilityTouch(event);
       return;
     }
@@ -9579,14 +9620,19 @@ struct RemotePage {
     if (event.touches.length <= 0) {
       if (this.isPanMode || (this.showVirtualMouse && this.isHandheldDevice())) {
         this.handleViewportPan(event);
+      } else if (this.inputMode === INPUT_MODE_TOUCH && event.type === TouchType.Up && event.changedTouches.length > 0) {
+        this.handleDirectTouch(event);
       } else {
-        this.finishSingleTouch(event.type === TouchType.Cancel);
+        this.finishSingleTouch(event.type === TouchType.Cancel ||
+          (this.inputMode === INPUT_MODE_TOUCH && event.type !== TouchType.Up));
       }
       this.ignoreTouchUntilNextDown = false;
       return;
     }
 
     if (event.touches.length >= 2) {
+      this.directTapAnchor = undefined;
+      this.directTouchStart = undefined;
       if (this.viewportPanActive) this.finishViewportPan();
       this.stopEdgeAutoPan();
       this.handleMultiTouch(event);
@@ -9814,17 +9860,26 @@ struct RemotePage {
   }
 
   handleDirectTouch(event: TouchEvent): void {
-    const localTouch = event.touches[0];
+    // ArkUI may remove the lifted finger from touches before delivering Up.
+    const localTouch = event.touches[0] ?? event.changedTouches[0];
+    const start = this.directTouchStart;
+    if (event.type !== TouchType.Down) {
+      if (!start) return; // Duplicate release, or a contact already cancelled.
+      if (localTouch.id !== start.id || event.type === TouchType.Cancel) {
+        this.finishDirectTouch(this.lastAbsX, this.lastAbsY, true);
+        return;
+      }
+    }
     const touch = this.touchGesturePoint(localTouch);
-    let remotePoint: RemotePoint = this.updatePointerFromLocal(localTouch.x, localTouch.y);
+    this.lastTouchX = touch.x;
+    this.lastTouchY = touch.y;
+    const remotePoint: RemotePoint = this.updatePointerFromLocal(localTouch.x, localTouch.y);
 
     if (event.type === TouchType.Down) {
+      if (start) this.directTapAnchor = undefined;
+      this.directTouchStart = { id: localTouch.id, x: touch.x, y: touch.y, time: Date.now() };
       this.beginLocalPointerGesture();
       this.requestRemoteInputFocus();
-      this.touchStartX = touch.x;
-      this.touchStartY = touch.y;
-      this.lastTouchX = touch.x;
-      this.lastTouchY = touch.y;
       this.pendingTapRemoteX = remotePoint.x;
       this.pendingTapRemoteY = remotePoint.y;
       this.touchMoved = false;
@@ -9833,11 +9888,10 @@ struct RemotePage {
       this.startRightClickTimer(remotePoint.x, remotePoint.y, 'direct_touch');
       this.showToolbar = true;
       this.resetToolbarTimer();
-    } else if (event.type === TouchType.Move) {
-      let movedX: number = touch.x - this.touchStartX;
-      let movedY: number = touch.y - this.touchStartY;
-      const distance: number = Math.hypot(movedX, movedY);
+    } else if (event.type === TouchType.Move && start) {
+      const distance: number = Math.hypot(touch.x - start.x, touch.y - start.y);
       if (distance >= TOUCH_TAP_SLOP && !this.touchTapSlopExceeded) {
+        this.directTapAnchor = undefined;
         this.touchTapSlopExceeded = true;
         this.clearLongPressTimer();
       }
@@ -9847,7 +9901,12 @@ struct RemotePage {
           this.sendLeftDown(this.pendingTapRemoteX, this.pendingTapRemoteY);
         }
       }
-      let now: number = Date.now();
+      // A tiny move between the two clicks must not hover a different target.
+      const now: number = Date.now();
+      const anchor = this.directTapAnchor;
+      if (anchor && !this.leftButtonHeld && start.time >= anchor.time && now - anchor.time <= DIRECT_DOUBLE_TAP_MS &&
+        Math.hypot(start.x - anchor.windowX, start.y - anchor.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE &&
+        Math.hypot(touch.x - anchor.windowX, touch.y - anchor.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE) return;
       if (now - this.lastMoveSentAt > 16) {
         this.lastMoveSentAt = now;
         const result: number | undefined = ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
@@ -9856,9 +9915,10 @@ struct RemotePage {
         }
       }
     } else if (event.type === TouchType.Up) {
-      this.finishDirectTouch(remotePoint.x, remotePoint.y, false);
-    } else if (event.type === TouchType.Cancel) {
-      this.finishDirectTouch(remotePoint.x, remotePoint.y, true);
+      const outside: boolean = !Number.isFinite(localTouch.x) || !Number.isFinite(localTouch.y) ||
+        localTouch.x < 0 || localTouch.y < 0 ||
+        localTouch.x >= this.getDisplayWidth() || localTouch.y >= this.getDisplayHeight();
+      this.finishDirectTouch(remotePoint.x, remotePoint.y, outside);
     }
   }
 
@@ -9915,20 +9975,69 @@ struct RemotePage {
   }
 
   finishDirectTouch(remoteX: number, remoteY: number, cancelled: boolean): void {
+    const start = this.directTouchStart;
+    if (!start) return;
+    this.directTouchStart = undefined;
     this.clearLongPressTimer();
+    const moved = this.touchMoved || this.touchTapSlopExceeded ||
+      Math.hypot(this.lastTouchX - start.x, this.lastTouchY - start.y) >= TOUCH_TAP_SLOP;
     if (this.leftButtonHeld) {
+      this.directTapAnchor = undefined;
       const result: number | undefined = ConnectionService.sendMouseEvent(remoteX, remoteY, 0);
       if (!this.showVirtualMouse && !this.relativeMouseEnabled) {
         this.pointerDelivery?.noteMove(remoteX, remoteY, result);
       }
       this.sendLeftUp(remoteX, remoteY);
-    } else if (!cancelled && !this.longPressTriggered && !this.touchMoved && !this.touchTapSlopExceeded) {
-      this.sendLeftClick(remoteX, remoteY);
+    } else if (!cancelled && !this.longPressTriggered && !moved) {
+      this.dispatchDirectTap(start, this.lastTouchX, this.lastTouchY, remoteX, remoteY);
+    } else {
+      this.directTapAnchor = undefined;
+      if (moved && !cancelled) this.pointerDelivery?.noteDirectTap('swipe');
     }
     this.longPressTriggered = false;
     this.touchMoved = false;
     this.touchTapSlopExceeded = false;
     this.endLocalPointerGesture();
+  }
+
+  dispatchDirectTap(start: TouchTapStart, windowX: number, windowY: number, x: number, y: number): void {
+    // The first click has already been dispatched. Snap only the second click;
+    // never delay a single tap, replay the first click or chain a third tap.
+    const previous = this.directTapAnchor;
+    this.directTapAnchor = undefined;
+    if (this.inputMode !== INPUT_MODE_TOUCH || this.relativeMouseEnabled || this.showVirtualMouse ||
+      !this.remotePageVisible || this.desktopWindowActive === false || this.displaySwitchActive ||
+      this.connectionStatus !== ConnectionStatus.CONNECTED || this.pipSurfaceOwned ||
+      !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= this.remoteWidth || y >= this.remoteHeight) return;
+    const now = Date.now();
+    const offsetY = this.offsetY + (this.showKeyboardPanel ? this.getKeyboardCanvasShiftY() : 0);
+    const sameTarget = previous && previous.generation === this.videoSessionGeneration &&
+      previous.display === this.currentDisplay && previous.width === this.remoteWidth && previous.height === this.remoteHeight &&
+      previous.viewportWidth === this.componentWidth && previous.viewportHeight === this.componentHeight &&
+      previous.zoom === this.zoomScale && previous.offsetX === this.offsetX && previous.offsetY === offsetY &&
+      previous.pan === this.isPanMode;
+    const withinTime = previous && start.time >= previous.time && now >= start.time &&
+      now - previous.time <= DIRECT_DOUBLE_TAP_MS;
+    if (previous && sameTarget && withinTime &&
+      Math.hypot(start.x - previous.windowX, start.y - previous.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE &&
+      Math.hypot(windowX - previous.windowX, windowY - previous.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE) {
+      this.lastAbsX = previous.x;
+      this.lastAbsY = previous.y;
+      this.remoteCursorAbsX = previous.x;
+      this.remoteCursorAbsY = previous.y;
+      this.updateCursorOverlayFromPosition(previous.x, previous.y);
+      const queued = this.sendLeftClick(previous.x, previous.y, 0, true);
+      this.pointerDelivery?.noteDirectTap(queued ? 'paired' : 'failed');
+      return;
+    }
+    if (!this.sendLeftClick(x, y, 0, true)) {
+      this.pointerDelivery?.noteDirectTap('failed');
+      return;
+    }
+    this.pointerDelivery?.noteDirectTap(!previous ? 'first' : !sameTarget ? 'changed' : !withinTime ? 'expired' : 'far');
+    this.directTapAnchor = { x, y, windowX, windowY, time: now, generation: this.videoSessionGeneration,
+      display: this.currentDisplay, width: this.remoteWidth, height: this.remoteHeight, viewportWidth: this.componentWidth,
+      viewportHeight: this.componentHeight, zoom: this.zoomScale, offsetX: this.offsetX, offsetY, pan: this.isPanMode };
   }
 
   isSecondTapNear(localX: number, localY: number): boolean {
@@ -9942,8 +10051,16 @@ struct RemotePage {
 
   startRightClickTimer(remoteX: number, remoteY: number, source: string = 'unknown'): void {
     this.clearLongPressTimer();
+    const contact = this.directTouchStart;
     const pointerGesture: number = source === 'touchpad' ? this.touchpadPointerGesture : 0;
-    this.longPressTimer = setTimeout(() => {
+    const timer: number = setTimeout(() => {
+      if (this.longPressTimer !== timer) return;
+      if (source === 'direct_touch' && (!contact || contact !== this.directTouchStart ||
+        !this.remotePageVisible || this.desktopWindowActive === false || this.connectionStatus !== ConnectionStatus.CONNECTED)) {
+        this.longPressTimer = -1;
+        return;
+      }
+      this.directTapAnchor = undefined;
       this.longPressTriggered = true;
       RustDeskNapi.appendDiagnosticLog('input', `right_click reason=long_press source=${source} delay_ms=600`);
       const useCurrentPointer: boolean = source === 'touchpad' && !this.relativeMouseEnabled;
@@ -9955,6 +10072,7 @@ struct RemotePage {
       ConnectionService.sendMouseEvent(x, y, 4);
       this.longPressTimer = -1;
     }, 600);
+    this.longPressTimer = timer;
   }
 
   clearLongPressTimer(): void {
@@ -9992,7 +10110,8 @@ struct RemotePage {
     }
   }
 
-  syncOrdinaryMouseButtonPosition(remoteX: number, remoteY: number, pointerGesture: number = 0): number {
+  syncOrdinaryMouseButtonPosition(remoteX: number, remoteY: number, pointerGesture: number = 0,
+    requireMove: boolean = false): number {
     if (this.desktopPaste) this.cancelClipboardShortcut();
     const gesture: number = pointerGesture > 0 ? pointerGesture : (this.pointerDelivery?.nextGesture() ?? 0);
     const validTarget: boolean = Number.isFinite(remoteX) && Number.isFinite(remoteY) && remoteX >= 0 &&
@@ -10002,28 +10121,30 @@ struct RemotePage {
       this.pointerDelivery?.noteResult('before_press', gesture, undefined, this.showVirtualMouse ? 'virtual' :
         this.relativeMouseEnabled ? 'relative' :
         this.connectionStatus !== ConnectionStatus.CONNECTED ? 'disconnected' : 'invalid_target');
-      return gesture;
+      return requireMove ? -1 : gesture;
     }
     // The host applies a button event at its current position. Carrying x/y
     // on that button event is not a substitute for the preceding move.
     const result: number | undefined = ConnectionService.sendMouseEvent(remoteX, remoteY, 0);
     this.pointerDelivery?.noteMove(remoteX, remoteY, result, 'before_press', gesture);
     this.pointerOrdinaryButtonMoveRequests++;
-    return gesture;
+    return requireMove && result !== 0 ? -1 : gesture;
   }
 
-  sendLeftClick(remoteX: number, remoteY: number, pointerGesture: number = 0): void {
+  sendLeftClick(remoteX: number, remoteY: number, pointerGesture: number = 0, requireMove: boolean = false): boolean {
     if (this.leftButtonHeld) {
       ConnectionService.sendMouseEvent(remoteX, remoteY, 2);
       this.leftButtonHeld = false;
       this.leftButtonHeldAt = 0;
       this.showLeftButtonHoldIndicator = false;
     }
-    const gesture: number = this.syncOrdinaryMouseButtonPosition(remoteX, remoteY, pointerGesture);
+    const gesture: number = this.syncOrdinaryMouseButtonPosition(remoteX, remoteY, pointerGesture, requireMove);
+    if (gesture < 0) return false;
     const press: number | undefined = ConnectionService.sendMouseEvent(remoteX, remoteY, 1);
     this.pointerDelivery?.noteResult('press', gesture, press);
-    ConnectionService.sendMouseEvent(remoteX, remoteY, 2);
+    const release: number | undefined = ConnectionService.sendMouseEvent(remoteX, remoteY, 2);
     this.rememberKeyboardInputAnchor(remoteX, remoteY, true);
+    return press === 0 && release === 0;
   }
 
   sendLeftDown(remoteX: number, remoteY: number, showHoldIndicator: boolean = true, pointerGesture: number = 0): void {
@@ -10078,6 +10199,13 @@ struct RemotePage {
   }
 
   releaseHeldMouseButtons(reason: string): void {
+    if (this.directTouchStart) {
+      this.clearLongPressTimer();
+      this.endLocalPointerGesture();
+    }
+    this.directTapAnchor = undefined;
+    this.directTouchStart = undefined;
+    this.viewportPanTap = undefined;
     if (this.foldPadButton > 0 || this.foldPadTouchId >= 0 || this.foldPadScroll || this.foldPadTapTimer >= 0) this.releaseFoldPadPointer();
     if (this.virtualMouseButtonTouchActive) this.releaseVirtualMouseButtons();
     let released: boolean = false;
@@ -10360,6 +10488,7 @@ struct RemotePage {
       return;
     }
 
+    this.directTapAnchor = undefined;
     this.stopEdgeAutoPan();
     this.clearLongPressTimer();
     this.clearTapTimer();
@@ -11230,12 +11359,12 @@ struct RemotePage {
 
   handleViewportPan(event: TouchEvent): void {
     if (event.type === TouchType.Up) {
+      if (!this.viewportPanActive) return; // A duplicate Up must not consume the first tap.
       const tap = this.viewportPanTap;
       const finger = tap ? (event.changedTouches.find((point: TouchObject) => point.id === tap.id) ??
         event.touches.find((point: TouchObject) => point.id === tap.id)) : undefined;
-      const wasActive = this.viewportPanActive;
       this.finishViewportPan();
-      if (wasActive && tap && finger && this.canTapDuringViewportPan() &&
+      if (tap && finger && this.canTapDuringViewportPan() &&
         Date.now() - tap.time <= VIEWPORT_PAN_TAP_MAX_MS) {
         const touch = this.touchGesturePoint(finger);
         if (Math.hypot(touch.x - tap.x, touch.y - tap.y) < TOUCH_TAP_SLOP &&
@@ -11244,13 +11373,16 @@ struct RemotePage {
           this.beginLocalPointerGesture();
           this.requestRemoteInputFocus();
           const remote = this.updatePointerFromLocal(finger.x, finger.y);
-          this.sendLeftClick(remote.x, remote.y);
+          this.dispatchDirectTap(tap, touch.x, touch.y, remote.x, remote.y);
           this.endLocalPointerGesture();
+          return;
         }
       }
+      this.directTapAnchor = undefined;
       return;
     }
     if (event.touches.length <= 0) {
+      this.directTapAnchor = undefined;
       this.finishViewportPan();
       return;
     }
@@ -11273,12 +11405,15 @@ struct RemotePage {
     if (event.type === TouchType.Move && this.viewportPanActive) {
       if (this.viewportPanTap) {
         if (event.touches[0].id !== this.viewportPanTap.id) {
+          this.directTapAnchor = undefined;
           this.finishViewportPan();
           return;
         }
         if (Math.hypot(touch.x - this.viewportPanTap.x, touch.y - this.viewportPanTap.y) < TOUCH_TAP_SLOP) return;
         // Once a stroke pans the canvas, it can never become a click on Up.
         // The first pan frame uses all the motion since Down.
+        this.directTapAnchor = undefined;
+        this.pointerDelivery?.noteDirectTap('swipe');
         this.viewportPanTap = undefined;
       }
       let deltaX: number = (touch.x - this.viewportPanLastX) * VIEWPORT_PAN_SPEED;
@@ -11289,6 +11424,7 @@ struct RemotePage {
       return;
     }
     if (event.type === TouchType.Cancel) {
+      this.directTapAnchor = undefined;
       this.finishViewportPan();
     }
   }
@@ -13933,6 +14069,7 @@ struct RemotePage {
   }
 
   refreshPcClipboardPermission(): void {
+    if (RustDeskNapi.pcObserver) return;
     if (!this.isPcDevice()) return;
     let state: string = 'undeclared';
     try {
@@ -13985,6 +14122,11 @@ struct RemotePage {
   }
 
   startClipboardSync(): void {
+    if (RustDeskNapi.pcObserver) {
+      this.clipboardSyncEnabled = false;
+      this.showFileToast('仅观看时不共享剪贴板');
+      return;
+    }
     this.pauseClipboardSync();
     // A copy made while sharing was switched off is not a new user action.
     if (this.isPcDevice()) RustDeskNapi.takeRemoteClipboardText();
@@ -14056,7 +14198,7 @@ struct RemotePage {
   }
 
   ensureClipboardSyncRunning(): void {
-    if (!this.clipboardSyncEnabled) return;
+    if (RustDeskNapi.pcObserver || !this.clipboardSyncEnabled) return;
     const pc: boolean = this.isPcDevice();
     const status: FileClipboardStatus = RustDeskNapi.getFileClipboardStatus();
     const session: number = status.session;
@@ -14110,12 +14252,14 @@ struct RemotePage {
   }
 
   clipboardCanAccess(): boolean {
+    if (RustDeskNapi.pcObserver) return false;
     return this.remotePageVisible && !this.isLeavingAfterDisconnect && this.clipboardSyncEnabled &&
       this.connectionStatus === ConnectionStatus.CONNECTED && !RemoteSessionBackgroundTask.isAppBackground() &&
       (!this.isPcDevice() || this.desktopWindowActive);
   }
 
   receiveClipboardSnapshot(): boolean {
+    if (RustDeskNapi.pcObserver) return false;
     const value: string = RustDeskNapi.takeRemoteClipboardText();
     if (!value.length) return false;
     // A peer may echo the most recent focus sync before or during Ctrl+V.
@@ -14140,6 +14284,7 @@ struct RemotePage {
   // During a quick switch to the destination app only finish an incoming
   // update. Never read local text, offer files or dispatch input while blurred.
   clipboardCanFinishReceive(): boolean {
+    if (RustDeskNapi.pcObserver) return false;
     const elapsed: number = Date.now() - this.clipboardInactiveAt;
     return this.isPcDevice() && !this.desktopWindowActive && this.desktopWindowVisible === true &&
       this.clipboardInactiveAt > 0 && elapsed >= 0 && elapsed <= 800 &&
@@ -14226,6 +14371,7 @@ struct RemotePage {
   }
 
   handlePcClipboardPasteKey(hid: number, action: number, source: string, eventModifiers?: number): boolean {
+    if (RustDeskNapi.pcObserver) return false;
     if ((hid !== 0x19 && hid !== 0x06) || !this.isPcDevice()) return false;
     // A Mac Map-mode key uses the current hardware flags, not the modifier
     // snapshot. Keep Cmd+C atomic too. Do not turn a terminal Ctrl+C into Copy.
@@ -14716,7 +14862,7 @@ struct RemotePage {
   async pollClipboardSync(): Promise<void> {
     if (this.clipboardTimer !== -1) clearTimeout(this.clipboardTimer);
     this.clipboardTimer = -1;
-    if (!this.clipboardSyncEnabled || this.clipboardPolling || this.connectionStatus !== ConnectionStatus.CONNECTED) {
+    if (RustDeskNapi.pcObserver || !this.clipboardSyncEnabled || this.clipboardPolling || this.connectionStatus !== ConnectionStatus.CONNECTED) {
       return;
     }
     if ((RustDeskNapi.getInputCapabilities() & 4) !== 0 && !this.waylandTextAllowed) {
@@ -15025,6 +15171,7 @@ struct RemotePage {
   }
 
   refreshFileClipboardStatus(): void {
+    if (RustDeskNapi.pcObserver) return;
     const status: FileClipboardStatus = RustDeskNapi.getFileClipboardStatus();
     const previous: string = this.fileClipboardStatus.phase;
     this.fileClipboardStatus = status;

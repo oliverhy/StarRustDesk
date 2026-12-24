@@ -44,8 +44,11 @@ extern "C" int32_t pc_host_record(const uint8_t* scope, uint8_t* record, size_t 
     int32_t status = -1;
     if (result.count == 1 && result.results) {
         const auto* raw = OH_Asset_ParseAttr(result.results, ASSET_TAG_SECRET);
-        if (raw && raw->value.blob.data && raw->value.blob.size == size) {
-            std::memcpy(record, raw->value.blob.data, size);
+        const bool legacy = raw && raw->value.blob.data && raw->value.blob.size == 186 &&
+            raw->value.blob.data[0] == 1 && size == 388;
+        if (raw && raw->value.blob.data && (raw->value.blob.size == size || legacy)) {
+            std::memset(record, 0, size);
+            std::memcpy(record, raw->value.blob.data, raw->value.blob.size);
             status = 0;
         }
     }

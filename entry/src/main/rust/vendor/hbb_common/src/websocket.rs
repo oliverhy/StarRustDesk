@@ -196,7 +196,11 @@ impl WsFramedStream {
 
     #[inline]
     pub fn set_key(&mut self, key: Key) {
-        self.encrypt = Some(Encrypt::new(key));
+        self.set_peer_cipher(Encrypt::new(key));
+    }
+
+    pub(crate) fn set_peer_cipher(&mut self, cipher: Encrypt) {
+        self.encrypt = Some(cipher);
     }
 
     #[inline]
@@ -213,7 +217,7 @@ impl WsFramedStream {
     pub async fn send_raw(&mut self, msg: Vec<u8>) -> ResultType<()> {
         let mut msg = msg;
         if let Some(key) = self.encrypt.as_mut() {
-            msg = key.enc(&msg);
+            msg = key.enc(&msg)?;
         }
         self.send_bytes(Bytes::from(msg)).await
     }
@@ -255,6 +259,9 @@ impl WsFramedStream {
                         }
                     }
                     return Some(Ok(bytes));
+                }
+                WsMessage::Text(_) if self.encrypt.is_some() => {
+                    return Some(Err(Error::new(ErrorKind::InvalidData, "unexpected text on encrypted stream")));
                 }
                 WsMessage::Text(text) => {
                     let bytes = BytesMut::from(text.as_bytes());

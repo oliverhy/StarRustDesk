@@ -1,3 +1,4 @@
+import { desk, DeskButton, DeskIcon } from '../widget/PcDeskControls'
 import { readableInputHeight } from '../theme/ReadableLayout'
 import { ReadableButtonModifier } from '../theme/ReadableButtonModifier'
 import { ButtonShapeModifier } from '../theme/ButtonShapeModifier'
@@ -89,6 +90,14 @@ class ConnectionSaveConflict extends Error {}
 
 @Component
 export struct ConnectionPage {
+  @Prop pcPane: boolean = false
+  @State private pcOptions: boolean = false
+  @State private pcManage: boolean = false
+  @Prop pcRelay: boolean = false
+  @Prop pcWatch: boolean = false
+  onPcOptions?: (watch: boolean, relay: boolean) => void
+  pcDialTicket?: (target: string) => number
+  beforeRemote?: (target: string, ticket: number) => boolean
   @StorageLink('sunshineTestAvailable') private sunshineAvailable: boolean = false
   @StorageLink('sunshineTestEnabled') private sunshineEnabled: boolean = false
   @Prop @Watch('onLanTabChanged') homeTabActive: boolean = true
@@ -432,8 +441,138 @@ export struct ConnectionPage {
     }
   }
 
+  @Builder
+  pcSaved(item: SavedConnectionInfo, index: number) {
+    Row({ space: 12 }) {
+      Image('resource://RAWFILE/pc/device' + (index % 3) + '.svg')
+        .width(65).height(49).objectFit(ImageFit.Contain).draggable(false)
+      Column({ space: 6 }) {
+        Text(this.savedCompactDisplayName(item)).fontSize(15).fontWeight(600).maxLines(1)
+          .textOverflow({ overflow: TextOverflow.Ellipsis }).fontColor(desk(this.isDarkMode).ink)
+        Row({ space: 7 }) {
+          Row().width(7).height(7).borderRadius(4).backgroundColor(this.peerOnlineStateColor(item.remoteId, item.serverScope ?? ''))
+          Text(item.remoteId.replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3')).fontSize(13)
+            .fontColor(desk(this.isDarkMode).dim).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+        }
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      DeskButton({ label: '连接', extent: 36, active: !this.isConnecting, action: () => { this.connectSavedConnection(item) } })
+      this.buildSavedConnectionMoreButton(item, true)
+    }.width('100%').height(80)
+      .border({ width: { top: index === 0 ? 0 : 1 }, color: desk(this.isDarkMode).rule })
+  }
+
+  @Builder
+  pcConnection() {
+    Scroll() {
+      Column({ space: 18 }) {
+        if (this.showUpdateBanner) { this.buildUpdateBanner() }
+        if (this.homeTabActive && this.showProConnectionNotice && !this.isUsingPublicServer) {
+          this.buildProConnectionNotice()
+        }
+        Column({ space: 16 }) {
+          Row() {
+            Text('连接远端').fontSize(19).fontWeight(700).fontColor(desk(this.isDarkMode).ink)
+            Blank()
+            Row({ space: 6 }) {
+              DeskIcon({ name: 'controls', tint: desk(this.isDarkMode).dim, extent: 16 })
+              Text('连接选项').fontSize(13).fontWeight(500).fontColor(desk(this.isDarkMode).dim)
+              DeskIcon({ name: this.pcOptions ? 'close' : 'down', tint: desk(this.isDarkMode).dim, extent: 14 })
+            }.height(32).borderRadius(10).padding({ left: 6, right: 6 }).hoverEffect(HoverEffect.Highlight)
+              .onClick(() => { this.getUIContext().animateTo({ duration: 265, curve: Curve.FastOutSlowIn }, () => {
+                this.pcOptions = !this.pcOptions
+              }) })
+          }.width('100%')
+          Row({ space: 10 }) {
+            Row() {
+              DeskIcon({ name: 'pc', tint: desk(this.isDarkMode).dim, extent: 19 })
+              TextInput({ text: this.remoteId, placeholder: '输入远端 ID / IP' }).layoutWeight(1)
+                .backgroundColor(Color.Transparent).fontSize(15).fontColor(desk(this.isDarkMode).ink)
+                .placeholderColor(desk(this.isDarkMode).dim).height(46).maxLength(64)
+                .padding({ left: 11, right: 6 }).enterKeyType(EnterKeyType.Go)
+                .onChange((value: string) => { this.onRemoteIdChanged(value) })
+                .onSubmit(() => { this.onConnect() })
+            }.layoutWeight(1).padding({ left: 15 }).height(48).borderRadius(14)
+              .border({ width: 1, color: desk(this.isDarkMode).rule }).backgroundColor(desk(this.isDarkMode).well)
+            DeskButton({ label: this.isConnecting ? '连接中' : '连接', icon: 'go', tone: 'main', extent: 48,
+              active: !this.isConnecting, action: () => { this.onConnect() } })
+          }.width('100%')
+          if (!this.pcOptions && (this.pcWatch || this.pcRelay)) {
+            Text((this.pcWatch ? '仅观看' : '远程控制') + ' · ' + (this.pcRelay ? '强制中继' : '自动选路'))
+              .fontSize(13).fontColor(desk(this.isDarkMode).blue).width('100%')
+          }
+          if (this.pcOptions) {
+            this.pcOption('操作方式', 'mouse', '远程控制', '仅观看', this.pcWatch)
+            this.pcOption('连接路径', 'wifi', '自动', '强制中继', this.pcRelay)
+            Row() {
+              DeskButton({ label: '管理连接', extent: 34, icon: 'devices', action: () => { this.pcManage = !this.pcManage } })
+              Blank()
+              this.buildQuickConnectionMenu()
+            }.width('100%')
+          }
+          if (this.connectionStatusText || this.isConnecting) { this.buildConnectionStatus() }
+        }.width('100%').padding(22).borderRadius(21).backgroundColor(desk(this.isDarkMode).paper)
+          .border({ width: 1, color: desk(this.isDarkMode).rule })
+        if (this.pcManage) {
+          DeskButton({ label: '返回精简列表', icon: 'back', action: () => { this.pcManage = false } })
+          this.buildSavedConnections()
+          this.buildLanDiscovery()
+          this.buildSunshineEntry()
+        } else {
+          Column() {
+            Row({ space: 7 }) {
+              Text('已保存连接').fontSize(19).fontWeight(700).fontColor(desk(this.isDarkMode).ink)
+              Text(this.filteredSavedConnectionCount().toString()).fontSize(13).fontWeight(600)
+                .padding({ left: 9, right: 9, top: 3, bottom: 3 }).borderRadius(14)
+                .fontColor(desk(this.isDarkMode).blue).backgroundColor(desk(this.isDarkMode).soft)
+              Blank()
+              DeskButton({ icon: this.savedConnectionSearchExpanded ? 'close' : 'search', tone: 'plain', extent: 34,
+                hint: '搜索已保存连接', action: () => { this.toggleSavedConnectionSearch() } })
+              DeskButton({ icon: 'plus', tone: 'plain', extent: 34, hint: '添加连接',
+                action: () => { this.openNewSavedConnection() } })
+            }.width('100%').margin({ bottom: 8 })
+            if (this.savedConnectionSearchExpanded) { this.buildSavedConnectionSearchField() }
+            if (this.filteredSavedConnectionCount() === 0) {
+              Text(this.savedConnectionSearch ? '没有匹配的设备' : '暂无已保存连接')
+                .fontSize(14).fontColor(desk(this.isDarkMode).dim).margin({ top: 35, bottom: 25 })
+              DeskButton({ label: '查找局域网设备', icon: 'wifi', action: () => { this.pcManage = true } })
+            } else {
+              ForEach(this.savedConnections.filter((it: SavedConnectionInfo) => this.matchesSavedConnectionSearch(it)),
+                (item: SavedConnectionInfo, i: number) => { this.pcSaved(item, i) },
+                (item: SavedConnectionInfo, i: number) => item.id + ':' + i + ':' + this.savedConnectionsVersion)
+            }
+          }.width('100%').constraintSize({ minHeight: 300 }).padding({ left: 22, right: 22, top: 16, bottom: 10 })
+            .backgroundColor(desk(this.isDarkMode).paper).borderRadius(21)
+            .border({ width: 1, color: desk(this.isDarkMode).rule })
+        }
+      }.width('100%').padding({ bottom: 14 })
+    }.align(Alignment.Top).height('100%').width('100%').scrollBar(BarState.Auto).edgeEffect(EdgeEffect.Spring)
+  }
+
+  @Builder
+  pcOption(title: string, icon: string, first: string, second: string, chosen: boolean) {
+    Row({ space: 8 }) {
+      DeskIcon({ name: icon, tint: desk(this.isDarkMode).blue })
+      Text(title).fontSize(14).fontColor(desk(this.isDarkMode).ink).layoutWeight(1)
+      Row() {
+        ForEach([first, second], (label: string, i: number) => {
+          Text(label).fontSize(13).height(30).padding({ left: 12, right: 12 }).borderRadius(10)
+            .fontColor((i === 1) === chosen ? desk(this.isDarkMode).blue : desk(this.isDarkMode).dim)
+            .backgroundColor((i === 1) === chosen ? desk(this.isDarkMode).paper : Color.Transparent)
+            .onClick(() => {
+              if (this.isConnecting || this.preparingAccount) return
+              if (this.onPcOptions) this.onPcOptions(icon === 'wifi' ? this.pcWatch : i === 1,
+                icon === 'wifi' ? i === 1 : this.pcRelay)
+            })
+        }, (label: string) => label + chosen.toString())
+      }.padding(4).borderRadius(12).backgroundColor(desk(this.isDarkMode).well)
+    }.width('100%')
+  }
+
   build() {
     Stack({ alignContent: Alignment.Center }) {
+      if (this.pcPane) {
+        this.pcConnection()
+      } else {
       Column() {
         if (this.showUpdateBanner) {
           this.buildUpdateBanner()
@@ -518,6 +657,7 @@ export struct ConnectionPage {
       .padding({ left: this.pageWidth >= 820 ? 32 : RustDeskTheme.PAGE_PADDING, right: this.pageWidth >= 820 ? 32 : RustDeskTheme.PAGE_PADDING })
       .alignItems(HorizontalAlign.Center)
 
+      }
       if (this.isWideDeviceLayout() && this.tabletEditorVisible) {
         Row() {
           Column()
@@ -532,7 +672,7 @@ export struct ConnectionPage {
             .width('100%')
             .padding({ left: 16, right: 16, top: 20, bottom: 94 })
           }
-          .width(Math.min(440, this.pageWidth * 0.48))
+          .width(Math.min(440, this.pageWidth * (this.pcPane ? 0.96 : 0.48)))
           .height('100%')
           .align(Alignment.Top)
           .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE)
@@ -601,6 +741,7 @@ export struct ConnectionPage {
   }
 
   isWideDeviceLayout(): boolean {
+    if (this.pcPane) return true
     if (this.pageWidth < 820) return false
     return deviceInfo.deviceType === '2in1' || deviceInfo.deviceType === 'pc' ||
       deviceInfo.deviceType === 'desktop' ||
@@ -2558,6 +2699,8 @@ export struct ConnectionPage {
       return
     }
     if (!requested && !this.quickEndpointReady(fileOnly)) return
+    const watch = this.pcPane && this.pcWatch
+    const relay = this.pcPane && this.pcRelay
     const request: SavedConnectionRequest = requested ?? this.requestForCurrentForm()
     let password: string = requested === undefined ? this.connectionPasswordForUse() : request.draft.password
     if (request.lanDiscovery === true && !await this.lanDiscovery.isCurrentNetwork()) {
@@ -2597,26 +2740,41 @@ export struct ConnectionPage {
       this.connectionStatusColor = RustDeskTheme.ERROR
       return
     }
+    const target = linked ?? peerId
+    let ticket = -1
+    if (this.pcPane) {
+      if (!RustDeskNapi.validPcTarget(target)) {
+        this.connectionStatusText = '请输入有效的设备 ID 或直连地址'
+        this.connectionStatusColor = RustDeskTheme.ERROR
+        return
+      }
+      ticket = this.pcDialTicket ? this.pcDialTicket(target) : -1
+      if (ticket < 0) {
+        this.connectionStatusText = '请检查是否输入了本机 ID，或本机正有连接请求'
+        this.connectionStatusColor = RustDeskTheme.ERROR
+        return
+      }
+    }
     // The native session prompts only after the peer challenge and initial
     // login write. The same connection remains available for remote approval.
     if (peerId.length > 0 && !this.isConnecting) {
       this.isConnecting = true
       this.connectionStatusText = translate('Connecting...', this.uiLanguage)
       this.connectionStatusColor = RustDeskTheme.WARNING
-      AppStorage.setOrCreate<string>('connectedPeerId', linked ?? peerId)
+      if (!this.pcPane) AppStorage.setOrCreate<string>('connectedPeerId', target)
       this.preparingAccount = true
       let status: ConnectionStatus
       try {
         const selectedMatchesPeer: boolean = this.savedConnections.some((item: SavedConnectionInfo) =>
           item.id === request.savedId && SavedConnectionEditing.sameEndpoint(item.remoteId, peerId))
-        if (request.draft.autoUnlock && selectedMatchesPeer && request.draft.osPassword.length === 0 &&
+        if (!watch && request.draft.autoUnlock && selectedMatchesPeer && request.draft.osPassword.length === 0 &&
           !RemoteSecurityStore.isCurrentServer(request.savedId)) {
           RustDeskNapi.appendDiagnosticLog('remote-security', 'auto_unlock_skipped server_configuration_changed')
         }
         const security: RemoteSecurityOptions = {
           lockAfterDisconnect: request.draft.lockAfterDisconnect,
           privacyMode: request.draft.privacyMode,
-          autoUnlock: request.draft.autoUnlock && request.draft.lockAfterDisconnect && selectedMatchesPeer &&
+          autoUnlock: !watch && request.draft.autoUnlock && request.draft.lockAfterDisconnect && selectedMatchesPeer &&
             (request.draft.osPassword.length > 0 || RemoteSecurityStore.isCurrentServer(request.savedId))
         }
         const osPassword: string = security.autoUnlock ?
@@ -2632,10 +2790,23 @@ export struct ConnectionPage {
         const originalSnapshot = original === undefined ? undefined : this.cloneSavedConnections([original])[0]
         const usedSavedPassword: boolean = request.draft.passwordMode === 'keep' && password.length > 0 &&
           originalSnapshot !== undefined && originalSnapshot.password === password
+        const beforeDial = (): boolean => {
+          if (!this.savePageActive || !this.homeTabActive || !this.preparingAccount || !this.beforeRemote ||
+            this.pcWatch !== watch || this.pcRelay !== relay || !this.savedConnectionsCurrent() ||
+            this.currentConnectionScope() !== request.serverScope ||
+            (!requested && this.normalizeRemoteId(this.remoteId) !== peerId) || !this.beforeRemote(target, ticket)) return false
+          AppStorage.setOrCreate<string>('connectedPeerId', target)
+          return true
+        }
+        if (this.pcPane && (!this.savePageActive || !this.homeTabActive || !this.preparingAccount)) {
+          this.isConnecting = false
+          this.preparingAccount = false
+          return
+        }
         status = await ConnectionService.connect(linked ?? peerId, password, request.draft.performancePreset, fileOnly,
           security, osPassword, request.lanDiscovery === true, undefined, linked !== undefined,
           (verified: string): Promise<void> => this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified),
-          usedSavedPassword)
+          usedSavedPassword, relay, watch, this.pcPane ? beforeDial : undefined)
       } catch (_error) {
         this.preparingAccount = false
         this.connectionStatusText = _error instanceof ApiFailure ? _error.message :

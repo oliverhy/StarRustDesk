@@ -83,6 +83,15 @@ export default class EntryAbility extends UIAbility {
     try { SystemBarTheme.attach(windowStage.getMainWindowSync()); } catch (_e) {}
     RustDeskNapi.appendDiagnosticLog('app', 'window_stage_create')
     hilog.info(DOMAIN, 'testTag', '%{public}s', 'Ability onWindowStageCreate');
+    if (PcHostDemo.desktopHome) {
+      windowStage.loadContent('pages/PcHostPage', (err) => {
+        if (err.code) {
+          RustDeskNapi.appendDiagnosticLog('app', 'pc_home_unavailable')
+          windowStage.loadContent('pages/HomePage', () => {})
+        }
+      })
+      return
+    }
     windowStage.loadContent('pages/HomePage', (err) => {
       if (err.code) {
         RustDeskNapi.appendDiagnosticLog('app', `load_content_failed code=${err.code}`)

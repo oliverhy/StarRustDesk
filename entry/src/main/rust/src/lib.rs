@@ -15,6 +15,8 @@ mod session_recovery;
 mod multi_display_routing;
 mod display_controls;
 mod peer_password;
+mod peer_kx;
+mod observer;
 mod trusted_device;
 use file_transfer_state::{TransferWatchdog, UploadTransferState, TRANSFER_IDLE_TIMEOUT};
 use performance::PerformanceConfig;
@@ -49,7 +51,7 @@ use hbb_common::message_proto::{
     Clipboard, ClipboardFormat, CodecAbility, ControlKey, CursorData, EncodedVideoFrames,
     FileAction, FileTransfer, FileTransferCancel, FileTransferSendConfirmRequest, Hash, IdPk,
     KeyEvent, KeyboardMode, LoginRequest, Message as PeerMessage, Misc, MouseEvent,
-    OSLogin, OptionMessage, PublicKey, ReadDir, SupportedDecoding, SwitchDisplay, TestDelay,
+    OptionMessage, PublicKey, ReadDir, SupportedDecoding, SwitchDisplay, TestDelay,
     TogglePrivacyMode, VideoFrame,
 };
 use hbb_common::protobuf::MessageField;
@@ -165,9 +167,14 @@ fn trusted_store() -> Arc<dyn trusted_device::CredentialStore> {
 
 // Serialize session replacement with credential persistence and 2FA dispatch.
 fn advance_session() -> u64 {
+    advance_session_with_mode(false)
+}
+
+fn advance_session_with_mode(view_only: bool) -> u64 {
     let mut state = TRUSTED_SESSION.lock().unwrap_or_else(|e| e.into_inner());
     *state = None;
     let id = SESSION_ID.fetch_add(1, Ordering::SeqCst) + 1;
+    observer::begin(id, view_only);
     if let Ok(mut gate) = PEER_PASSWORD_GATE.lock() {
         *gate = peer_password::PeerPasswordGate::new(id);
     }
@@ -729,7 +736,7 @@ pub extern "C" fn rust_connect(
 ) -> i32 {
     connect_impl(peer_id, password, rendezvous_server, relay_server, server_key, client_hwid,
         client_id, force_relay, allow_insecure_fallback, file_only, lock_after_disconnect,
-        privacy_mode, os_password, transport_policy, None)
+        privacy_mode, os_password, transport_policy, None, false)
 }
 
 struct BookCredential {
@@ -772,7 +779,7 @@ pub extern "C" fn rust_connect_with_address_book(
         return -37;
     };
     connect_impl(peer_id, std::ptr::null(), rendezvous_server, relay_server, server_key, client_hwid,
-        client_id, force_relay, INSECURE_NONE, 0, 0, 0, std::ptr::null(), transport_policy, Some(credential))
+        client_id, force_relay, INSECURE_NONE, 0, 0, 0, std::ptr::null(), transport_policy, Some(credential), false)
 }
 
 fn connect_impl(
@@ -781,6 +788,7 @@ fn connect_impl(
     client_id: *const c_char, force_relay: i32, allow_insecure_fallback: i32, file_only: i32,
     lock_after_disconnect: i32, privacy_mode: i32, os_password: *const c_char, transport_policy: i32,
     book_credential: Option<BookCredential>,
+    view_only: bool,
 ) -> i32 {
     if peer_id.is_null() {
         return -1;
@@ -804,7 +812,7 @@ fn connect_impl(
         return -37;
     }
     emit_event("rust_connect entered");
-    let session_id = advance_session();
+    let session_id = advance_session_with_mode(view_only);
     PROTOCOL_SESSION_ID.store(new_protocol_session_id(), Ordering::SeqCst);
     CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
     CONNECTION_ROUTE.store(0, Ordering::SeqCst);
@@ -1830,6 +1838,7 @@ pub extern "C" fn rust_get_input_capabilities() -> i32 {
 
 #[no_mangle]
 pub extern "C" fn rust_set_input_modes(mode: i32, relative: i32) -> i32 {
+    if observer::active() { return -1; }
     if !(0..=2).contains(&mode) { return -1; }
     INPUT_KEYBOARD_MODE.store(mode, Ordering::SeqCst);
     INPUT_RELATIVE_MOUSE.store(relative != 0 && rust_get_input_capabilities() & 2 != 0, Ordering::SeqCst);
@@ -2436,6 +2445,7 @@ pub extern "C" fn rust_send_2fa(code: *const c_char, client_hwid: *const c_char,
 
 #[no_mangle]
 pub extern "C" fn rust_request_remote_directory(path: *const c_char) -> i32 {
+    if observer::active() { return -1; }
     let Some(mut path) = cstr_to_string(path) else {
         return -1;
     };
@@ -2484,6 +2494,7 @@ fn safe_remote_operation_path(path: &str) -> bool {
 
 #[no_mangle]
 pub extern "C" fn rust_remote_file_operation(kind: i32, path: *const c_char, name: *const c_char) -> i32 {
+    if observer::active() { return -1; }
     use hbb_common::message_proto::{FileDirCreate, FileRemoveDir, FileRemoveFile, FileRename};
     let Some(path) = cstr_to_string(path) else { return -1; };
     let name = cstr_to_string(name).unwrap_or_default();
@@ -2560,6 +2571,7 @@ pub extern "C" fn rust_start_file_upload(
     file_name: *const c_char,
     remote_directory: *const c_char,
 ) -> i32 {
+    if observer::active() { return -1; }
     let Some(local_path) = cstr_to_string(local_path) else {
         return -1;
     };
@@ -2630,6 +2642,7 @@ pub extern "C" fn rust_start_file_download_batch(
     requests_json: *const c_char,
     local_root: *const c_char,
 ) -> i32 {
+    if observer::active() { return -1; }
     let Some(requests_json) = cstr_to_string(requests_json) else {
         return -1;
     };
@@ -2733,6 +2746,7 @@ pub extern "C" fn rust_cancel_file_transfer() -> i32 {
 }
 
 fn ensure_file_session() -> Option<Sender<QueuedPeerCommand>> {
+    if observer::active() { return None; }
     if !CONNECTION_ACTIVE.load(Ordering::SeqCst) {
         return None;
     }
@@ -3263,7 +3277,7 @@ fn build_file_login(
         my_platform: "HarmonyOS".to_string(),
         session_id: PROTOCOL_SESSION_ID.load(Ordering::SeqCst),
         version: "1.2.0".to_string(),
-        os_login: MessageField::some(OSLogin::new()),
+        // No OS credentials: an empty OSLogin still requests system login on strict peers.
         hwid: config.client_hwid.clone().into(),
         ..Default::default()
     };
@@ -3298,13 +3312,14 @@ fn file_clipboard_state() -> &'static Mutex<file_clipboard::State> {
 }
 
 fn clipboard_permission_revision(session: u64) -> Option<u32> {
+    if observer::watching(session) { return None; }
     let state = file_clipboard_state().lock().ok()?;
     if session != SESSION_ID.load(Ordering::SeqCst) { return None; }
     state.text_revision(session)
 }
 
 fn can_exchange_file_clipboard(session: u64) -> bool {
-    SESSION_ID.load(Ordering::SeqCst) == session &&
+    !observer::watching(session) && SESSION_ID.load(Ordering::SeqCst) == session &&
         CONNECTION_ACTIVE.load(Ordering::SeqCst) &&
         PEER_E2EE.load(Ordering::SeqCst) &&
         !FILE_ONLY_SESSION.load(Ordering::SeqCst)
@@ -6318,6 +6333,7 @@ async fn secure_transport_with_recovery(
     context: &PeerSecurityRecoveryContext<'_>,
 ) -> Result<(ConnectedTransport, bool), i32> {
     let mut retried = false;
+    let mut kx = peer_kx::Negotiation::default();
     loop {
         if context.current_session.load(Ordering::SeqCst) != context.session_id {
             emit_event("rv_diag phase=peer_security_retry outcome=cancelled");
@@ -6329,8 +6345,8 @@ async fn secure_transport_with_recovery(
         context.attempt_transport.store(selected.transport, Ordering::SeqCst);
         emit_event(&format!("rv_diag phase=peer_security_retry action=handshake route={} attempt={}",
             selected.route, if retried { 2 } else { 1 }));
-        match secure_peer_connection(context.peer, context.signed_id_pk, context.key,
-            &mut selected.stream, context.insecure_reason).await {
+        match secure_peer_attempt(context.peer, context.signed_id_pk, context.key,
+            &mut selected.stream, context.insecure_reason, READ_TIMEOUT, &mut kx).await {
             Ok(encrypted) => {
                 if retried && !encrypted {
                     // Defensive invariant: automatic recovery is encrypted only.
@@ -6425,6 +6441,19 @@ async fn secure_peer_connection_with_timeout(
     insecure_reason: i32,
     timeout_ms: u64,
 ) -> Result<bool, hbb_common::anyhow::Error> {
+    let mut kx = peer_kx::Negotiation::default();
+    secure_peer_attempt(peer_id, signed_id_pk, key, conn, insecure_reason, timeout_ms, &mut kx).await
+}
+
+async fn secure_peer_attempt(
+    peer_id: &str,
+    signed_id_pk: &[u8],
+    key: &str,
+    conn: &mut Stream,
+    insecure_reason: i32,
+    timeout_ms: u64,
+    kx: &mut peer_kx::Negotiation,
+) -> Result<bool, hbb_common::anyhow::Error> {
     emit_event(&format!("rv_diag phase=peer_security signature_present={} insecure_reason={}",
         !signed_id_pk.is_empty(), insecure_reason));
     let rs_pk = get_rs_pk(if key.is_empty() { RS_PUB_KEY } else { key });
@@ -6509,15 +6538,15 @@ async fn secure_peer_connection_with_timeout(
         hbb_common::bail!("expected signed id");
     };
 
-    match decode_id_pk(&signed_id.id, &sign_pk) {
-        Ok((id, their_pk_b)) if id == peer_id => {
-            let (asymmetric_value, symmetric_value, key) = create_symmetric_key_msg(their_pk_b);
+    match verified_identity(&signed_id.id, &sign_pk) {
+        Ok(identity) if identity.id == peer_id => {
+            if let Stream::WebRTC(channel) = conn {
+                let fingerprint = channel.remote_dtls_fingerprint().await.ok();
+                peer_kx::verify_dtls(&identity, fingerprint.as_deref())?;
+            }
+            let prepared = kx.prepare(&identity, conn.is_webrtc())?;
             let mut msg_out = PeerMessage::new();
-            msg_out.set_public_key(PublicKey {
-                asymmetric_value,
-                symmetric_value,
-                ..Default::default()
-            });
+            msg_out.set_public_key(prepared.response);
             let started = Instant::now();
             let mut io_kind = "none";
             match tokio::time::timeout(Duration::from_millis(timeout_ms), conn.send(&msg_out)).await {
@@ -6533,10 +6562,18 @@ async fn secure_peer_connection_with_timeout(
                     error.label(), io_kind, started.elapsed().as_millis()));
                 error
             })?;
-            conn.set_key(key);
+            // The PublicKey response itself is sent in the original framing.
+            // Commit the negotiated keys only after that write succeeded.
+            if let Some(cipher) = prepared.cipher {
+                conn.set_peer_cipher(cipher)?;
+            }
+            if !conn.is_secured() {
+                hbb_common::bail!("peer cipher not active");
+            }
+            emit_event(&format!("rv_diag phase=peer_kx outcome=negotiated mode={}", prepared.mode));
             emit_event("secure peer: encrypted stream enabled");
         }
-        Ok((_, _)) => {
+        Ok(_) => {
             emit_event("secure peer: rejected reason=peer_id_mismatch");
             hbb_common::bail!("peer signed id mismatch");
         }
@@ -6563,12 +6600,16 @@ fn get_pk(bytes: &[u8]) -> Option<[u8; 32]> {
     Some(pk)
 }
 
+fn verified_identity(signed: &[u8], key: &sign::PublicKey) -> hbb_common::ResultType<IdPk> {
+    let verified = verify_signed_payload(signed, key)?;
+    Ok(IdPk::parse_from_bytes(&verified)?)
+}
+
 fn decode_id_pk(
     signed: &[u8],
     key: &sign::PublicKey,
 ) -> Result<(String, [u8; 32]), hbb_common::anyhow::Error> {
-    let verified = verify_signed_payload(signed, key)?;
-    let res = IdPk::parse_from_bytes(&verified)?;
+    let res = verified_identity(signed, key)?;
     let Some(pk) = get_pk(&res.pk) else {
         hbb_common::bail!("wrong public key length");
     };
@@ -6590,10 +6631,11 @@ fn create_symmetric_key_msg(
     secretbox::Key,
 ) {
     let their_pk_b = box_::PublicKey(their_pk_b);
-    let (our_pk_b, out_sk_b) = box_::gen_keypair();
+    let (our_pk_b, mut out_sk_b) = box_::gen_keypair();
     let key = secretbox::gen_key();
     let nonce = box_::Nonce([0_u8; box_::NONCEBYTES]);
     let sealed_key = box_::seal(&key.0, &nonce, &their_pk_b, &out_sk_b);
+    zeroize::Zeroize::zeroize(&mut out_sk_b.0);
     (Vec::from(our_pk_b.0).into(), sealed_key.into(), key)
 }
 
@@ -6676,7 +6718,8 @@ fn spawn_receive_loop(session_id: u64, mut stream: Stream, kcp_guard: Option<Kcp
                             | QueuedPeerCommand::CancelTransfer { session_id }
                             | QueuedPeerCommand::Close { session_id, .. } => *session_id,
                         };
-                        if SESSION_ID.load(Ordering::SeqCst) != command_session_id {
+                        if SESSION_ID.load(Ordering::SeqCst) != command_session_id ||
+                            !observer::allows_command(command_session_id, &command) {
                             if let QueuedPeerCommand::ImeEdit { edit_id, .. } = &command {
                                 emit_event(&format!("input-ime: edit={edit_id} phase=stale written=0"));
                             }
@@ -7304,7 +7347,12 @@ async fn handle_file_session_response(
             }
             let mut error = String::new();
             if let Some(job) = fs::get_job(block.id, write_jobs) {
-                if let Err(err) = job.write(block).await {
+                // A change of file also publishes the preceding .download file.
+                if cfg!(feature = "pc-home") && job.file_num() != block.file_num
+                    && job.flush_download().await.is_err()
+                {
+                    error = "本地文件写入失败".to_owned();
+                } else if let Err(err) = job.write(block).await {
                     error = err.to_string();
                 }
             }
@@ -7326,6 +7374,15 @@ async fn handle_file_session_response(
             if !download_state.active || fs::get_job_immutable(done.id, write_jobs).is_none() {
                 emit_event(&format!("file-session:reply-ignored kind=done job={}", done.id));
                 return;
+            }
+            #[cfg(feature = "pc-home")]
+            if let Some(job) = fs::get_job(done.id, write_jobs) {
+                if job.flush_download().await.is_err() {
+                    set_download_transfer_status("failed", write_jobs, download_state, "本地文件写入失败");
+                    write_jobs.clear();
+                    download_state.active = false;
+                    return;
+                }
             }
             if let Some(job) = fs::remove_job(done.id, write_jobs) {
                 job.modify_time();
@@ -7810,11 +7867,14 @@ fn build_peer_login(session_id: u64, trust: &SharedTrustedSession, response_pass
         }),
         session_id: PROTOCOL_SESSION_ID.load(Ordering::SeqCst),
         version: RUSTDESK_PROTOCOL_VERSION.to_string(),
-        os_login: MessageField::some(OSLogin::new()),
+        // Do not set os_login unless real system credentials were requested.
         hwid: client_hwid.into(),
         ..Default::default()
     };
 
+    if observer::watching(session_id) {
+        observer::restrict_options(login.option.as_mut()?);
+    }
     if let Ok(mut session) = trust.lock() {
         if session.session_id != session_id || SESSION_ID.load(Ordering::SeqCst) != session_id { return None; }
         session.apply_login(&mut login);
@@ -8086,6 +8146,7 @@ fn send_privacy_toggle(on: bool) -> i32 {
 
 #[no_mangle]
 pub extern "C" fn rust_set_privacy_mode(on: i32) -> i32 {
+    if observer::active() { return -1; }
     if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || FILE_ONLY_SESSION.load(Ordering::SeqCst) { return -1; }
     if on != 0 && !PEER_PRIVACY_SUPPORTED.load(Ordering::SeqCst) {
         emit_event("remote security: privacy_toggle_rejected unsupported_or_denied");
@@ -8391,7 +8452,17 @@ fn enqueue_peer_message(msg: PeerMessage) -> Result<(), hbb_common::anyhow::Erro
     enqueue_peer_message_for_session(session_id, msg)
 }
 
-fn enqueue_peer_message_for_session(session_id: u64, msg: PeerMessage) -> Result<(), hbb_common::anyhow::Error> {
+fn enqueue_peer_message_for_session(session_id: u64, mut msg: PeerMessage) -> Result<(), hbb_common::anyhow::Error> {
+    if observer::watching(session_id) {
+        if !observer::allows_message(&msg) {
+            return Err(hbb_common::anyhow::anyhow!("view-only session"));
+        }
+        if let Some(message::Union::Misc(misc)) = &mut msg.union {
+            if let Some(misc::Union::Option(option)) = &mut misc.union {
+                observer::restrict_options(option);
+            }
+        }
+    }
     if SESSION_ID.load(Ordering::SeqCst) != session_id {
         return Err(hbb_common::anyhow::anyhow!("stale session"));
     }
