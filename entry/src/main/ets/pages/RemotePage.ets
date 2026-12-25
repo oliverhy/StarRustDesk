@@ -30,6 +30,8 @@ import { display, FrameCallback, KeyboardAvoidMode, window } from '@kit.ArkUI';
 import { FoldHoverLayout, RemoteSplitInputMode, MANUAL_SPLIT_KEYBOARD_OPTION, foldHoverLayout, isFoldHoverPosture,
   manualSplitKeyboardLayout } from '../model/FoldHoverLayout';
 import { FoldHoverInput } from '../widget/FoldHoverInput';
+import { TabletPortraitDeck, TabletSessionBar } from '../widget/TabletPortraitDeck';
+import { TABLET_COMMANDS, TABLET_LETTERS, TABLET_PAD_EDGE_OPTION, tabletModifier, useTabletDeck } from '../model/TabletPortraitInput';
 import { BusinessError, deviceInfo, zlib } from '@kit.BasicServicesKit';
 import { translate } from '../utils/I18n';
 import { ConnectionStatus } from '../model/ConnectionModel';
@@ -599,6 +601,20 @@ struct RemotePage {
   @State foldHoverPadOpen: boolean = false;
   @State remoteSplitInputMode: RemoteSplitInputMode = 'none';
   @State manualSplitKeyboardEnabled: boolean = false;
+  @State tabletDeck: boolean = false;
+  @State tabletWorkspace: boolean = false;
+  @State tabletMore: boolean = false;
+  @State tabletViewOpen: boolean = false;
+  private tabletToolbarWasCollapsed: boolean = false;
+  @State tabletDeckDark: boolean = false;
+  @State tabletDockLeft: boolean = false;
+  @State tabletMac: boolean = false;
+  private tabletDefaultSplit: boolean = false;
+  private tabletWheelTimer: number = -1;
+  private tabletWheelStart: number = 0;
+  private tabletWheelLast: number = 0;
+  private tabletWheelMoved: boolean = false;
+  private tabletPadDragging: boolean = false;
   private foldHoverListening: boolean = false;
   private foldHoverTimer: number = -1;
   private foldAngles: number[] = [];
@@ -1032,6 +1048,11 @@ struct RemotePage {
     this.fileOnly = ConnectionService.isFileOnly();
     this.manualSplitKeyboardEnabled = this.isHandheldDevice() &&
       RustDeskNapi.getOption(MANUAL_SPLIT_KEYBOARD_OPTION) === '1';
+    if (deviceInfo.deviceType === 'tablet') {
+      this.tabletDockLeft = RustDeskNapi.getOption(TABLET_PAD_EDGE_OPTION) === 'left';
+      this.tabletDeckDark = this.isDarkMode;
+      this.tabletDefaultSplit = !RustDeskNapi.getOption(MANUAL_SPLIT_KEYBOARD_OPTION);
+    }
     RemoteDisplayPolicy.setActive(!this.fileOnly);
     RustDeskNapi.appendDiagnosticLog('remote-page', 'about_to_appear')
     this.connectedPeerId = AppStorage.get<string>('connectedPeerId') ?? '';
@@ -2655,7 +2676,7 @@ struct RemotePage {
         }.padding(20).borderRadius(16).backgroundColor(this.isDarkMode ? '#202B3A' : '#FFFFFF')
       }
       if (this.connectionStatus === ConnectionStatus.CONNECTED && !this.fileOnly &&
-        this.foldHoverTop === 0 && !this.keyboardToolsCollapsed) {
+        this.foldHoverTop === 0 && !this.tabletWorkspace && !this.keyboardToolsCollapsed) {
         this.buildKeyboardShortcutOverlay();
       }
       if (this.showKeyboardPanel && this.connectionStatus === ConnectionStatus.CONNECTED) {
@@ -2676,11 +2697,16 @@ struct RemotePage {
       if (this.showToolbarOrderEditor && this.connectionStatus === ConnectionStatus.CONNECTED) {
         this.buildToolbarOrderEditorOverlay();
       }
-      if (this.connectionStatus === ConnectionStatus.CONNECTED && !this.fileOnly) {
+      if (this.connectionStatus === ConnectionStatus.CONNECTED && !this.fileOnly && this.tabletWorkspace &&
+        !this.tabletMore && !this.showKeyboardPanel && !this.pipSurfaceOwned &&
+        !this.showGestureHelp && !this.showKeyboardSettings && !this.showMouseSettings && !this.showKeyboardCalibration &&
+        !this.showRemoteFileBrowser && !this.showMobileActions && !this.showToolbarOrderEditor && !this.showCommunicationPanel) {
+        this.buildTabletLaunchers();
+      } else if (this.connectionStatus === ConnectionStatus.CONNECTED && !this.fileOnly) {
         this.buildFloatingToolbar();
       }
       if (this.connectionStatus === ConnectionStatus.CONNECTED && !this.fileOnly && this.isHandheldDevice() &&
-        this.foldHoverTop === 0 &&
+        this.foldHoverTop === 0 && !this.tabletWorkspace &&
         !this.showGestureHelp && !this.showKeyboardSettings && !this.showMouseSettings && !this.showKeyboardCalibration &&
         !this.showRemoteFileBrowser && !this.showMobileActions &&
         !this.showToolbarOrderEditor && !this.showCommunicationPanel) {
@@ -3074,13 +3100,87 @@ struct RemotePage {
   }
 
   @Builder
+  tabletViewAction(icon: Resource, label: string, action: () => void) {
+    Button({ type: ButtonType.Normal }) {
+      Row({ space: 9 }) {
+        Image(icon).width(18).height(18).fillColor(this.tabletDeckDark ? '#B3C7E2' : '#485D7C')
+        Text(translate(label, this.uiLanguage)).maxLines(1).minFontSize(10).maxFontSize(14)
+          .fontColor(this.tabletDeckDark ? '#EDF4FF' : '#14233B')
+      }.width('100%')
+    }.width('100%').height(39).padding({ left: 12, right: 8 })
+    .borderRadius(10).backgroundColor(Color.Transparent)
+    .onClick(() => { this.tabletViewOpen = false; action(); })
+  }
+
+  @Builder
+  buildTabletLaunchers() {
+    if (this.tabletViewOpen) {
+      Stack() {}.width('100%').height('100%').zIndex(69).hitTestBehavior(HitTestMode.Block)
+        .onClick(() => { this.tabletViewOpen = false; })
+      Column() {
+        this.tabletViewAction($r('app.media.deck_normal'), '适应画面', () => { this.resetZoomTo100(); })
+        this.tabletViewAction($r('app.media.deck_plus'), '放大画面', () => { this.adjustZoom(0.25); })
+        this.tabletViewAction($r('app.media.deck_minus'), '缩小画面', () => { this.adjustZoom(-0.25); })
+        this.tabletViewAction($r('app.media.keyboard_launcher'), this.tabletDeck ? '收起工作台' : '打开工作台',
+          () => { this.toggleManualSplitKeyboard(); })
+        this.tabletViewAction($r('app.media.deck_sliders'), '更多控制', () => {
+          this.tabletToolbarWasCollapsed = this.remoteToolbarCollapsed;
+          this.remoteToolbarCollapsed = false;
+          this.tabletMore = true;
+        })
+      }.width(168).padding(6).zIndex(71)
+      .borderRadius(14).backgroundColor(this.tabletDeckDark ? '#1D2B40' : '#FFFFFF')
+      .shadow({ radius: 24, offsetY: 6, color: '#360B1C40' })
+      .position({ x: this.pageWidth * 0.875 - 168, y: Math.max(4, this.tabletLauncherY() - 54) })
+      .transition(this.floatingPanelTransition().animation({ duration: 200, curve: Curve.EaseOut }))
+    }
+    Column({ space: this.pageWidth * 0.01 }) {
+      ForEach([true, false], (keyboard: boolean) => {
+        Button({ type: ButtonType.Normal }) {
+          Image(keyboard ? $r('app.media.keyboard_launcher') : $r('app.media.deck_sliders'))
+            .width('50%').height('50%').objectFit(ImageFit.Contain).draggable(false)
+            .fillColor(this.tabletDeckDark ? '#B3C7E2' : '#485D7C')
+        }.width(this.tabletLauncherSize()).height(this.tabletLauncherSize()).padding(0).focusable(false)
+        .borderRadius(this.tabletLauncherSize() * 0.28).backgroundColor(this.tabletDeckDark ? '#ED233047' : '#F2FBFDFF')
+        .shadow({ radius: 8, offsetY: 2, color: '#290A2446' })
+        .accessibilityText(translate(keyboard ? (this.tabletDeck ? '收起工作台' : '打开工作台') : '控制与画面', this.uiLanguage))
+        .onClick(() => {
+          if (keyboard) {
+            this.tabletViewOpen = false;
+            this.toggleManualSplitKeyboard();
+          } else {
+            this.releaseFoldPadPointer();
+            this.tabletViewOpen = !this.tabletViewOpen;
+          }
+        })
+      }, (keyboard: boolean) => keyboard ? 'keyboard' : 'controls')
+    }.position({ x: this.pageWidth * 0.9835 - this.tabletLauncherSize(), y: this.tabletLauncherY() }).zIndex(70)
+  }
+
+  tabletLauncherSize(): number { return Math.max(28, this.pageWidth * 0.071); }
+
+  tabletLauncherY(): number {
+    return ((this.foldHoverTop || this.pageHeight) + this.pageWidth * 0.0942029) / 2 -
+      this.tabletLauncherSize() - this.pageWidth * 0.005;
+  }
+
+  @Builder
   buildRemoteScreen() {
       // Keep the viewport and XComponent in one stable branch. Only the
       // toolbar siblings change when entering/exiting immersive mode.
       Stack({ alignContent: this.foldHoverTop > 0 ? Alignment.Top : Alignment.Bottom }) {
         Row() {
         Column() {
-          this.buildRemoteViewportWithQualityMonitor();
+          if (this.tabletWorkspace) {
+            TabletSessionBar({
+              widthVp: this.pageWidth, dark: this.tabletDeckDark, language: this.uiLanguage, split: this.tabletDeck,
+              onTheme: () => { this.tabletDeckDark = !this.tabletDeckDark; },
+              onExpand: () => { this.toggleManualSplitKeyboard(); }
+            })
+          }
+          Stack() {
+            this.buildRemoteViewportWithQualityMonitor();
+          }.width('100%').layoutWeight(1)
         }
         .layoutWeight(1)
         .height('100%')
@@ -3089,18 +3189,40 @@ struct RemotePage {
 
         if (this.foldHoverTop > 0) {
           Column() {
-            FoldHoverInput({
-              widthVp: this.pageWidth, language: this.uiLanguage, padOpen: this.foldHoverPadOpen,
-              manual: this.remoteSplitInputMode === 'manual',
-              imeOpen: this.showKeyboardPanel,
-              modifierMask: this.getVirtualModifierMask(),
-              onKey: (key: string) => { this.handleFoldHoverKey(key); },
-              onIme: () => { this.setFoldHoverPadOpen(false); this.openRemoteKeyboard(); },
-              onCloseSplit: () => { this.closeManualSplitKeyboard(); },
-              onPadOpen: (open: boolean) => { this.setFoldHoverPadOpen(open); },
-              onPadTouch: (event: TouchEvent) => { this.handleFoldPadTouch(event); },
-              onMouseButton: (button: number, event: TouchEvent) => { this.handleFoldPadButton(button, event); }
-            })
+            if (this.tabletDeck && !this.showKeyboardPanel) {
+              TabletPortraitDeck({
+                widthVp: this.pageWidth, heightVp: this.foldHoverLowerHeight,
+                dark: this.tabletDeckDark, language: this.uiLanguage, mac: this.tabletMac,
+                left: this.tabletDockLeft, padOpen: this.foldHoverPadOpen, modifierMask: this.getVirtualModifierMask(),
+                onKey: (key: string) => { this.handleTabletKey(key); },
+                onIme: () => { this.releaseFoldHoverInputs(); this.setFoldHoverPadOpen(false); this.openRemoteKeyboard(); },
+                onCloseSplit: () => { this.closeManualSplitKeyboard(); },
+                onEdge: (left: boolean) => {
+                  this.tabletDockLeft = left;
+                  RustDeskNapi.setOption(TABLET_PAD_EDGE_OPTION, left ? 'left' : 'right');
+                },
+                onRelease: () => { this.releaseFoldPadPointer(); },
+                onPadOpen: (open: boolean) => { this.setFoldHoverPadOpen(open); },
+                onPadTouch: (event: TouchEvent) => { this.handleFoldPadTouch(event); },
+                onMouseButton: (button: number, event: TouchEvent, height: number) => {
+                  if (button === 3) this.handleTabletWheel(event, height);
+                  else this.handleFoldPadButton(button, event);
+                }
+              })
+            } else {
+              FoldHoverInput({
+                widthVp: this.pageWidth, language: this.uiLanguage, padOpen: this.foldHoverPadOpen,
+                manual: this.remoteSplitInputMode === 'manual',
+                imeOpen: this.showKeyboardPanel,
+                modifierMask: this.getVirtualModifierMask(),
+                onKey: (key: string) => { this.handleFoldHoverKey(key); },
+                onIme: () => { this.setFoldHoverPadOpen(false); this.openRemoteKeyboard(); },
+                onCloseSplit: () => { this.closeManualSplitKeyboard(); },
+                onPadOpen: (open: boolean) => { this.setFoldHoverPadOpen(open); },
+                onPadTouch: (event: TouchEvent) => { this.handleFoldPadTouch(event); },
+                onMouseButton: (button: number, event: TouchEvent) => { this.handleFoldPadButton(button, event); }
+              })
+            }
           }.width('100%').height(this.foldHoverLowerHeight).position({ x: 0, y: this.foldHoverLowerStart })
         }
       }
@@ -4098,6 +4220,12 @@ struct RemotePage {
   }
 
   setFloatingPanelCollapsed(keyboard: boolean, collapsed: boolean): void {
+    if (!keyboard && collapsed && this.tabletMore) {
+      this.setControlMenu('');
+      this.tabletMore = false;
+      this.remoteToolbarCollapsed = this.tabletToolbarWasCollapsed;
+      return;
+    }
     // Keep the same top-left anchor and never refocus the IME or release modifiers.
     this.getUIContext().animateTo({ duration: 200, curve: Curve.EaseOut }, () => {
       if (keyboard) {
@@ -7751,6 +7879,9 @@ struct RemotePage {
   }
 
   readManualSplitKeyboardLayout(): FoldHoverLayout | undefined {
+    if (this.tabletDefaultSplit) {
+      this.manualSplitKeyboardEnabled = useTabletDeck(deviceInfo.deviceType, true, this.pageWidth, this.getSplitInputPageHeight());
+    }
     if (!this.manualSplitKeyboardEnabled || !this.remotePageVisible ||
       this.connectionStatus !== ConnectionStatus.CONNECTED || !this.canUseManualSplitKeyboard()) return undefined;
     const height = this.getSplitInputPageHeight();
@@ -7761,11 +7892,12 @@ struct RemotePage {
   toggleManualSplitKeyboard(): void {
     if (this.remoteSplitInputMode === 'hover' || !this.canUseManualSplitKeyboard() ||
       this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+    this.tabletDefaultSplit = false;
     this.manualSplitKeyboardEnabled = !this.manualSplitKeyboardEnabled;
     RustDeskNapi.setOption(MANUAL_SPLIT_KEYBOARD_OPTION, this.manualSplitKeyboardEnabled ? '1' : '0');
     this.setControlMenu('');
     this.refreshFoldHoverLayout();
-    if (this.manualSplitKeyboardEnabled && this.remoteSplitInputMode === 'manual' && !this.showKeyboardPanel) {
+    if (this.manualSplitKeyboardEnabled && this.remoteSplitInputMode === 'manual' && !this.showKeyboardPanel && !this.tabletDeck) {
       this.openRemoteKeyboard();
     }
   }
@@ -7797,15 +7929,25 @@ struct RemotePage {
     }
     const manual = this.readManualSplitKeyboardLayout();
     if (manual) this.applyFoldHoverLayout(manual, 'manual');
-    else if (this.foldHoverTop > 0) this.applyFoldHoverLayout(undefined, 'none');
+    else if (this.foldHoverTop > 0 || this.tabletWorkspace) this.applyFoldHoverLayout(undefined, 'none');
   }
 
   applyFoldHoverLayout(next: FoldHoverLayout | undefined, mode: RemoteSplitInputMode = 'hover'): void {
     const selected: RemoteSplitInputMode = next ? mode : 'none';
     const previous = this.remoteSplitInputMode;
-    const switching = previous !== selected;
+    const deck = useTabletDeck(deviceInfo.deviceType, selected === 'manual', this.pageWidth, this.getSplitInputPageHeight());
+    const workspace = deck || (this.tabletWorkspace && selected === 'none' && !this.manualSplitKeyboardEnabled &&
+      this.remotePageVisible && this.connectionStatus === ConnectionStatus.CONNECTED && this.canUseManualSplitKeyboard() &&
+      useTabletDeck(deviceInfo.deviceType, true, this.pageWidth, this.getSplitInputPageHeight()));
+    if (this.tabletMore && (!workspace || deck !== this.tabletDeck)) {
+      this.tabletMore = false;
+      this.remoteToolbarCollapsed = this.tabletToolbarWasCollapsed;
+    }
+    this.tabletWorkspace = workspace;
+    if (!workspace || deck !== this.tabletDeck) this.tabletViewOpen = false;
+    const switching = previous !== selected || deck !== this.tabletDeck;
     // Changing the layout from the menu must not discard composing IME text.
-    const retainIme = this.showKeyboardPanel && switching && previous === 'none' && selected === 'manual';
+    const retainIme = this.showKeyboardPanel && switching && (previous === 'none' || previous === selected) && selected === 'manual';
     if (switching) {
       this.foldHoverPadOpen = false;
       this.releaseFoldHoverInputs();
@@ -7817,6 +7959,8 @@ struct RemotePage {
       this.foldHoverLowerHeight !== next.lowerHeight)) {
       this.releaseFoldPadPointer();
     }
+    if (deck && !this.tabletDeck) this.tabletMac = (RustDeskNapi.getInputCapabilities() & 8) !== 0;
+    this.tabletDeck = deck;
     this.remoteSplitInputMode = selected;
     this.foldHoverTop = next?.top ?? 0;
     this.foldHoverLowerStart = next?.lowerStart ?? 0;
@@ -7841,6 +7985,8 @@ struct RemotePage {
   }
 
   releaseFoldPadPointer(): void {
+    if (this.tabletWheelTimer >= 0) clearTimeout(this.tabletWheelTimer);
+    this.tabletWheelTimer = -1;
     this.clearFoldPadTap();
     if (this.foldPadButton === 1) this.sendLeftUp(this.lastAbsX, this.lastAbsY);
     else if (this.foldPadButton === 2) this.sendRightUp(this.lastAbsX, this.lastAbsY);
@@ -7850,6 +7996,8 @@ struct RemotePage {
   }
 
   finishFoldPadGesture(): void {
+    if (this.tabletPadDragging) this.sendLeftUp(this.lastAbsX, this.lastAbsY);
+    this.tabletPadDragging = false;
     if (this.foldPadTouchId >= 0 || this.foldPadScroll || this.foldPadRejected) this.endLocalPointerGesture();
     this.foldPadTouchId = -1;
     this.foldPadSecondId = -1;
@@ -7872,9 +8020,24 @@ struct RemotePage {
   }
 
   splitTrackpadCanInput(): boolean {
-    return this.remotePageVisible && this.foldHoverCanInput() && (this.foldHoverPadOpen || this.remoteSplitInputMode === 'manual') &&
+    return this.remotePageVisible && this.foldHoverCanInput() && (this.foldHoverPadOpen || (!this.tabletDeck && this.remoteSplitInputMode === 'manual')) &&
       this.remoteWidth > 0 && this.remoteHeight > 0 && !this.displaySwitchActive && !this.pipSurfaceOwned &&
-      !this.controlMenu && !this.showRemoteFileBrowser && !this.showCommunicationPanel;
+      !this.controlMenu && !this.tabletViewOpen && !this.showRemoteFileBrowser && !this.showCommunicationPanel;
+  }
+
+  handleTabletKey(key: string): void {
+    if (!this.tabletDeck || !this.remotePageVisible || !this.foldHoverCanInput() || this.displaySwitchActive ||
+      this.controlMenu || this.tabletViewOpen || this.showRemoteFileBrowser || this.showCommunicationPanel || this.pipSurfaceOwned) return;
+    const command = TABLET_COMMANDS.indexOf(key);
+    if (command >= 0) {
+      this.releaseVirtualModifiers();
+      const redo = this.tabletMac && command === 4;
+      ConnectionService.sendShortcutKey((redo ? 'Z' : TABLET_LETTERS[command]).charCodeAt(0),
+        this.tabletMac ? MODIFIER_MASK_META | (redo ? MODIFIER_MASK_SHIFT : 0) : MODIFIER_MASK_CTRL);
+      return;
+    }
+    this.handleFoldHoverKey(key);
+    if (!tabletModifier(key)) this.releaseVirtualModifiers();
   }
 
   handleFoldHoverKey(key: string): void {
@@ -7884,6 +8047,7 @@ struct RemotePage {
     if (key === 'Shift') { this.toggleVirtualModifier(VIRTUAL_MODIFIER_SHIFT); return; }
     if (key === 'Win/Cmd') { this.toggleVirtualModifier(VIRTUAL_MODIFIER_META); return; }
     const control = key === '↵' ? 13 : key === '⌫' ? 8 : key === 'Esc' ? 27 : key === 'Tab' ? 9 :
+      key === 'PgUp' ? 33 : key === 'PgDn' ? 34 :
       key === 'Home' ? 36 : key === 'End' ? 35 : key === 'Delete' ? 46 : key === '←' ? 37 :
       key === '↑' ? 38 : key === '→' ? 39 : key === '↓' ? 40 : key === ' ' ? 32 : 0;
     if (control > 0) { ConnectionService.sendKeyEvent(control, 2); return; }
@@ -7948,9 +8112,72 @@ struct RemotePage {
     this.foldPadTapTimer = timer;
   }
 
+  scheduleTabletWheel(direction: number, delay: number): void {
+    const ticket = setTimeout(() => {
+      if (this.tabletWheelTimer !== ticket) return;
+      this.tabletWheelTimer = -1;
+      if (this.foldPadButton !== 3 || !this.tabletDeck || !this.splitTrackpadCanInput()) {
+        this.releaseFoldPadPointer();
+        return;
+      }
+      this.tabletWheelMoved = true;
+      this.sendVirtualMouseWheel(direction);
+      this.scheduleTabletWheel(direction, 105);
+    }, delay);
+    this.tabletWheelTimer = ticket;
+  }
+
+  handleTabletWheel(event: TouchEvent, height: number): void {
+    event.stopPropagation();
+    if (event.type === TouchType.Cancel || !this.tabletDeck || !this.splitTrackpadCanInput()) {
+      this.releaseFoldPadPointer();
+      return;
+    }
+    if (event.type === TouchType.Down) {
+      const point = event.changedTouches[0] ?? event.touches[0];
+      if (!point || this.foldPadTouchId >= 0 || this.foldPadScroll || !this.canClickFoldPad()) return;
+      this.flushFoldPadTap();
+      this.ensurePointerInitialized();
+      this.syncFoldPadPointer();
+      this.foldPadButton = 3;
+      this.foldPadButtonTouchId = point.id;
+      this.tabletWheelStart = this.tabletWheelLast = point.windowY;
+      this.tabletWheelMoved = false;
+      this.scheduleTabletWheel(point.y < height / 2 ? -1 : 1, 450);
+      return;
+    }
+    if (this.foldPadButton !== 3) return;
+    const point = (event.type === TouchType.Up ? event.changedTouches : event.touches)
+      .find((p: TouchObject) => p.id === this.foldPadButtonTouchId);
+    if (!point) {
+      if (event.touches.length === 0) this.releaseFoldPadPointer();
+      return;
+    }
+    if (Math.abs(point.windowY - this.tabletWheelStart) > 4 || this.tabletWheelTimer < 0) {
+      if (this.tabletWheelTimer >= 0) clearTimeout(this.tabletWheelTimer);
+      this.tabletWheelTimer = -1;
+      this.tabletWheelMoved = true;
+      const delta = point.windowY - this.tabletWheelLast;
+      if (Math.abs(delta) >= 5) {
+        this.tabletWheelLast = point.windowY;
+        const count = Math.min(4, Math.max(1, Math.floor(Math.abs(delta) / 12)));
+        for (let i = 0; i < count; ++i) this.sendVirtualMouseWheel(Math.sign(delta));
+      }
+    }
+    if (event.type === TouchType.Up) {
+      const click = !this.tabletWheelMoved;
+      this.releaseFoldPadPointer();
+      if (click) {
+        this.syncFoldPadPointer();
+        ConnectionService.sendMouseEvent(this.lastAbsX, this.lastAbsY, 5);
+        ConnectionService.sendMouseEvent(this.lastAbsX, this.lastAbsY, 6);
+      }
+    }
+  }
+
   handleFoldPadButton(button: number, event: TouchEvent): void {
     event.stopPropagation();
-    if (!this.splitTrackpadCanInput()) return;
+    if (!this.splitTrackpadCanInput()) { this.releaseFoldPadPointer(); return; }
     if (event.type === TouchType.Down && this.foldPadButton === 0 && !this.leftButtonHeld && !this.rightButtonHeld) {
       const point = event.changedTouches[0] ?? event.touches[0];
       if (!point) return;
@@ -7975,6 +8202,7 @@ struct RemotePage {
   }
 
   beginFoldPadContact(incoming: TouchObject, touches: TouchObject[], now: number): void {
+    if (this.tabletPadDragging || this.foldPadButton === 3) return;
     if (this.foldPadRejected || incoming.id === this.foldPadButtonTouchId ||
       incoming.id === this.foldPadTouchId || incoming.id === this.foldPadSecondId) return;
     if (this.foldPadScroll) {
@@ -8065,6 +8293,11 @@ struct RemotePage {
       if (!this.foldPadMoved &&
         Math.hypot(first.windowX - this.foldPadStartX, first.windowY - this.foldPadStartY) < FOLD_PAD_TAP_SLOP) return;
       this.flushFoldPadTap();
+      if (this.tabletDeck && !this.foldPadMoved && now - this.foldPadGestureAt >= 380 && this.canClickFoldPad()) {
+        this.syncFoldPadPointer();
+        this.sendLeftDown(this.lastAbsX, this.lastAbsY, false);
+        this.tabletPadDragging = true;
+      }
       this.foldPadMoved = true;
       const dx = first.windowX - this.foldPadLastX;
       const dy = first.windowY - this.foldPadLastY;
@@ -8076,11 +8309,16 @@ struct RemotePage {
         this.syncFoldPadPointer();
       }
     } else if (event.type === TouchType.Up && firstLifted) {
-      const click = !this.foldPadMoved && now - this.foldPadGestureAt <= FOLD_PAD_TAP_MAX_MS && this.canClickFoldPad();
+      const click = !this.foldPadMoved && (this.tabletDeck || now - this.foldPadGestureAt <= FOLD_PAD_TAP_MAX_MS) &&
+        this.canClickFoldPad();
       this.finishFoldPadGesture();
       if (click && firstUp &&
         Math.hypot(firstUp.windowX - this.foldPadStartX, firstUp.windowY - this.foldPadStartY) < FOLD_PAD_TAP_SLOP) {
-        this.tapFoldPad(firstUp.windowX, firstUp.windowY, now);
+        if (this.tabletDeck && now - this.foldPadGestureAt > 510) {
+          this.syncFoldPadPointer();
+          this.sendRightDown(this.lastAbsX, this.lastAbsY);
+          this.sendRightUp(this.lastAbsX, this.lastAbsY);
+        } else this.tapFoldPad(firstUp.windowX, firstUp.windowY, now);
       }
     }
   }

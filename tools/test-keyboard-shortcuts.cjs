@@ -28,8 +28,16 @@ assert.match(page, /keyboardToolsCollapsed/,
   'The shortcut bar must support a compact collapsed state');
 assert.match(page, /@State keyboardToolsCollapsed: boolean = true;/,
   'Remote sessions must start with the shortcut overlay collapsed');
-assert.match(page, /if \(this\.connectionStatus === ConnectionStatus\.CONNECTED && !this\.fileOnly &&\s*this\.foldHoverTop === 0 && !this\.keyboardToolsCollapsed\) \{\s*this\.buildKeyboardShortcutOverlay\(\);\s*\}/,
+assert.match(page, /if \(this\.connectionStatus === ConnectionStatus\.CONNECTED && !this\.fileOnly &&\s*this\.foldHoverTop === 0 && !this\.tabletWorkspace && !this\.keyboardToolsCollapsed\) \{\s*this\.buildKeyboardShortcutOverlay\(\);\s*\}/,
   'Shortcut access must not depend on opening the local software keyboard');
+assert.match(page, /this\.tabletWorkspace &&\s*!this\.tabletMore && !this\.showKeyboardPanel &&[^{}]+\{\s*this\.buildTabletLaunchers\(\);/,
+  'The portrait workspace must have a launcher even without the system IME');
+const launchers = page.slice(page.indexOf('  buildTabletLaunchers() {'), page.indexOf('  tabletLauncherSize():'));
+assert.match(launchers, /if \(keyboard\) \{[^{}]*this\.toggleManualSplitKeyboard\(\);/);
+assert(!launchers.includes('openRemoteKeyboard()'), 'Restoring the tablet keyboard must not open the IME');
+const tablet = read('entry/src/main/ets/widget/TabletPortraitDeck.ets');
+assert.match(tablet, /this\.tool\('快捷键',/);
+assert.match(tablet, /this\.onKey\(command\)/);
 assert.match(page, /this\.toggleControlMenu\(category\)/,
   'Unified keyboard button must open the paged shortcut popup without opening the IME');
 assert.match(page, /if \(this\.showKeyboardPanel && this\.connectionStatus === ConnectionStatus\.CONNECTED\) \{\s*this\.buildKeyboardCapture\(this\.remoteKeyboardFocusGeneration\);/,

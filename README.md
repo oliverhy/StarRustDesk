@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.2
+
+新增平板竖屏上下分屏键盘。触控板可从左侧或右侧滑入，悬浮在键盘上，换边时不改变远控画面大小。详见 [2.1.2 更新说明](docs/releases/2.1.2-2001002.md)。
+
 ## 2.1.1
 
 修复鸿蒙 PC 连续复制后远端偶尔需要多次粘贴的问题，优化切换窗口和重复复制相同文字时的同步。详见 [2.1.1 更新说明](docs/releases/2.1.1-2001001.md)。

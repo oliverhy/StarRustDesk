@@ -7,6 +7,8 @@ const ts = require('C:/Program Files/Huawei/DevEco Studio/sdk/default/openharmon
 const root = path.resolve(__dirname, '..');
 const read = file => fs.readFileSync(path.join(root, 'entry/src/main/ets', file), 'utf8');
 const model = { exports: {} };
+const tablet = { exports: {} };
+vm.runInNewContext(ts.transpile(read('model/TabletPortraitInput.ets')), tablet);
 vm.runInNewContext(ts.transpile(read('model/FoldHoverLayout.ets')), model);
 const { foldHoverLayout, isFoldHoverPosture, manualSplitKeyboardLayout, MANUAL_SPLIT_KEYBOARD_OPTION } = model.exports;
 const layout = foldHoverLayout(690, 658, { x: -10, y: 301, width: 720, height: 12 });
@@ -46,6 +48,7 @@ let avoidMode = '';
 let localPreference = '';
 const TouchType = { Down: 0, Up: 1, Move: 2, Cancel: 3 };
 const sandbox = { TouchType, ConnectionStatus: { CONNECTED: 1 }, VIRTUAL_MODIFIER_CTRL: 17,
+  ...tablet.exports, deviceInfo: { deviceType: 'phone' }, MODIFIER_MASK_CTRL: 1, MODIFIER_MASK_SHIFT: 2, MODIFIER_MASK_META: 8,
   isFoldHoverPosture,
   display: { FoldStatus: { FOLD_STATUS_HALF_FOLDED: 1 }, getFoldStatus: () => 1,
     FoldDisplayMode: { FOLD_DISPLAY_MODE_FULL: 1 }, getFoldDisplayMode: () => 1 },
@@ -55,14 +58,14 @@ const sandbox = { TouchType, ConnectionStatus: { CONNECTED: 1 }, VIRTUAL_MODIFIE
   clearTimeout: id => { timers.delete(id); dueAt.delete(id); },
   ConnectionService: { sendMouseEvent: (x, y, action) => events.push(action),
     sendKeyEvent: code => events.push(['key', code]), sendShortcutKey: (key, mods) => events.push(['shortcut', key, mods]) },
-  RustDeskNapi: { appendDiagnosticLog() {}, setOption(key, value) {
+  RustDeskNapi: { appendDiagnosticLog() {}, getInputCapabilities: () => 0, setOption(key, value) {
     assert.equal(key, 'remote-split-keyboard'); localPreference = value;
   } } };
 const functions = ['applyFoldHoverLayout', 'releaseFoldHoverInputs', 'releaseFoldPadPointer', 'setFoldHoverPadOpen',
   'foldHoverCanInput', 'splitTrackpadCanInput', 'handleFoldHoverKey', 'syncFoldPadPointer', 'handleFoldPadButton', 'handleFoldPadTouch',
   'finishFoldPadGesture', 'clearFoldPadTap', 'canClickFoldPad', 'flushFoldPadTap', 'tapFoldPad', 'beginFoldPadContact',
   'canUseManualSplitKeyboard', 'getSplitInputPageHeight', 'readManualSplitKeyboardLayout', 'toggleManualSplitKeyboard',
-  'closeManualSplitKeyboard',
+  'closeManualSplitKeyboard', 'handleTabletKey', 'handleTabletWheel', 'scheduleTabletWheel',
   'readFoldHoverLayout', 'refreshFoldHoverLayout'];
 const constants = page.match(/^const FOLD_PAD_[A-Z_]+: number = \d+;/gm).join('\n');
 vm.runInNewContext(ts.transpile(constants + '\nclass FoldPage {' + functions.map(method).join('\n') +
@@ -278,3 +281,105 @@ const widget = fs.readFileSync(path.join(root, 'entry/src/main/ets/widget/FoldHo
 assert.match(widget, /Stack\(\{ alignContent: Alignment\.TopEnd \}\)[\s\S]*if \(this\.manual\)[\s\S]*\.id\('closeManualSplitKeyboard'\)[\s\S]*\.hitTestBehavior\(HitTestMode\.Block\)[\s\S]*this\.onCloseSplit\(\)/);
 assert.match(page, /this\.foldHoverTop > 0 \? KeyboardAvoidMode\.NONE : KeyboardAvoidMode\.RESIZE/);
 console.log('PASS fold layout and IME; single/double tap, two-finger right click vs scroll, button drag and safe release');
+
+const { TabletGrid, tabletDockLeft, useTabletDeck } = tablet.exports;
+for (const device of ['phone', '2in1', 'pc', 'desktop']) assert(!useTabletDeck(device, true, 552, 840));
+assert(!useTabletDeck('tablet', true, 840, 552));
+assert(!useTabletDeck('tablet', false, 552, 840));
+for (const width of [320, 410, 412, 552, 768, 920, 1200]) {
+  const g = new TabletGrid(width, width * 2800 / 1840 / 2);
+  assert(Math.abs(g.padTop + g.padHeight - (g.keyTop + 4 * g.row + 3 * g.rowGap)) < 1e-6);
+  assert.equal(g.covered(0, 1, 'abc', true), width <= 410);
+  assert(!g.covered(4, 1, 'abc', true));
+  for (let i = 0; i < 10; ++i) {
+    assert.equal(g.covered(1, i, 'abc', true), i < 5);
+    assert.equal(g.covered(1, i, 'symbols', false), i >= 5);
+  }
+  assert(g.covered(3, 8, 'abc', false));
+  assert(!g.covered(3, 8, 'abc', true));
+  assert(g.covered(2, 3, 'fn', false));
+  assert(!tabletDockLeft(false, -g.travel * 0.2, g.travel));
+  assert(tabletDockLeft(false, -g.travel * 0.3, g.travel));
+  assert(!tabletDockLeft(true, g.travel * 0.3, g.travel));
+}
+sandbox.deviceInfo.deviceType = 'tablet';
+Object.assign(p, { remoteExternalDisplay: false, showKeyboardPanel: false, pageWidth: 552, pageHeight: 840,
+  foldHoverListening: false, readHorizontalFoldLayout: () => undefined, tabletDefaultSplit: true,
+  sendVirtualMouseWheel(dir) { events.push(['wheel', dir]); } });
+p.refreshFoldHoverLayout();
+assert(p.tabletDeck);
+assert.equal(p.foldHoverTop, 420);
+assert.equal(p.foldHoverLowerHeight, 420);
+assert.equal(p.foldHoverPadOpen, false);
+assert.equal(p.splitTrackpadCanInput(), false);
+events.length = 0;
+p.handleTabletKey('Ctrl');
+p.handleTabletKey('C');
+p.handleTabletKey('A');
+p.handleTabletKey('PgDn');
+p.handleTabletKey('保存');
+assert.deepEqual(events.splice(0), [['shortcut', 67, 1], ['text', 'a'], ['key', 34], ['shortcut', 83, 1]]);
+p.tabletMac = true;
+p.handleTabletKey('粘贴');
+p.handleTabletKey('重做');
+assert.deepEqual(events.splice(0), [['shortcut', 86, 8], ['shortcut', 90, 10]]);
+p.setFoldHoverPadOpen(true);
+const wheel = (type, dy = 0) => {
+  const pt = { ...a, y: 8 + dy, windowY: 25 + dy };
+  p.handleTabletWheel(e(type, type === 'Up' ? [] : [pt], [pt]), 44);
+};
+wheel('Down'); wheel('Up'); advance(550);
+assert.deepEqual(events.splice(0), [0, 0, 5, 6]);
+wheel('Down'); advance(449);
+assert.deepEqual(events.splice(0), [0]);
+advance(110); wheel('Up'); advance(500);
+assert.deepEqual(events.splice(0), [['wheel', -1], ['wheel', -1]]);
+wheel('Down'); wheel('Move', 13); wheel('Move', 2); wheel('Up', 2);
+assert.deepEqual(events.splice(0), [0, ['wheel', 1], ['wheel', -1]]);
+wheel('Down'); wheel('Cancel'); advance(650);
+wheel('Down'); p.virtualMouseWindowInactive = true; advance(650);
+p.virtualMouseWindowInactive = false;
+wheel('Down'); p.setFoldHoverPadOpen(false); advance(650);
+assert.deepEqual(events.splice(0), [0, 0, 0], 'no click or wheel on cancellation, blur or hide');
+p.setFoldHoverPadOpen(true);
+p.handleFoldPadTouch(e('Down', [a])); advance(540);
+p.handleFoldPadTouch(e('Up', [], [a]));
+assert.deepEqual(events.splice(0), [0, 3, 4]);
+p.handleFoldPadTouch(e('Down', [a])); advance(410);
+p.handleFoldPadTouch(e('Move', [{ ...a, windowX: 68 }]));
+assert(p.leftButtonHeld);
+p.pageWidth = 840; p.pageHeight = 552;
+p.refreshFoldHoverLayout();
+assert(!p.tabletDeck && !p.leftButtonHeld && !p.foldHoverTop);
+assert.deepEqual(events.splice(0), [0, 1, 0, 2]);
+p.pageWidth = 552; p.pageHeight = 840;
+p.refreshFoldHoverLayout(); p.closeManualSplitKeyboard(); p.refreshFoldHoverLayout();
+assert(!p.tabletDeck && !p.foldHoverTop && !p.manualSplitKeyboardEnabled);
+assert.equal(localPreference, '0');
+assert.equal(p.tabletWorkspace, true, 'collapsed workspace still has a launcher to reopen the keyboard');
+p.toggleManualSplitKeyboard();
+assert(p.tabletDeck && !p.showKeyboardPanel, 'tablet keyboard should not open system IME on entry');
+assert.equal(p.tabletViewOpen, false);
+assert.equal(p.foldHoverPadOpen, false, 'do not reveal the pad by default');
+assert.equal(p.foldHoverTop, 420);
+p.tabletViewOpen = true;
+p.handleTabletKey('B');
+assert.deepEqual(events.splice(0), [], 'view menu must not type through');
+p.tabletViewOpen = false;
+p.tabletToolbarWasCollapsed = true;
+p.remoteToolbarCollapsed = false;
+p.tabletMore = true;
+p.closeManualSplitKeyboard();
+assert(p.remoteToolbarCollapsed && !p.tabletMore, 'the full toolbar preference survives temporary expansion');
+p.pageWidth = 840; p.pageHeight = 552;
+p.refreshFoldHoverLayout();
+assert(!p.tabletWorkspace, 'the portrait launchers disappear in landscape');
+p.pageWidth = 552; p.pageHeight = 840;
+p.refreshFoldHoverLayout();
+assert(!p.tabletDeck, 'explicit opt-out is respected on rotation');
+const deck = read('widget/TabletPortraitDeck.ets');
+for (const id of new Set((deck + method('buildTabletLaunchers')).match(/deck_[a-z_]+/g))) {
+  assert(fs.existsSync(path.join(root, 'entry/src/main/resources/base/media', id + '.svg')), id);
+}
+assert.equal(p.connectionStatus, 1);
+console.log('PASS tablet portrait grid, overlays and dock gestures; shortcuts, middle button, drag, rotation, blur and IME');

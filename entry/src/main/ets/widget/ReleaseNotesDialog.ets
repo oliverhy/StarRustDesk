@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.1'
-export const RELEASE_NOTES_BUILD: string = '2001001'
+export const RELEASE_NOTES_VERSION: string = '2.1.2'
+export const RELEASE_NOTES_BUILD: string = '2001002'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,11 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.2（2001002）· 平板竖屏工作台', [
+            '平板竖屏支持上半屏远控、下半屏打字，可切换中文输入法、符号、功能键和常用快捷键。',
+            '新增悬浮触控板，可从键盘左侧或右侧滑入，拖动顶部手柄即可换边。',
+            '支持双指滚动、轻点右击和独立鼠标按键，收起触控板或退出分屏不会断开远控。'
+          ])
           this.buildSection('2.1.1（2001001）· 鸿蒙 PC 复制粘贴', [
             '修复鸿蒙 PC 连续复制文字后，远端偶尔需要多次按粘贴快捷键才生效的问题。',
             '优化切换窗口后的剪贴板同步，重复复制相同文字也能识别。',
