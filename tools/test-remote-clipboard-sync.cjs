@@ -13,7 +13,7 @@ function method(name) {
   assert(start >= 0, name);
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
-const names = ['startClipboardSync', 'stopClipboardSync', 'pauseClipboardSync', 'ensureClipboardSyncRunning',
+const names = ['onPageHide', 'onPageShow', 'startClipboardSync', 'stopClipboardSync', 'pauseClipboardSync', 'ensureClipboardSyncRunning',
   'get clipboardShortcutActive', 'cancelClipboardShortcut', 'setControlMenu', 'drainNativeInputEvents',
   'clipboardCanAccess', 'clipboardScopeValid', 'clipboardSnapshot', 'clipboardSnapshotValid', 'queueClipboardText',
   'receiveClipboardSnapshot', 'clipboardCanFinishReceive', 'applyRemoteClipboard', 'logClipboardTiming',
@@ -21,7 +21,7 @@ const names = ['startClipboardSync', 'stopClipboardSync', 'pauseClipboardSync', 
   'recordClipboardDiagnostic', 'requestClipboardPoll', 'scheduleClipboardPoll',
   'syncClipboardFromUserPaste', 'pollClipboardSync', 'handlePcClipboardPasteKey', 'desktopPasteContextValid',
   'offerLocalClipboardFiles', 'offerFileFromAuthorizedPasteButton',
-  'readBeforeDesktopPaste', 'waitForClipboardTransport', 'syncBeforeDesktopPaste', 'dispatchDesktopPaste',
+  'readBeforeDesktopPaste', 'waitForClipboardTransport', 'prepareTextPaste', 'syncBeforeDesktopPaste', 'dispatchDesktopPaste',
   'waitForDesktopClipboardWrite', 'deferDesktopKey', 'flushDesktopPasteKeys', 'isCurrentFileClipboardOfferReady',
   'handleNativeKeyInput', 'handleRemoteKey', 'handleDesktopWindowEvent', 'mapControlKeyCode', 'isModifierControlCode',
   'mapHarmonyKeyCodeToLetter', 'mapHarmonyKeyCodeToUsbHidCode'];
@@ -29,10 +29,10 @@ let receiptAges, receipt, waits;
 let text, remote, results, sent, writes, logs, toasts, listener, peerWake, timers, nextTimer, background,
   pendingRead, pendingWrite, sequence, wire, modifierMask, fileStatus, fileUris, beforeSettle;
 const napi = {
-  observeClipboardChanges(cb) { listener = cb; return true; },
+  observeClipboardChanges(cb) { assert(!listener, 'only one OS observer'); listener = cb; return true; },
   stopObservingClipboardChanges(cb) { assert.equal(cb, listener); listener = undefined; },
   takeRemoteClipboardText() { const value = remote; remote = ''; return value; },
-  setClipboardWake(callback) { peerWake = callback; return true; },
+  setClipboardWake(callback) { assert(!callback || !peerWake, 'only one native wake'); peerWake = callback; return true; },
   getInputCapabilities() { return 0; },
   getClipboardChangeCount() { return sequence; },
   getFileClipboardStatus() { return fileStatus; },
@@ -82,6 +82,9 @@ const context = vm.createContext({
   clearTimeout: id => timers.delete(id),
 });
 const navigationModel = read('entry/src/main/ets/model/RemoteNavigationKeys.ets').replace(/^export /gm, '');
+const monitor = read('entry/src/main/ets/service/RemoteClipboardMonitor.ets')
+  .replace(/^import .*$/gm, '').replace(/^export /gm, '');
+vm.runInContext(ts.transpile(monitor + '\nglobalThis.RemoteClipboardMonitor = RemoteClipboardMonitor;'), context);
 context.KeyType = { Down: 0, Up: 1 };
 vm.runInContext(ts.transpile(navigationModel + '\nclass Page {' + names.map(method).join('\n') + '} globalThis.Page = Page;'), context);
 function deferred() {
@@ -89,13 +92,18 @@ function deferred() {
   const promise = new Promise(r => { resolve = r; });
   return { promise, resolve };
 }
+let lastPage;
 function create() {
+  lastPage?.clipboardMonitor.detach();
   text = ''; remote = ''; results = []; sent = []; writes = []; logs = []; toasts = []; listener = undefined;
   peerWake = undefined;
   timers = new Map(); nextTimer = 0; background = false; pendingRead = undefined; pendingWrite = undefined;
   sequence = 0; wire = []; modifierMask = 1; fileStatus = { session: 1, enabled: false, outgoing: 'idle' }; fileUris = [];
   napi.sendResults = []; receipt = 0; receiptAges = []; waits = [];
   beforeSettle = undefined;
+  return mount();
+}
+function mount() {
   const p = Object.assign(new context.Page(), {
     remotePageVisible: true, isLeavingAfterDisconnect: false, clipboardSyncEnabled: true,
     connectionStatus: 2, desktopWindowActive: true, clipboardTimer: -1, clipboardPolling: false,
@@ -114,9 +122,12 @@ function create() {
     },
     clipboardPendingRemoteText: '', lastLocalClipboardText: '', clipboardBaselineInitialized: false,
     clipboardReadDiagnostic: '', clipboardWriteDiagnostic: '', clipboardSendDiagnostic: '',
-    clipboardListener: undefined, clipboardObserverAttempted: false, waylandTextAllowed: true,
+    clipboardMonitor: new context.RemoteClipboardMonitor(), clipboardPageHidden: false, clipboardCopyOrdinal: 0,
+    waylandTextAllowed: true,
     isPcDevice: () => true, showFileToast: message => toasts.push(message),
   });
+  p.clipboardMonitor.attach(() => p.pauseClipboardSync());
+  lastPage = p;
   p.ensureClipboardSyncRunning();
   return p;
 }
@@ -181,6 +192,117 @@ function clipboardApiHarness() {
 }
 
 (async () => {
+  await test('two mounted remote pages share one owner through either refocus order and late teardown', async () => {
+    for (const oldFirst of [true, false]) {
+      const old = create(), oldWake = peerWake, oldChange = listener;
+      const active = mount(), newWake = peerWake, newChange = listener;
+      assert(!old.clipboardMonitor.current && active.clipboardMonitor.started);
+      assert.equal(old.clipboardTimer, -1);
+      old.ensureClipboardSyncRunning();
+      old.onPageHide(); old.onPageShow();
+      assert.equal(old.clipboardTimer, -1);
+      copy('fixture-1'); oldChange();
+      for (const p of oldFirst ? [old, active] : [active, old]) await poll(p);
+      await active.syncBeforeDesktopPaste(1);
+      assert.deepEqual(wire, [['text','fixture-1'],['chord',86,1]]);
+      old.stopClipboardSync(); old.clipboardMonitor.detach();
+      assert.equal(peerWake, newWake); assert.equal(listener, newChange);
+      remote = 'fixture-2'; oldWake();
+      assert.equal(remote, 'fixture-2');
+      newWake(); await new Promise(setImmediate);
+      assert.deepEqual(writes, ['fixture-2']);
+      assert(logs.some(([,v]) => v === 'monitor=handoff'));
+    }
+  });
+  await test('handoff cancels pending paste and a hidden page cannot publish or resume a pending key', async () => {
+    const old = create(); copy('old'); const read = pendingRead = deferred();
+    const pressing = old.syncBeforeDesktopPaste(1);
+    const active = mount();
+    read.resolve({ text:'old',failed:false,containsFiles:false }); pendingRead = undefined;
+    await pressing; await poll(active);
+    assert.deepEqual(wire, []);
+    copy('new'); await poll(active);
+    beforeSettle = () => active.onPageHide();
+    await active.syncBeforeDesktopPaste(1);
+    copy('newer'); await poll(active); await active.syncBeforeDesktopPaste(8);
+    for (const source of ['ark', 'native']) {
+      assert(old.handlePcClipboardPasteKey(25, 0, source, 1));
+      assert(active.handlePcClipboardPasteKey(25, 0, source, 8));
+    }
+    assert.deepEqual(wire, [['text','new']]);
+    active.onPageShow(); beforeSettle = undefined;
+    await poll(active); await active.syncBeforeDesktopPaste(8);
+    assert.deepEqual(wire, [['text','new'],['text','newer'],['chord',86,8]]);
+  });
+  await test('consecutive copies and duplicate notifications: one publish per revision and one key per press', async () => {
+    const p = create(); const expected = [];
+    sequence = 12345670;
+    for (let i = 0; i < 40; i++) {
+      const value = 'sample-' + Math.floor(i / 2);
+      p.desktopWindowActive = false; copy(value); listener();
+      p.desktopWindowActive = true; p.requestClipboardPoll();
+      if (i % 2) await poll(p);
+      const pressing = p.syncBeforeDesktopPaste(i % 2 ? 1 : 8);
+      listener(); listener();
+      await pressing; await poll(p);
+      expected.push(['text',value], ['chord',86,i % 2 ? 1 : 8]);
+    }
+    assert.deepEqual(wire, expected);
+    assert(logs.some(([,s]) => s === 'read=duplicate_notice'));
+    assert.equal(logs.filter(([,s]) => /^source=\w+ copy=\d+$/.test(s)).length, 40);
+    assert(!/sample-|123456/.test(JSON.stringify(logs)));
+  });
+  await test('a superseded refocus receipt refreshes once before one Ctrl or Command+V', async () => {
+    for (const modifiers of [1, 8]) {
+      const p = create(); copy('local-copy'); await poll(p);
+      receipt++; // The cached receipt was invalid before the user pressed V.
+      const run = p.syncBeforeDesktopPaste(modifiers);
+      await p.syncBeforeDesktopPaste(modifiers); await run;
+      assert.deepEqual(wire, [['text','local-copy'],['text','local-copy'],['chord',86,modifiers]]);
+      assert.equal(logs.filter(([,s]) => s === 'source=recheck copy=1').length, 1);
+      assert.equal(toasts.length, 0);
+      assert(!JSON.stringify(logs).includes('local-copy'));
+    }
+  });
+  await test('a second invalidation cannot loop or publish a shortcut', async () => {
+    const p = create(); copy('one'); await poll(p); receipt++;
+    beforeSettle = () => { receipt++; };
+    await p.syncBeforeDesktopPaste(1);
+    assert.deepEqual(wire, [['text','one'],['text','one']]);
+    assert.equal(toasts.length, 1);
+    assert.equal(p.clipboardTextTicket, 0);
+  });
+  await test('recheck never crosses focus, ownership, consent, content, file or session changes', async () => {
+    for (const mode of ['blur','hidden','otherPage','permission','regrant','session','local','silent','remote',
+      'inbox','content','tag','file','readDenied','localPermission','cancel','background','timeout']) {
+      const p = create(); copy('private-1'); await poll(p); receipt++;
+      const read = pendingRead = deferred();
+      const run = p.syncBeforeDesktopPaste(1);
+      await Promise.resolve();
+      const result = { text:'private-1', failed:false, containsFiles:false, fileUris:[] };
+      if (mode === 'blur') p.desktopWindowActive = false;
+      if (mode === 'hidden') p.onPageHide();
+      if (mode === 'otherPage') mount();
+      if (mode === 'permission') fileStatus.textBlocked = true;
+      if (mode === 'regrant') fileStatus.textRevision = 2;
+      if (mode === 'session') fileStatus.session++;
+      if (mode === 'local') copy('private-2');
+      if (mode === 'silent') sequence++;
+      if (mode === 'remote') { remote = 'private-2'; peerWake(); }
+      if (mode === 'inbox') remote = 'private-2';
+      if (mode === 'content') result.text = 'private-2';
+      if (mode === 'tag') result.remoteOrigin = true;
+      if (mode === 'file') result.containsFiles = true;
+      if (mode === 'readDenied') result.failed = true;
+      if (mode === 'localPermission') p.pcClipboardPermission = 'needs_grant';
+      if (mode === 'cancel') p.cancelClipboardShortcut();
+      if (mode === 'background') background = true;
+      if (mode === 'timeout') p.desktopPaste.started -= 1000;
+      read.resolve(result); pendingRead = undefined; await run;
+      assert.deepEqual(wire, [['text','private-1']], mode);
+      assert(!JSON.stringify(logs).includes('private-'));
+    }
+  });
   await test('PC observer never subscribes, reads or publishes clipboard in either direction', async () => {
     napi.pcObserver = true;
     try {

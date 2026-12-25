@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.0'
-export const RELEASE_NOTES_BUILD: string = '2001000'
+export const RELEASE_NOTES_VERSION: string = '2.1.1'
+export const RELEASE_NOTES_BUILD: string = '2001001'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,11 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.1（2001001）· 鸿蒙 PC 复制粘贴', [
+            '修复鸿蒙 PC 连续复制文字后，远端偶尔需要多次按粘贴快捷键才生效的问题。',
+            '优化切换窗口后的剪贴板同步，重复复制相同文字也能识别。',
+            '切换连接、窗口失焦或剪贴板内容变化时，取消等待中的粘贴，避免误贴。'
+          ])
           this.buildSection('2.1.0（2001000）· 鸿蒙 PC 被控与远程操作', [
             '鸿蒙 PC 首页和被控安全设置改版，可信设备免确认控制可单独开启，默认关闭。',
             '临时协助中，主控正常断开后，PC 可自动等待下一次连接。本机主动结束后不会自动恢复。',

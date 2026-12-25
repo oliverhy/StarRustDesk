@@ -1,7 +1,7 @@
 import { translate } from '../utils/I18n'
 import { ApiBook, ApiPeer, ApiFailure, ApiLoginOption, RustDeskApiService, AccountSession } from '../service/RustDeskApiService';
 import { common } from '@kit.AbilityKit';
-import { router } from '@kit.ArkUI';
+import { RemotePageRoute } from '../service/RemotePageRoute';
 import { ApiAddressBookImport } from '../service/ApiAddressBookImport';
 import { RustDeskNapi } from '../service/RustDeskNapi';
 import { ApiConnectionPolicy } from '../service/ApiConnectionPolicy';
@@ -114,7 +114,7 @@ export struct ApiAccountDialog {
       }
       AppStorage.setOrCreate<string>('connectedPeerId', peer.id);
       this.openingAddressBookSession = true;
-      await router.pushUrl({ url: 'pages/RemotePage' });
+      await RemotePageRoute.open();
       this.controller.close();
     } catch (error) {
       if (this.openingAddressBookSession) {

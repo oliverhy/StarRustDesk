@@ -347,7 +347,7 @@ test('page lifecycle captures identity before loading and flushes only the old o
 (async () => {
   const h = harness(), storage = new Map(), routes = [];
   const connectionPage = read('entry/src/main/ets/pages/ConnectionPage.ets');
-  const connectMethod = ['async onConnect', 'savedConnectionsCurrent', 'quickEndpointReady'].map(name => {
+  const connectMethod = ['async onConnect', 'async openRemotePage', 'savedConnectionsCurrent', 'quickEndpointReady'].map(name => {
     const start = connectionPage.indexOf('\n  ' + name + '(');
     assert(start >= 0, name);
     return connectionPage.slice(start, connectionPage.indexOf('\n  }', start) + 4);
@@ -364,7 +364,7 @@ test('page lifecycle captures identity before loading and flushes only the old o
     ConnectionService: { async connect(peer) {
       assert.equal(storage.get('connectedPeerId'), peer, 'identity exists before asynchronous connect');
       return 1;
-    } }, router: { pushUrl: args => routes.push(args) }
+    } }, RemotePageRoute: { open: () => routes.push('open') }
   });
   vm.runInNewContext(ts.transpile('class ConnectPage {' + connectMethod + '} exports.ConnectPage = ConnectPage;'), h.context);
   const p = Object.assign(new h.context.exports.ConnectPage(), {

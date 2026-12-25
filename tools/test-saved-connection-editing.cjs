@@ -12,7 +12,7 @@ const cryptoFramework={createMd(name) {
 }};
 const publicScope='network-v2-'+require('node:crypto').createHash('sha256').update(JSON.stringify(['network-v2','',''])).digest('hex');
 function method(s,name){const start=s.search(new RegExp(`\\n  (?:private )?(?:async )?${name}\\(`));assert(start>=0,name);return s.slice(start,s.indexOf('\n  }',start)+4);}
-const names=['saveCurrentConnection','currentConnectionScope','findDuplicateConnection','showDuplicateConnection',
+const names=['openRemotePage','saveCurrentConnection','currentConnectionScope','findDuplicateConnection','showDuplicateConnection',
   'offerSavedChoices','chooseSavedConnection','quickEndpointReady','connectQuickChoice','groupNameForId',
   'requestForCurrentForm','requestForSavedConnection','saveConnectionDraft','cloneSavedConnections','persistSavedConnections',
   'encodeSavedConnections','savedConnectionsCurrent','loadConnectionGroups','cloneConnectionGroups',
@@ -203,7 +203,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
  });
  await test('control and file-only dispatch only the linked ID with mandatory verification; malformed links do not dial',async()=>{
    const f=fixture([{...row('a','192.0.2.1'),linkedDeviceId:'VerifiedID'}]), calls=[];
-   Object.assign(f.context,{AppStorage:{setOrCreate(){}},router:{pushUrl(){}},ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
+   Object.assign(f.context,{AppStorage:{setOrCreate(){}},RemotePageRoute:{open(){}},ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
      RustDeskTheme:{ERROR:0,WARNING:1},ConnectionService:{connect:async(...args)=>{calls.push(args);return 1;}}});
    compile('class RealPage {'+method(source,'onConnect')+'} globalThis.dial=RealPage.prototype.onConnect;',f.context);
    f.p.syncConnectionState=()=>0;
@@ -243,7 +243,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    for(const files of [false,true]){
      const ip='192.0.2.5',r={...row('ip',ip),linkedDeviceId:'Linked',serverScope:undefined};
      const f=fixture([r]),p=f.p,calls=[];
-     Object.assign(f.context,{AppStorage:{setOrCreate(){}},router:{pushUrl(){}},
+     Object.assign(f.context,{AppStorage:{setOrCreate(){}},RemotePageRoute:{open(){}},
        ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
        RustDeskTheme:{ERROR:0,WARNING:1},ConnectionService:{connect:async(...args)=>{calls.push(args);return 1;}}});
      compile('class RealPage {'+method(source,'onConnect')+'} globalThis.dial=RealPage.prototype.onConnect;',f.context);

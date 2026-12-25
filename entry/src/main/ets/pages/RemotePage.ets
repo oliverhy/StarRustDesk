@@ -35,6 +35,7 @@ import { translate } from '../utils/I18n';
 import { ConnectionStatus } from '../model/ConnectionModel';
 import { ConnectionService } from '../service/ConnectionService';
 import { RemoteSessionBackgroundTask } from '../service/RemoteSessionBackgroundTask';
+import { RemoteClipboardMonitor } from '../service/RemoteClipboardMonitor';
 import { ClipboardPasteReadResult, FileClipboardCommand, FileClipboardHandle, FileClipboardStatus, FileDownloadRequest, FileTransferStatus, GamepadInputEvent, HardwareKeyState, MAX_FILE_CLIPBOARD_ROOTS, NativeInputEvent, NativeKeyInputEvent, NativeMouseInputEvent, RemoteCursorPosition, RemoteDirectoryEntry, RemoteDirectoryResult, RustDeskNapi, VideoFrameInfo } from '../service/RustDeskNapi';
 import { hilog } from '@kit.PerformanceAnalysisKit';
 import { picker } from '@kit.CoreFileKit';
@@ -883,6 +884,7 @@ struct RemotePage {
   private clipboardLastUnavailableSequence: number = -1;
   private clipboardLastLocalSequence: number = -1;
   private clipboardTextTicket: number = 0;
+  private clipboardCopyOrdinal: number = 0;
   private clipboardPasteBusy: boolean = false;
   // A cancelled shortcut can still own an OS read. Manual and file paste
   // must not share that worker, but a fresh shortcut can take its next slot.
@@ -904,11 +906,10 @@ struct RemotePage {
   private clipboardFileAutoPublishRevision: number = -1;
   private clipboardFileWriting: boolean = false;
   private clipboardFilePublishedUris: string[] = [];
-  private clipboardListener: (() => void) | undefined = undefined;
-  private clipboardObserverAttempted: boolean = false;
+  private clipboardMonitor: RemoteClipboardMonitor = new RemoteClipboardMonitor();
+  private clipboardPageHidden: boolean = false;
   private clipboardPollRequested: boolean = false;
   private clipboardPendingRemoteText: string = '';
-  private clipboardWakeRegistered: boolean = false;
   private clipboardWakePending: boolean = false;
   private clipboardSession: number = -1;
   private clipboardPermissionRevision: number = -1;
@@ -1014,6 +1015,8 @@ struct RemotePage {
 
   aboutToAppear(): void {
     this.remotePageVisible = true;
+    this.clipboardPageHidden = false;
+    this.clipboardMonitor.attach(() => { this.pauseClipboardSync(); });
     this.pictureInPicture = new RemotePictureInPicture((phase: RemotePiPPhase) => {
       this.pipPhase = phase;
       this.pipSurfaceOwned = phase !== 'idle';
@@ -1088,6 +1091,22 @@ struct RemotePage {
       this.communicationUnread = CommunicationService.unread;
       this.communicationCallActive = CommunicationService.callState === 1 || CommunicationService.callState === 2;
     });
+  }
+
+  onPageHide(): void {
+    if (!this.isPcDevice()) return;
+    this.clipboardPageHidden = true;
+    this.clipboardInactiveAt = 0;
+    this.cancelClipboardShortcut();
+  }
+
+  onPageShow(): void {
+    if (!this.clipboardPageHidden || !this.clipboardMonitor.current) return;
+    this.clipboardPageHidden = false;
+    if (!this.fileOnly && this.connectionStatus === ConnectionStatus.CONNECTED) {
+      this.ensureClipboardSyncRunning();
+      this.requestClipboardPoll();
+    }
   }
 
   aboutToDisappear(): void {
@@ -1166,6 +1185,7 @@ struct RemotePage {
     }
     if (this.remoteDirectoryTimer !== -1) { clearTimeout(this.remoteDirectoryTimer); }
     this.stopClipboardSync();
+    this.clipboardMonitor.detach();
     this.cancelActiveTouchGesture();
     this.clearLongPressTimer();
     this.clearTapTimer();
@@ -14122,6 +14142,7 @@ struct RemotePage {
   }
 
   startClipboardSync(): void {
+    if (!this.clipboardMonitor.current || this.clipboardPageHidden) return;
     if (RustDeskNapi.pcObserver) {
       this.clipboardSyncEnabled = false;
       this.showFileToast('仅观看时不共享剪贴板');
@@ -14146,8 +14167,7 @@ struct RemotePage {
     this.desktopPaste = undefined;
     this.clipboardWriteBase = -1;
     this.clipboardGeneration++;
-    if (this.clipboardWakeRegistered) RustDeskNapi.setClipboardWake();
-    this.clipboardWakeRegistered = false;
+    this.clipboardMonitor.stop();
     this.clipboardWakePending = false;
     this.clipboardSession = -1;
     this.clipboardPermissionRevision = -1;
@@ -14161,6 +14181,7 @@ struct RemotePage {
     this.clipboardStartSequence = -1;
     this.clipboardLastUnavailableSequence = -1;
     this.clipboardTextTicket = 0;
+    this.clipboardCopyOrdinal = 0;
     this.clipboardTextSynchronized = false;
     this.clipboardLastLocalSequence = -1;
     this.clipboardPasteBusy = false;
@@ -14177,7 +14198,7 @@ struct RemotePage {
     this.clipboardFileAutoPublishRevision = -1;
     this.clipboardFilePublishedUris = [];
     this.clipboardFileWriting = false;
-    if (this.fileClipboardStatus.enabled) {
+    if (this.clipboardMonitor.current && this.fileClipboardStatus.enabled) {
       RustDeskNapi.fileClipboardCommand(FileClipboardCommand.DISABLE, '', this.fileClipboardStatus.session);
       this.fileClipboardStatus = new FileClipboardStatus();
     }
@@ -14186,11 +14207,6 @@ struct RemotePage {
     this.clipboardPendingRemoteText = '';
     this.lastLocalClipboardText = '';
     this.clipboardBaselineInitialized = false;
-    this.clipboardObserverAttempted = false;
-    if (this.clipboardListener) {
-      RustDeskNapi.stopObservingClipboardChanges(this.clipboardListener);
-      this.clipboardListener = undefined;
-    }
     if (this.clipboardTimer !== -1) {
       clearTimeout(this.clipboardTimer);
       this.clipboardTimer = -1;
@@ -14198,7 +14214,8 @@ struct RemotePage {
   }
 
   ensureClipboardSyncRunning(): void {
-    if (RustDeskNapi.pcObserver || !this.clipboardSyncEnabled) return;
+    if (RustDeskNapi.pcObserver || !this.clipboardSyncEnabled || !this.clipboardMonitor.current ||
+      this.clipboardPageHidden || !this.remotePageVisible || this.isLeavingAfterDisconnect) return;
     const pc: boolean = this.isPcDevice();
     const status: FileClipboardStatus = RustDeskNapi.getFileClipboardStatus();
     const session: number = status.session;
@@ -14207,53 +14224,53 @@ struct RemotePage {
       this.recordClipboardDiagnostic('read', 'peer_disabled');
       return;
     }
-    if (!this.clipboardListener && !this.clipboardObserverAttempted) {
-      this.clipboardObserverAttempted = true;
+    if (!this.clipboardMonitor.started) {
       this.refreshPcClipboardPermission();
       this.clipboardStartSequence = RustDeskNapi.getClipboardChangeCount();
       const generation: number = this.clipboardGeneration;
       this.clipboardSession = session;
       this.clipboardPermissionRevision = status.textRevision ?? 0;
-      if (pc) {
-        this.clipboardWakeRegistered = RustDeskNapi.setClipboardWake(() => {
-          if (generation !== this.clipboardGeneration || !this.clipboardSyncEnabled ||
-            !this.clipboardScopeValid(RustDeskNapi.getFileClipboardStatus())) return;
-          if (!this.remotePageVisible || this.isLeavingAfterDisconnect ||
-            this.connectionStatus !== ConnectionStatus.CONNECTED) return;
-          if (!this.receiveClipboardSnapshot()) return;
-          this.clipboardWakePending = true;
-          if (!this.clipboardPolling && !this.clipboardPasteBusy && !this.clipboardFileWriting) {
-            this.pollClipboardSync();
-          }
-        });
-        this.recordClipboardDiagnostic('remote', this.clipboardWakeRegistered ? 'listening' : 'poll_fallback');
-      }
+      const wake = (): void => {
+        if (generation !== this.clipboardGeneration || !this.clipboardSyncEnabled ||
+          !this.clipboardMonitor.started || this.clipboardPageHidden ||
+          !this.clipboardScopeValid(RustDeskNapi.getFileClipboardStatus())) return;
+        if (!this.remotePageVisible || this.isLeavingAfterDisconnect ||
+          this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+        if (!this.receiveClipboardSnapshot()) return;
+        this.clipboardWakePending = true;
+        if (!this.clipboardPolling && !this.clipboardPasteBusy && !this.clipboardFileWriting) {
+          this.pollClipboardSync();
+        }
+      };
       const listener = (): void => {
-        if (generation !== this.clipboardGeneration || !this.clipboardSyncEnabled) return;
+        if (generation !== this.clipboardGeneration || !this.clipboardSyncEnabled ||
+          !this.clipboardMonitor.started || this.clipboardPageHidden) return;
         const sequence: number = RustDeskNapi.getClipboardChangeCount();
         // The OS may deliver an update after the shortcut already started
         // reading this exact copy. Do not cancel that read on a late notice.
-        if (sequence < 0 || sequence !== this.clipboardObservedSequence) this.clipboardChangeRevision++;
+        if (sequence >= 0 && sequence === this.clipboardObservedSequence) {
+          this.recordClipboardDiagnostic('read', 'duplicate_notice');
+          return;
+        }
+        this.clipboardChangeRevision++;
         this.clipboardObservedSequence = sequence;
         if (this.clipboardCanAccess()) this.requestClipboardPoll();
       };
-      if (RustDeskNapi.observeClipboardChanges(listener)) {
-        this.clipboardListener = listener;
-      } else {
-        this.recordClipboardDiagnostic('read', 'change_listener_unavailable');
-      }
+      this.clipboardMonitor.start(listener, pc ? wake : undefined);
     }
     if (!this.clipboardPolling && this.clipboardTimer === -1) this.scheduleClipboardPoll(100);
   }
 
   clipboardScopeValid(status: FileClipboardStatus): boolean {
-    return !status.textBlocked && status.session === this.clipboardSession &&
+    return this.clipboardMonitor.current && !status.textBlocked && status.session > 0 &&
+      status.session === this.clipboardSession &&
       (status.textRevision ?? 0) === this.clipboardPermissionRevision;
   }
 
   clipboardCanAccess(): boolean {
     if (RustDeskNapi.pcObserver) return false;
     return this.remotePageVisible && !this.isLeavingAfterDisconnect && this.clipboardSyncEnabled &&
+      this.clipboardMonitor.current && !this.clipboardPageHidden &&
       this.connectionStatus === ConnectionStatus.CONNECTED && !RemoteSessionBackgroundTask.isAppBackground() &&
       (!this.isPcDevice() || this.desktopWindowActive);
   }
@@ -14284,7 +14301,7 @@ struct RemotePage {
   // During a quick switch to the destination app only finish an incoming
   // update. Never read local text, offer files or dispatch input while blurred.
   clipboardCanFinishReceive(): boolean {
-    if (RustDeskNapi.pcObserver) return false;
+    if (RustDeskNapi.pcObserver || !this.clipboardMonitor.current || this.clipboardPageHidden) return false;
     const elapsed: number = Date.now() - this.clipboardInactiveAt;
     return this.isPcDevice() && !this.desktopWindowActive && this.desktopWindowVisible === true &&
       this.clipboardInactiveAt > 0 && elapsed >= 0 && elapsed <= 800 &&
@@ -14304,12 +14321,33 @@ struct RemotePage {
   }
 
   queueClipboardText(text: string, sequence: number, phase: string): boolean {
+    if (!this.clipboardCanAccess() || !this.clipboardScopeValid(RustDeskNapi.getFileClipboardStatus())) return false;
+    if (sequence >= 0 && sequence !== RustDeskNapi.getClipboardChangeCount()) {
+      this.recordClipboardDiagnostic('send', 'copy_changed');
+      return false;
+    }
+    const sameCopy = sequence >= 0 && sequence === this.clipboardLastLocalSequence &&
+      !this.clipboardLastLocalWasFile && text === this.lastLocalClipboardText;
+    // A repeated OS notification is not a new copy. Explicit manual sync may
+    // still resend it. Never deduplicate just by comparing the text.
+    if (sameCopy && phase !== 'user_' && this.clipboardTextTicket > 0 &&
+      RustDeskNapi.getClipboardSendAgeMs(this.clipboardTextTicket) >= -1) {
+      this.recordClipboardDiagnostic('send', 'duplicate_copy');
+      return true;
+    }
     const started: number = Date.now();
     const ticket: number = RustDeskNapi.sendClipboardText(text);
     const queued: boolean = ticket > 0;
     this.recordClipboardDiagnostic('send', phase + (queued ? 'queued' : 'queue_failed'));
     if (queued) this.logClipboardTiming('queue', started);
     if (!queued) return false;
+    if (this.isPcDevice()) {
+      // Ephemeral, per-monitor counter, never the OS clipboard sequence or a content fingerprint.
+      if (!sameCopy || !this.clipboardCopyOrdinal) this.clipboardCopyOrdinal++;
+      const source: string = phase === 'paste_' ? 'shortcut' : phase === 'user_' ? 'manual' :
+        phase === 'retry_' ? 'recheck' : 'auto';
+      RustDeskNapi.appendDiagnosticLog('clipboard-sync', `source=${source} copy=${this.clipboardCopyOrdinal}`);
+    }
     // A paste can beat the focus poll. Do not let a value that was already
     // waiting in the native inbox replace the user's just-sent copy.
     if (phase === 'paste_' || phase === 'user_') RustDeskNapi.takeRemoteClipboardText();
@@ -14335,7 +14373,8 @@ struct RemotePage {
   }
 
   requestClipboardPoll(): void {
-    if (!this.clipboardSyncEnabled || this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+    if (!this.clipboardMonitor.started || this.clipboardPageHidden ||
+      !this.clipboardSyncEnabled || this.connectionStatus !== ConnectionStatus.CONNECTED) return;
     if (this.clipboardPolling) { this.clipboardPollRequested = true; return; }
     this.scheduleClipboardPoll(this.clipboardWakePending ? 0 : 50);
   }
@@ -14373,6 +14412,9 @@ struct RemotePage {
   handlePcClipboardPasteKey(hid: number, action: number, source: string, eventModifiers?: number): boolean {
     if (RustDeskNapi.pcObserver) return false;
     if ((hid !== 0x19 && hid !== 0x06) || !this.isPcDevice()) return false;
+    // A late key-down must not fall through to the raw HID path on a retired
+    // page. Still allow key-up for any physical key forwarded before hiding.
+    if (action === 0 && (this.clipboardPageHidden || !this.clipboardMonitor.current)) return true;
     // A Mac Map-mode key uses the current hardware flags, not the modifier
     // snapshot. Keep Cmd+C atomic too. Do not turn a terminal Ctrl+C into Copy.
     if (hid === 0x06) {
@@ -14452,44 +14494,74 @@ struct RemotePage {
     }
   }
 
-  async waitForClipboardTransport(ticket: number, current: () => boolean): Promise<boolean> {
+  async waitForClipboardTransport(ticket: number, current: () => boolean): Promise<'ready' | 'stale' | 'cancelled' | 'timeout'> {
     // No peer OS acknowledgement in RustDesk. Start the grace period at socket
     // write completion, not enqueue; an earlier focus sync may already be ready.
     const started: number = Date.now();
     const settleMs: number = 150 + Math.min(150, Math.max(0, Math.round(this.delayMs)));
     for (let poll: number = 0; poll <= 32; poll++) {
-      if (!current() || this.clipboardTextTicket !== ticket) return false;
+      if (!current() || this.clipboardTextTicket !== ticket) return 'cancelled';
       const age: number = RustDeskNapi.getClipboardSendAgeMs(ticket);
       const elapsed: number = Date.now() - started;
-      if (age < -1 || elapsed < 0 || elapsed > 1000 || (age === -1 && (poll === 32 || elapsed >= 700))) {
-        this.recordClipboardDiagnostic('paste', age < -1 ? 'transport_invalidated' : 'transport_timeout');
+      if (elapsed < 0 || elapsed > 1000 || (age === -1 && (poll === 32 || elapsed >= 700))) {
         this.logClipboardTiming('transport', started);
-        if (age < -1) {
-          this.clipboardTextTicket = 0;
-          this.clipboardTextSynchronized = false;
-        }
-        this.showFileToast('剪贴板同步失败，未发送粘贴');
-        return false;
+        return 'timeout';
       }
       if (age === -1) {
         await new Promise<void>((resolve) => setTimeout(resolve, 22));
         continue;
       }
       this.logClipboardTiming('transport', started);
+      if (age < -1) return 'stale';
       if (age < settleMs) {
         await new Promise<void>((resolve) => setTimeout(resolve, settleMs - age));
       }
-      if (!current() || this.clipboardTextTicket !== ticket) return false;
-      if (Date.now() - started > 1100 || RustDeskNapi.getClipboardSendAgeMs(ticket) < 0) {
-        this.clipboardTextTicket = 0;
-        this.clipboardTextSynchronized = false;
-        this.recordClipboardDiagnostic('paste', 'transport_invalidated');
-        this.showFileToast('剪贴板同步失败，未发送粘贴');
-        return false;
-      }
+      if (!current() || this.clipboardTextTicket !== ticket) return 'cancelled';
+      if (Date.now() < started || Date.now() - started > 1100) return 'timeout';
+      if (RustDeskNapi.getClipboardSendAgeMs(ticket) < 0) return 'stale';
       this.clipboardTextSynchronized = true;
-      return true;
+      return 'ready';
     }
+    return 'timeout';
+  }
+
+  async prepareTextPaste(request: DesktopPasteRequest, cached: boolean, current: () => boolean): Promise<boolean> {
+    // A cached delivery can be superseded between refocus and Ctrl/Cmd+V.
+    // Allow one fresh read for this press, never a replay of the shortcut.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ticket = this.clipboardTextTicket;
+      const result = await this.waitForClipboardTransport(ticket, current);
+      if (!current() || ticket !== this.clipboardTextTicket || result === 'cancelled') return false;
+      if (result === 'ready') return true;
+      if (result === 'timeout') {
+        this.recordClipboardDiagnostic('paste', 'transport_timeout');
+        break;
+      }
+      this.clipboardTextTicket = 0;
+      this.clipboardTextSynchronized = false;
+      this.recordClipboardDiagnostic('paste', 'transport_invalidated');
+      if (attempt !== 0 || !cached || request.sequence < 0 || request.sequence !== this.clipboardLastLocalSequence ||
+        request.sequence === this.clipboardWriteSequence || this.clipboardLastLocalWasFile ||
+        this.clipboardPendingRemoteText.length || this.clipboardWriteInFlight || this.clipboardFileWriting ||
+        this.pcClipboardPermission === 'needs_grant' || !this.lastLocalClipboardText.length ||
+        Date.now() < request.started || Date.now() - request.started > 700 ||
+        ((RustDeskNapi.getInputCapabilities() & 4) !== 0 && !this.waylandTextAllowed)) break;
+      if (this.receiveClipboardSnapshot() || !current()) return false;
+      const permission = this.pcClipboardPermission;
+      const started = Date.now();
+      const read = await this.readBeforeDesktopPaste(false);
+      if (!current() || this.receiveClipboardSnapshot()) return false;
+      this.logClipboardTiming('recheck', started);
+      if (permission !== this.pcClipboardPermission || read.failed || read.containsFiles || read.remoteOrigin ||
+        read.text !== this.lastLocalClipboardText ||
+        this.clipboardTextTicket !== 0 || Date.now() - request.started > 700 || Date.now() < request.started ||
+        ((RustDeskNapi.getInputCapabilities() & 4) !== 0 && !this.waylandTextAllowed)) {
+        this.recordClipboardDiagnostic('paste', 'recheck_rejected');
+        break;
+      }
+      if (!this.queueClipboardText(read.text, request.sequence, 'retry_')) break;
+    }
+    if (current()) this.showFileToast('剪贴板同步失败，未发送粘贴');
     return false;
   }
 
@@ -14715,7 +14787,7 @@ struct RemotePage {
       // Files have their own ready/served handshake. Incoming remote text
       // already belongs to the peer and needs no local transport receipt.
       if (!files && this.clipboardTextTicket > 0 &&
-        !await this.waitForClipboardTransport(this.clipboardTextTicket, current)) {
+        !await this.prepareTextPaste(request, knownText, current)) {
         if (generation === this.clipboardGeneration && !current()) {
           this.recordClipboardDiagnostic('paste', 'dispatch_invalidated');
         }
@@ -14862,7 +14934,8 @@ struct RemotePage {
   async pollClipboardSync(): Promise<void> {
     if (this.clipboardTimer !== -1) clearTimeout(this.clipboardTimer);
     this.clipboardTimer = -1;
-    if (RustDeskNapi.pcObserver || !this.clipboardSyncEnabled || this.clipboardPolling || this.connectionStatus !== ConnectionStatus.CONNECTED) {
+    if (!this.clipboardMonitor.started || this.clipboardPageHidden || RustDeskNapi.pcObserver ||
+      !this.clipboardSyncEnabled || this.clipboardPolling || this.connectionStatus !== ConnectionStatus.CONNECTED) {
       return;
     }
     if ((RustDeskNapi.getInputCapabilities() & 4) !== 0 && !this.waylandTextAllowed) {
@@ -15171,7 +15244,7 @@ struct RemotePage {
   }
 
   refreshFileClipboardStatus(): void {
-    if (RustDeskNapi.pcObserver) return;
+    if (RustDeskNapi.pcObserver || !this.clipboardMonitor.current || this.clipboardPageHidden) return;
     const status: FileClipboardStatus = RustDeskNapi.getFileClipboardStatus();
     const previous: string = this.fileClipboardStatus.phase;
     this.fileClipboardStatus = status;

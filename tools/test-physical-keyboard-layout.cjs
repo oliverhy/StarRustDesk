@@ -376,7 +376,7 @@ test('native key events forward the identified device through the real keyboard 
     'clipboardCanAccess','recordClipboardDiagnostic'].map(n=>method('pages/RemotePage',n)).join('\n')+
     '} exports.InputPage=Page;'),ctx);
   const page = Object.assign(new ctx.exports.InputPage(), {connectionStatus:2,desktopWindowActive:true,
-    remotePageVisible:true, isPcDevice:()=>true, clipboardSyncEnabled:false,
+    remotePageVisible:true, isPcDevice:()=>true, clipboardSyncEnabled:false, clipboardMonitor:{current:true},
     secondaryHeldKeys:[], mapControlKeyCode:code=>code===2045?18:0,
     mapHarmonyKeyCodeToUsbHidCode:()=>6,mapHarmonyKeyCodeToLetter:()=> 'c'});
   h.S.configureHardwareKeyboardLayout(false,[{deviceId:7,swap:true,calibrated:true},{deviceId:9,swap:false,calibrated:false}]); h.clear();

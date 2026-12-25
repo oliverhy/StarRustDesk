@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.1
+
+修复鸿蒙 PC 连续复制后远端偶尔需要多次粘贴的问题，优化切换窗口和重复复制相同文字时的同步。详见 [2.1.1 更新说明](docs/releases/2.1.1-2001001.md)。
+
 ## 2.1.0
 
 更新[鸿蒙 PC 首页和被控安全设置](docs/pc-host-beta.md)，可信设备免确认控制与无人值守可分别设置。优化临时协助、远程画面和触控双击，修复部分自建服务器 GitHub 登录无法跳转的问题。详见 [2.1.0 更新说明](docs/releases/2.1.0-2001000.md)。

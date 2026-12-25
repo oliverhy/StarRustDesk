@@ -10,6 +10,7 @@ import { deviceInfo } from '@kit.BasicServicesKit'
 import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { translate } from '../utils/I18n'
 import { ConnectionService } from '../service/ConnectionService'
+import { RemotePageRoute } from '../service/RemotePageRoute'
 import { ApiConnectionPolicy } from '../service/ApiConnectionPolicy'
 import { AccountSession, ApiFailure } from '../service/RustDeskApiService'
 import { ApiAccountDialog } from '../widget/ApiAccountDialog'
@@ -361,15 +362,27 @@ export struct ConnectionPage {
       let status: ConnectionStatus = this.syncConnectionState()
       if (status === ConnectionStatus.CONNECTED || status === ConnectionStatus.WAITING_2FA ||
         status === ConnectionStatus.WAITING_PASSWORD || status === ConnectionStatus.WAITING_PEER_APPROVAL) {
-        if (!this.hasOpenedRemotePage) {
-          this.hasOpenedRemotePage = true
-          router.pushUrl({ url: 'pages/RemotePage' })
-          return
+        if (this.savePageActive && this.homeTabActive && !this.hasOpenedRemotePage &&
+          !RemoteSessionBackgroundTask.isAppBackground()) {
+          this.openRemotePage()
         }
       }
       this.statusTimer = setTimeout(poll, 1000)
     }
     poll()
+  }
+
+  async openRemotePage(): Promise<void> {
+    this.hasOpenedRemotePage = true
+    try {
+      await RemotePageRoute.open()
+    } catch (_error) {
+      RustDeskNapi.appendDiagnosticLog('remote-page', 'open=failed')
+      if (!this.savePageActive) return
+      this.isConnecting = false
+      this.connectionStatusText = '无法打开远控页面，请重新点击连接'
+      this.connectionStatusColor = RustDeskTheme.ERROR
+    }
   }
 
   syncConnectionState(): ConnectionStatus {
@@ -2731,8 +2744,7 @@ export struct ConnectionPage {
       // A user-triggered connect action means this page is currently visible.
       // Reopen an existing session instead of silently ignoring the tap when a
       // previous page transition left hasOpenedRemotePage set.
-      this.hasOpenedRemotePage = true
-      router.pushUrl({ url: 'pages/RemotePage' })
+      await this.openRemotePage()
       return
     }
     if (peerId.length <= 0) {
@@ -2824,8 +2836,7 @@ export struct ConnectionPage {
         this.hasOpenedRemotePage = false
         return
       }
-      this.hasOpenedRemotePage = true
-      router.pushUrl({ url: 'pages/RemotePage' })
+      await this.openRemotePage()
     }
   }
 

@@ -462,7 +462,7 @@ test('only a validated, current outbound PC request may stop a waiting host',asy
     const {Pane}=ark('pages/ConnectionPage',{
       SavedConnectionEditing:{candidates:()=>[]}, RustDeskTheme:{ERROR:0,WARNING:1},translate:s=>s,
       ConnectionStatus:{DISCONNECTED:0,CONNECTING:1,CONNECTED:2,WAITING_2FA:3,WAITING_PEER_APPROVAL:4,WAITING_PASSWORD:5},
-      ApiFailure:Error,AppStorage:{setOrCreate(){calls.push('peer');}},router:{pushUrl(){calls.push('open');}},
+      ApiFailure:Error,AppStorage:{setOrCreate(){calls.push('peer');}},RemotePageRoute:{open(){calls.push('open');}},
       RustDeskNapi:{validPcTarget:id=>id!=='bad:port'},ConnectionService:{async connect(...args){
         if(which==='account')throw Error('cancel');
         if(which==='incoming')view.trial.progress=20;
@@ -471,7 +471,8 @@ test('only a validated, current outbound PC request may stop a waiting host',asy
         if(!args.at(-1)())throw Error('request changed');
         return 1;
       }}
-    },src=>'export class Pane {\n'+src.slice(src.indexOf('  async onConnect('),src.indexOf('  loadConnectionFormState(): void'))+
+    },src=>'export class Pane {\n'+src.slice(src.indexOf('  async openRemotePage('),src.indexOf('  syncConnectionState('))+
+      src.slice(src.indexOf('  async onConnect('),src.indexOf('  loadConnectionFormState(): void'))+
       src.slice(src.indexOf('  quickEndpointReady('),src.indexOf('  ensureSavedNetwork('))+'\n}');
     const p=Object.assign(new Pane(),{savedConnectionsCurrent:()=>true,savedConnections:[],
       currentConnectionScope:()=>'local',normalizeRemoteId:x=>x,remoteId,pcPane:true,pcRelay:false,pcWatch:true,

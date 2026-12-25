@@ -1284,6 +1284,11 @@ ID 服务器拒绝了连接请求	ID server rejected the connection request
 等待被控端确认连接	Waiting for the remote device to approve the connection
 未能提交连接密码，请重试	Could not submit the connection password. Try again.
 连接成功，但未能保存密码	Connected, but the password could not be saved.
+2.1.1（2001001）· 鸿蒙 PC 复制粘贴	2.1.1 (2001001) · HarmonyOS PC clipboard
+修复鸿蒙 PC 连续复制文字后，远端偶尔需要多次按粘贴快捷键才生效的问题。	Fixed an issue where pasting successive text copies from a HarmonyOS PC sometimes took several shortcut presses.
+优化切换窗口后的剪贴板同步，重复复制相同文字也能识别。	Improved clipboard sync when switching windows. Copying the same text again is recognized as a new copy.
+切换连接、窗口失焦或剪贴板内容变化时，取消等待中的粘贴，避免误贴。	Pending pastes are cancelled if the session changes, the window loses focus, or the clipboard changes.
+无法打开远控页面，请重新点击连接	Could not open the remote session. Select Connect again.
 2.1.0（2001000）· 鸿蒙 PC 被控与远程操作	2.1.0 (2001000) · HarmonyOS PC hosting and remote input
 鸿蒙 PC 首页和被控安全设置改版，可信设备免确认控制可单独开启，默认关闭。	Redesigned the HarmonyOS PC home screen and host security settings. Control without confirmation for trusted devices is a separate option, off by default.
 临时协助中，主控正常断开后，PC 可自动等待下一次连接。本机主动结束后不会自动恢复。	After a guest disconnects normally, the PC can wait for another assistance request. Ending assistance on the PC stops this behavior.
