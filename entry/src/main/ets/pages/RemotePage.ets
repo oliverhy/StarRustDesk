@@ -222,8 +222,8 @@ const TOUCHPAD_DOUBLE_TAP_TIMEOUT_MS: number = 450;
 const TOUCHPAD_DOUBLE_TAP_DISTANCE: number = 48;
 // Direct taps select targets, unlike touchpad taps. Allow fingertip jitter,
 // not the much larger touchpad radius that could join neighbouring controls.
-const DIRECT_DOUBLE_TAP_MS: number = 320;
-const DIRECT_DOUBLE_TAP_DISTANCE: number = 8;
+const DIRECT_DOUBLE_TAP_MS: number = 450;
+const DIRECT_DOUBLE_TAP_DISTANCE: number = 16;
 const FOLD_PAD_TAP_SLOP: number = 5;
 const FOLD_PAD_TAP_MAX_MS: number = 300;
 const FOLD_PAD_PAIR_JOIN_MS: number = 150;
@@ -489,6 +489,8 @@ struct RemotePage {
   @State canSendCtrlAltDel: boolean = false;
   @State inputMode: string = INPUT_MODE_MOUSE;
   @State keyboardCompatibilityMode: number = 0;
+  @State softKeyboardMapSupported: boolean = false;
+  @State softKeyboardMap: boolean = false;
   @State keyboardRemappingEnabled: boolean = false;
   @State showKeyboardMappingDialog: boolean = false;
   private keyboardMappingDialog?: CustomDialogController;
@@ -825,6 +827,9 @@ struct RemotePage {
   private preferAuthoritativeCursor: boolean = false;
   private lastPinchUpdateAt: number = 0;
   private remoteWheel: RemoteWheelNormalizer = new RemoteWheelNormalizer();
+  private padContactDevice?: number;
+  private padContactCenter?: RemotePoint;
+  private padContactSpan: number = 0;
   private wheelDiagnosticAt: number = 0;
   private wheelDiagnosticEvents: number = 0;
   private wheelDiagnosticLimited: number = 0;
@@ -889,9 +894,11 @@ struct RemotePage {
   private pendingKeyboardRevision: number = 0;
   private pendingKeyboardDialogVisible: boolean = false;
   private pendingKeyboardCopying: boolean = false;
+  private multilinePasteActive: boolean = false;
   private clipboardPolling: boolean = false;
   private lastLocalClipboardText: string = '';
   private clipboardBaselineInitialized: boolean = false;
+  private clipboardInitialUploadSuppressed: boolean = false;
   private clipboardTextSynchronized: boolean = false;
   private clipboardGeneration: number = 0;
   private clipboardChangeRevision: number = 0;
@@ -1140,6 +1147,7 @@ struct RemotePage {
     this.pendingKeyboardRevision++;
     this.pendingKeyboardDialogVisible = false;
     this.pendingKeyboardCopying = false;
+    this.multilinePasteActive = false;
     if (this.isPcDevice()) RustDeskNapi.stopSecondaryDisplay();
     this.multiDisplayMonitor?.stop();
     this.multiDisplayMonitor = undefined;
@@ -1620,6 +1628,8 @@ struct RemotePage {
     this.lastAbsX = 0;
     this.lastAbsY = 0;
     this.remoteWheel.reset();
+    this.padContactDevice = undefined;
+    this.padContactCenter = undefined;
     this.wheelDiagnosticAt = 0;
     this.wheelDiagnosticEvents = 0;
     this.wheelDiagnosticLimited = 0;
@@ -2474,6 +2484,7 @@ struct RemotePage {
     if (event.action !== 0 && event.action !== 1) {
       return;
     }
+    if (this.multilinePasteActive && event.action === 0) this.cancelClipboardShortcut();
     const deviceId: number = event.deviceId !== undefined && Number.isSafeInteger(event.deviceId) && event.deviceId >= 0 ?
       event.deviceId : -1;
     if (secondaryKeyboard) {
@@ -9264,20 +9275,32 @@ struct RemotePage {
   }
 
   setKeyboardSubmitPreference(enabled: boolean): void {
-    const preferences = this.peerPreferences;
-    if (!preferences || !this.remotePageVisible || this.connectionStatus !== ConnectionStatus.CONNECTED) return;
-    const previous: string = preferences.get('keyboard-hide-on-submit') || '0';
-    if (!preferences.set('keyboard-hide-on-submit', enabled ? '1' : '0')) {
-      this.showFileToast('保存键盘设置失败，请重试');
-      return;
-    }
-    if (!preferences.flush()) {
-      preferences.set('keyboard-hide-on-submit', previous);
-      this.showFileToast('保存键盘设置失败，请重试');
-      return;
-    }
+    if (!this.saveKeyboardFlag('keyboard-hide-on-submit', enabled)) return;
     this.keyboardHideOnSubmit = enabled;
     RustDeskNapi.appendDiagnosticLog('input-keyboard', `hide_on_submit=${enabled ? 1 : 0}`);
+  }
+
+  setSoftKeyboardMap(enabled: boolean): void {
+    if (!this.softKeyboardMapSupported || this.softKeyboardMap === enabled ||
+      !this.saveKeyboardFlag('soft-keyboard-map', enabled)) return;
+    this.softKeyboardMap = enabled;
+    RustDeskNapi.appendDiagnosticLog('input-keyboard', `soft_map=${enabled ? 1 : 0}`);
+  }
+
+  saveKeyboardFlag(name: string, enabled: boolean): boolean {
+    const preferences = this.peerPreferences;
+    if (!preferences || !this.remotePageVisible || this.connectionStatus !== ConnectionStatus.CONNECTED) return false;
+    const previous: string = preferences.get(name) || '0';
+    if (!preferences.set(name, enabled ? '1' : '0')) {
+      this.showFileToast('保存键盘设置失败，请重试');
+      return false;
+    }
+    if (!preferences.flush()) {
+      preferences.set(name, previous);
+      this.showFileToast('保存键盘设置失败，请重试');
+      return false;
+    }
+    return true;
   }
 
   setKeyboardLayoutMode(mode: string): void {
@@ -9390,6 +9413,8 @@ struct RemotePage {
     this.startKeyboardLayout();
     const capabilities: number = RustDeskNapi.getInputCapabilities();
     this.oneKvmPeer = (capabilities & 1) !== 0;
+    this.softKeyboardMapSupported = (capabilities & 16) !== 0;
+    this.softKeyboardMap = this.softKeyboardMapSupported && this.peerPreferences?.get('soft-keyboard-map') === '1';
     this.relativeMouseSupported = (capabilities & 2) !== 0;
     this.keyboardCompatibilityMode = selectedKeyboardMode(this.peerPreferences?.get('keyboard-compat',
       this.compatibilityOptionKey('keyboard')) ?? RustDeskNapi.getOption(this.compatibilityOptionKey('keyboard')));
@@ -9411,7 +9436,7 @@ struct RemotePage {
     ConnectionService.configureInputModes(this.keyboardCompatibilityMode, this.relativeMouseEnabled);
     this.updateSystemPointerVisibility();
     RustDeskNapi.appendDiagnosticLog('input', `compatibility keyboard=${this.keyboardCompatibilityMode} ` +
-      `one_kvm=${this.oneKvmPeer} relative=${this.relativeMouseEnabled} cursor=${this.cursorCompatibilityMode}`);
+      `soft_map=${this.softKeyboardMap} one_kvm=${this.oneKvmPeer} relative=${this.relativeMouseEnabled} cursor=${this.cursorCompatibilityMode}`);
   }
 
   suppressCompatibilityCursor(): boolean {
@@ -9431,6 +9456,17 @@ struct RemotePage {
 
   @Builder
   buildKeyboardSettingsOptions() {
+    if (this.softKeyboardMapSupported) {
+      Row({ space: 8 }) {
+        Text(translate('软键盘输入方式', this.uiLanguage)).fontSize(14).fontColor(this.primaryTextColor()).layoutWeight(1)
+        Select([{ value: translate('智能输入', this.uiLanguage) }, { value: translate('模拟实体键盘', this.uiLanguage) }])
+          .selected(this.softKeyboardMap ? 1 : 0)
+          .value(translate(this.softKeyboardMap ? '模拟实体键盘' : '智能输入', this.uiLanguage))
+          .onSelect((index: number) => { this.setSoftKeyboardMap(index === 1); })
+      }.width('100%')
+      Text(translate('VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输入英文、数字和半角符号。中文和粘贴仍按原方式发送。', this.uiLanguage))
+        .fontSize(11).fontColor(this.secondaryTextColor()).width('100%')
+    }
     Row({ space: 8 }) {
       Text(translate('提交后收起键盘', this.uiLanguage)).fontSize(14)
         .fontColor(this.primaryTextColor()).layoutWeight(1)
@@ -9775,6 +9811,8 @@ struct RemotePage {
     this.directTapAnchor = undefined;
     this.directTouchStart = undefined;
     this.remoteWheel.reset();
+    this.padContactDevice = undefined;
+    this.padContactCenter = undefined;
     this.touchpadFinalMovePending = false;
     this.discardViewportPanFrame();
     this.relativePointerSampleValid = false;
@@ -9814,6 +9852,15 @@ struct RemotePage {
       event.sourceTool === SourceTool.MOUSE || event.sourceTool === SourceTool.TOUCHPAD;
     if (pointerCompatibilityEvent) {
       this.directTapAnchor = undefined;
+      if (event.sourceTool === SourceTool.TOUCHPAD &&
+        (event.touches.length >= 2 || this.padContactDevice === (event.deviceId ?? -1))) {
+        if (event.type !== TouchType.Down || event.touches.length >= 2) {
+          this.handlePadContacts(event);
+          return;
+        }
+        this.padContactDevice = undefined;
+        this.padContactCenter = undefined;
+      }
       this.handlePointerCompatibilityTouch(event);
       return;
     }
@@ -9921,6 +9968,49 @@ struct RemotePage {
     } else {
       this.handleDirectTouch(event);
     }
+  }
+
+  // A physical pad can expose contacts instead of a scroll axis. Never
+  // interpret the remaining finger as a click, drag or screen pinch.
+  handlePadContacts(event: TouchEvent): void {
+    event.stopPropagation();
+    if (this.connectionStatus !== ConnectionStatus.CONNECTED) return;
+    const device: number = event.deviceId ?? -1;
+    if (this.padContactDevice !== device) {
+      this.padContactDevice = device;
+      this.padContactCenter = undefined;
+      if (this.compatibilityLeftSequence) {
+        this.compatibilityLeftSequence = false;
+        if (this.leftButtonHeld) this.sendLeftUp(this.lastAbsX, this.lastAbsY, true);
+      }
+    }
+    if (event.type === TouchType.Cancel || event.type === TouchType.Up || event.touches.length !== 2) {
+      this.padContactCenter = undefined;
+      if (event.type === TouchType.Cancel) {
+        this.remoteWheel.reset();
+        this.padContactDevice = undefined;
+      } else if (event.type === TouchType.Up) {
+        this.lastMappedPhysicalLeftUpAt = Date.now();
+        this.lastMappedPhysicalLeftUpTimestamp = event.timestamp ?? 0;
+        if (event.touches.every((t: TouchObject) => event.changedTouches.some((c: TouchObject) => t.id === c.id))) {
+          this.padContactDevice = undefined;
+        }
+      }
+      return;
+    }
+    const a = this.touchGesturePoint(event.touches[0]);
+    const b = this.touchGesturePoint(event.touches[1]);
+    const center: RemotePoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
+    const span = Math.hypot(a.x - b.x, a.y - b.y);
+    const previous = this.padContactCenter;
+    const spanDelta = Math.abs(span - this.padContactSpan);
+    this.padContactCenter = center;
+    this.padContactSpan = span;
+    if (!previous || event.type !== TouchType.Move) return;
+    const dx = previous.x - center.x;
+    const dy = previous.y - center.y;
+    if (spanDelta > Math.hypot(dx, dy)) return;
+    this.dispatchPhysicalWheel(event, 'touchpad-contact', dx, dy);
   }
 
   handlePointerCompatibilityTouch(event: TouchEvent): void {
@@ -10159,12 +10249,13 @@ struct RemotePage {
           this.sendLeftDown(this.pendingTapRemoteX, this.pendingTapRemoteY);
         }
       }
-      // A tiny move between the two clicks must not hover a different target.
+      // A finger can wobble outside the pair radius before settling back.
+      // Wait for Up to decide where to click; a stroke already cleared the anchor above.
       const now: number = Date.now();
       const anchor = this.directTapAnchor;
-      if (anchor && !this.leftButtonHeld && start.time >= anchor.time && now - anchor.time <= DIRECT_DOUBLE_TAP_MS &&
-        Math.hypot(start.x - anchor.windowX, start.y - anchor.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE &&
-        Math.hypot(touch.x - anchor.windowX, touch.y - anchor.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE) return;
+      if (anchor && !this.leftButtonHeld && start.time >= anchor.time && now >= start.time &&
+        now - anchor.time <= DIRECT_DOUBLE_TAP_MS &&
+        Math.hypot(start.x - anchor.windowX, start.y - anchor.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE) return;
       if (now - this.lastMoveSentAt > 16) {
         this.lastMoveSentAt = now;
         const result: number | undefined = ConnectionService.sendMouseEvent(remotePoint.x, remotePoint.y, 0);
@@ -10267,15 +10358,16 @@ struct RemotePage {
       !this.remotePageVisible || this.desktopWindowActive === false || this.displaySwitchActive ||
       this.connectionStatus !== ConnectionStatus.CONNECTED || this.pipSurfaceOwned ||
       !Number.isFinite(x) || !Number.isFinite(y) || x < 0 || y < 0 || x >= this.remoteWidth || y >= this.remoteHeight) return;
-    const now = Date.now();
     const offsetY = this.offsetY + (this.showKeyboardPanel ? this.getKeyboardCanvasShiftY() : 0);
     const sameTarget = previous && previous.generation === this.videoSessionGeneration &&
       previous.display === this.currentDisplay && previous.width === this.remoteWidth && previous.height === this.remoteHeight &&
       previous.viewportWidth === this.componentWidth && previous.viewportHeight === this.componentHeight &&
       previous.zoom === this.zoomScale && previous.offsetX === this.offsetX && previous.offsetY === offsetY &&
       previous.pan === this.isPanMode;
+    const now = Date.now();
+    const gapMs = previous && now >= previous.time ? now - previous.time : -1;
     const withinTime = previous && start.time >= previous.time && now >= start.time &&
-      now - previous.time <= DIRECT_DOUBLE_TAP_MS;
+      gapMs >= 0 && gapMs <= DIRECT_DOUBLE_TAP_MS;
     if (previous && sameTarget && withinTime &&
       Math.hypot(start.x - previous.windowX, start.y - previous.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE &&
       Math.hypot(windowX - previous.windowX, windowY - previous.windowY) <= DIRECT_DOUBLE_TAP_DISTANCE) {
@@ -10283,16 +10375,18 @@ struct RemotePage {
       this.lastAbsY = previous.y;
       this.remoteCursorAbsX = previous.x;
       this.remoteCursorAbsY = previous.y;
-      this.updateCursorOverlayFromPosition(previous.x, previous.y);
+      // Queue the second click before refreshing the local overlay, without replaying the first.
       const queued = this.sendLeftClick(previous.x, previous.y, 0, true);
-      this.pointerDelivery?.noteDirectTap(queued ? 'paired' : 'failed');
+      this.pointerDelivery?.noteDirectTap(queued ? 'paired' : 'failed', gapMs);
+      this.updateCursorOverlayFromPosition(previous.x, previous.y);
       return;
     }
     if (!this.sendLeftClick(x, y, 0, true)) {
       this.pointerDelivery?.noteDirectTap('failed');
       return;
     }
-    this.pointerDelivery?.noteDirectTap(!previous ? 'first' : !sameTarget ? 'changed' : !withinTime ? 'expired' : 'far');
+    this.pointerDelivery?.noteDirectTap(!previous ? 'first' : !sameTarget ? 'changed' : !withinTime ? 'expired' : 'far',
+      sameTarget ? gapMs : -1);
     this.directTapAnchor = { x, y, windowX, windowY, time: now, generation: this.videoSessionGeneration,
       display: this.currentDisplay, width: this.remoteWidth, height: this.remoteHeight, viewportWidth: this.componentWidth,
       viewportHeight: this.componentHeight, zoom: this.zoomScale, offsetX: this.offsetX, offsetY, pan: this.isPanMode };
@@ -10370,7 +10464,7 @@ struct RemotePage {
 
   syncOrdinaryMouseButtonPosition(remoteX: number, remoteY: number, pointerGesture: number = 0,
     requireMove: boolean = false): number {
-    if (this.desktopPaste) this.cancelClipboardShortcut();
+    if (this.desktopPaste || this.multilinePasteActive) this.cancelClipboardShortcut();
     const gesture: number = pointerGesture > 0 ? pointerGesture : (this.pointerDelivery?.nextGesture() ?? 0);
     const validTarget: boolean = Number.isFinite(remoteX) && Number.isFinite(remoteY) && remoteX >= 0 &&
       remoteY >= 0 && remoteX < this.remoteWidth && remoteY < this.remoteHeight;
@@ -10723,20 +10817,28 @@ struct RemotePage {
       return;
     }
     if (event.action !== AxisAction.UPDATE && event.action !== AxisAction.BEGIN) {
-      this.remoteWheel.reset();
+      // Keep a short pad burst's fraction across END, never replay its
+      // final sample. The normalizer expires it on idle or source change.
+      if (event.action !== AxisAction.END || event.sourceTool !== SourceTool.TOUCHPAD) this.remoteWheel.reset();
       return;
     }
-    this.syncModifiersFromPointerEvent(event);
     const rawX: number = event.getHorizontalAxisValue();
     const rawY: number = event.getVerticalAxisValue();
     const source: string = event.sourceTool === SourceTool.TOUCHPAD ? 'touchpad' : 'mouse';
+    this.dispatchPhysicalWheel(event, source, rawX, -rawY);
+  }
+
+  dispatchPhysicalWheel(event: BaseEvent, source: string, x: number, y: number): void {
+    this.syncModifiersFromPointerEvent(event);
     const now: number = Date.now();
-    const step: RemoteWheelStep = this.remoteWheel.convert(rawX, -rawY, source, event.deviceId ?? -1, now);
+    const step: RemoteWheelStep = this.remoteWheel.convert(x, y, source, event.deviceId ?? -1, now);
     this.wheelDiagnosticEvents++;
     if (step.limited) this.wheelDiagnosticLimited++;
     if (now - this.wheelDiagnosticAt >= 1000) {
+      const result = step.duplicate ? 'duplicate' : step.x !== 0 || step.y !== 0 ? 'dispatch' :
+        step.limited ? 'limited' : x === 0 && y === 0 ? 'zero' : 'accumulating';
       RustDeskNapi.appendDiagnosticLog('input', `wheel_axis source=${source} tool=${event.sourceTool} ` +
-        `scroll_step=${event.scrollStep ?? 0} raw_x=${rawX} raw_y=${rawY} x=${step.x} y=${step.y} ` +
+        `result=${result} ` +
         `events=${this.wheelDiagnosticEvents} limited=${this.wheelDiagnosticLimited}`);
       this.wheelDiagnosticAt = now;
       this.wheelDiagnosticEvents = 0;
@@ -10992,6 +11094,7 @@ struct RemotePage {
       return false;
     }
     if (event.type !== KeyType.Down && event.type !== KeyType.Up) return false;
+    if (this.multilinePasteActive && event.type === KeyType.Down) this.cancelClipboardShortcut();
 
     const deviceId: number = Number.isSafeInteger(event.deviceId) && event.deviceId >= 0 ? event.deviceId : -1;
     let controlCode: number = this.mapControlKeyCode(event.keyCode);
@@ -11892,6 +11995,10 @@ struct RemotePage {
           `soft_key key=redacted modifiers=${modifierMask} ime_edit=${editId}`);
         return result;
       }
+    }
+    if (this.softKeyboardMap) {
+      // The foldable/tablet deck has no IME edit ID. Give each tap its own batch.
+      return ConnectionService.sendImeEdit(editId > 0 ? editId : ++this.keyboardEditId, 0, text, true);
     }
     return editId > 0 ? ConnectionService.sendImeEdit(editId, 0, text) : ConnectionService.sendText(text);
   }
@@ -12806,23 +12913,121 @@ struct RemotePage {
     this.pendingKeyboardNeedsReview = needsReview;
     this.pendingKeyboardReason = reason === 'multiline' ? 'multiline' : 'queue_failed';
     this.pendingKeyboardRevision++;
+    const tryPaste = reason === 'multiline' && !needsReview && !context.length && !this.keyboardSubmitPending &&
+      this.peerSecurityState === 1 && this.clipboardSyncEnabled && this.getVirtualModifierMask() === 0;
     this.keyboardSubmitPending = false;
     RustDeskNapi.appendDiagnosticLog('input-keyboard',
       `pending_text outcome=staged reason=${this.pendingKeyboardReason} review=${needsReview ? 1 : 0}`);
     // Invalidate the capture callbacks before showing a dialog, so a following
     // IME onChange/onSubmit cannot repeat the text or send a stray Enter.
     if (this.showKeyboardPanel) this.closeRemoteKeyboard();
+    if (tryPaste) {
+      this.pasteMultilineKeyboardText(this.pendingKeyboardRevision);
+      return;
+    }
     this.showPendingKeyboardTextDialog();
+  }
+
+  async pasteMultilineKeyboardText(revision: number): Promise<void> {
+    if (revision !== this.pendingKeyboardRevision || this.multilinePasteActive) return;
+    const generation = this.clipboardGeneration;
+    const session = this.clipboardSession;
+    const text = this.pendingKeyboardText;
+    const pointer = this.localPointerInputRevision;
+    const display = this.currentDisplay;
+    let outcome: string = 'unavailable';
+    let ownsPaste: boolean = false;
+    try {
+      if (this.clipboardPasteBusy || this.clipboardWriteInFlight || this.clipboardFileWriting ||
+        !this.clipboardCanAccess() || !this.clipboardScopeValid(RustDeskNapi.getFileClipboardStatus()) ||
+        this.peerSecurityState !== 1 || this.displaySwitchActive || this.desktopWindowActive === false ||
+        this.pendingKeyboardNeedsReview || !text.length || text.includes('\0')) return;
+      // A verified desktop keyboard mapping is required. KVM, unknown peers
+      // and unapproved Wayland destinations keep the local review path.
+      const caps = RustDeskNapi.getInputCapabilities();
+      if ((caps & 1) !== 0 || (caps & (8 | 16 | 2)) === 0 || ((caps & 4) !== 0 && !this.waylandTextAllowed)) {
+        outcome = 'unsupported';
+        return;
+      }
+      const modifiers = (caps & 8) !== 0 ? MODIFIER_MASK_META : MODIFIER_MASK_CTRL;
+      // A peer copy already in the inbox predates this explicit edit. Keep it
+      // pending until enqueue succeeds; a *later* incoming copy cancels V.
+      this.receiveClipboardSnapshot();
+      const incoming = this.clipboardRemoteRevision;
+      const sequence = this.clipboardSnapshot();
+      const change = ++this.clipboardChangeRevision;
+      const current = (): boolean => revision === this.pendingKeyboardRevision && this.desktopWindowActive !== false &&
+        this.desktopPasteContextValid(generation, change, session) && this.clipboardSnapshotValid(sequence, change) &&
+        this.peerSecurityState === 1 && !this.displaySwitchActive && this.currentDisplay === display &&
+        this.localPointerInputRevision === pointer && this.clipboardRemoteRevision === incoming &&
+        !this.disconnectConfirmationVisible && !this.showGestureHelp && !this.showKeyboardSettings &&
+        !this.showKeyboardMappingDialog && !this.showKeyboardCalibration && !this.showMouseSettings &&
+        !this.showGamepadMappingDialog && !this.showOrientationDialog && !this.leftButtonHeld && !this.rightButtonHeld &&
+        (ConnectionService.getDeferredInputModifiers() & 15) === 0 && RustDeskNapi.getInputCapabilities() === caps;
+      if (!current()) return;
+      this.clipboardPasteBusy = true;
+      this.multilinePasteActive = true;
+      ownsPaste = true;
+      // An IME commit need not be the local clipboard. Do not overwrite it,
+      // nor let a later physical Ctrl+V reuse this temporary delivery.
+      const ticket = RustDeskNapi.sendClipboardText(text);
+      if (ticket <= 0) { outcome = 'queue_failed'; return; }
+      this.pendingKeyboardReason = 'paste_interrupted';
+      this.clipboardPendingRemoteText = '';
+      // Polling may still be establishing its local baseline. Don't let the
+      // old OS value replace the IME edit after V, even without a change count.
+      this.clipboardInitialUploadSuppressed = true;
+      this.clipboardStartSequence = sequence;
+      this.clipboardBaselineInitialized = false;
+      this.lastLocalClipboardText = '';
+      this.clipboardLastLocalSequence = -1;
+      this.clipboardTextTicket = 0;
+      this.clipboardTextSynchronized = false;
+      this.clipboardWriteSequence = -1;
+      this.clipboardFileOfferSequence = -1;
+      const delivery = await this.waitForClipboardTransport(ticket, current, true);
+      if (delivery !== 'ready') { outcome = delivery; return; }
+      if (!current() || this.receiveClipboardSnapshot() || RustDeskNapi.getClipboardSendAgeMs(ticket) < 0) {
+        outcome = 'changed';
+        return;
+      }
+      if (RustDeskNapi.sendPrintableShortcutKey(86, modifiers) !== 0) { outcome = 'shortcut_failed'; return; }
+      outcome = 'shortcut_queued';
+      this.pendingKeyboardText = '';
+      this.pendingKeyboardReason = '';
+      this.pendingKeyboardRevision++;
+    } catch (_error) {
+      outcome = 'failed';
+    } finally {
+      if (ownsPaste && (revision === this.pendingKeyboardRevision || outcome === 'shortcut_queued')) {
+        this.multilinePasteActive = false;
+      }
+      if (ownsPaste && generation === this.clipboardGeneration) {
+        this.clipboardPasteBusy = false;
+        this.requestClipboardPoll();
+      }
+      RustDeskNapi.appendDiagnosticLog('input-keyboard', `multiline_paste outcome=${outcome}`);
+      if (revision === this.pendingKeyboardRevision && this.remotePageVisible && !this.clipboardPageHidden &&
+        this.desktopWindowActive !== false && !this.disconnectConfirmationVisible && !this.controlMenu &&
+        !this.showRemoteFileBrowser && !this.showCommunicationPanel && !this.pipSurfaceOwned &&
+        this.connectionStatus === ConnectionStatus.CONNECTED && !RemoteSessionBackgroundTask.isAppBackground()) {
+        this.showPendingKeyboardTextDialog();
+      }
+    }
   }
 
   showPendingKeyboardTextDialog(): void {
     if (this.pendingKeyboardText.length === 0 || this.pendingKeyboardDialogVisible) return;
+    if (this.multilinePasteActive) { this.showFileToast('正在同步多行文字'); return; }
     if (this.pendingKeyboardCopying) { this.showFileToast('正在复制待处理文字'); return; }
     const revision: number = this.pendingKeyboardRevision;
     this.pendingKeyboardDialogVisible = true;
     let message: string = this.pendingKeyboardReason === 'multiline' ?
       '远端可能把换行当成发送。待输入文字已保留在本机，没有作为按键发送。复制后可手动同步并在远端粘贴，请先核对已有内容；剪贴板同步开启时可能同步到远端。暂存仅在当前页面有效。' :
       '文字未能加入发送队列，已保留在本机。请复制后手动处理，并核对远端已有内容；剪贴板同步开启时可能同步到远端。暂存仅在当前页面有效。';
+    if (this.pendingKeyboardReason === 'paste_interrupted') {
+      message = '粘贴已中断，原文保留在当前页面。文字可能已同步到远端剪贴板，请核对后手动粘贴。';
+    }
     if (this.pendingKeyboardNeedsReview) {
       message = '输入法正在替换或组合文字，远端可能已有部分内容。待处理文字已保留在本机，请复制后先核对再手动粘贴；剪贴板同步开启时可能同步到远端。暂存仅在当前页面有效。';
     }
@@ -13031,7 +13236,7 @@ struct RemotePage {
     if (changed) {
       const result: number = removedLength === 0 ? this.sendKeyboardText(addedText, editId) :
         ((addedText.length === 0 || this.allowWaylandText()) ?
-          ConnectionService.sendImeEdit(editId, removedLength, addedText) : -1);
+          ConnectionService.sendImeEdit(editId, removedLength, addedText, this.softKeyboardMap) : -1);
       RustDeskNapi.appendDiagnosticLog('input-ime',
         `edit=${editId} phase=${result === 0 ? 'queued' : 'rejected'} result=${result}`);
       if (result !== 0) {
@@ -14417,6 +14622,7 @@ struct RemotePage {
     this.clipboardChangeRevision++;
     this.clipboardObservedSequence = -1;
     this.clipboardStartSequence = -1;
+    this.clipboardInitialUploadSuppressed = false;
     this.clipboardLastUnavailableSequence = -1;
     this.clipboardTextTicket = 0;
     this.clipboardCopyOrdinal = 0;
@@ -14517,6 +14723,10 @@ struct RemotePage {
     if (RustDeskNapi.pcObserver) return false;
     const value: string = RustDeskNapi.takeRemoteClipboardText();
     if (!value.length) return false;
+    if (this.multilinePasteActive && value === this.pendingKeyboardText) {
+      this.recordClipboardDiagnostic('remote', 'multiline_echo');
+      return false;
+    }
     // A peer may echo the most recent focus sync before or during Ctrl+V.
     // Do not start a competing OS write or invalidate the pending chord.
     if (this.clipboardTextTicket > 0 && !this.clipboardLastLocalWasFile && !this.clipboardFileWriting &&
@@ -14732,13 +14942,14 @@ struct RemotePage {
     }
   }
 
-  async waitForClipboardTransport(ticket: number, current: () => boolean): Promise<'ready' | 'stale' | 'cancelled' | 'timeout'> {
+  async waitForClipboardTransport(ticket: number, current: () => boolean,
+    fromKeyboard: boolean = false): Promise<'ready' | 'stale' | 'cancelled' | 'timeout'> {
     // No peer OS acknowledgement in RustDesk. Start the grace period at socket
     // write completion, not enqueue; an earlier focus sync may already be ready.
     const started: number = Date.now();
     const settleMs: number = 150 + Math.min(150, Math.max(0, Math.round(this.delayMs)));
     for (let poll: number = 0; poll <= 32; poll++) {
-      if (!current() || this.clipboardTextTicket !== ticket) return 'cancelled';
+      if (!current() || (!fromKeyboard && this.clipboardTextTicket !== ticket)) return 'cancelled';
       const age: number = RustDeskNapi.getClipboardSendAgeMs(ticket);
       const elapsed: number = Date.now() - started;
       if (elapsed < 0 || elapsed > 1000 || (age === -1 && (poll === 32 || elapsed >= 700))) {
@@ -14754,10 +14965,10 @@ struct RemotePage {
       if (age < settleMs) {
         await new Promise<void>((resolve) => setTimeout(resolve, settleMs - age));
       }
-      if (!current() || this.clipboardTextTicket !== ticket) return 'cancelled';
+      if (!current() || (!fromKeyboard && this.clipboardTextTicket !== ticket)) return 'cancelled';
       if (Date.now() < started || Date.now() - started > 1100) return 'timeout';
       if (RustDeskNapi.getClipboardSendAgeMs(ticket) < 0) return 'stale';
-      this.clipboardTextSynchronized = true;
+      if (!fromKeyboard) this.clipboardTextSynchronized = true;
       return 'ready';
     }
     return 'timeout';
@@ -15293,7 +15504,7 @@ struct RemotePage {
       } else if (!read.failed && !this.clipboardBaselineInitialized) {
         // On PC a permission grant must not upload pre-session text to a new
         // peer. Keep it local until a new copy or an explicit paste.
-        if (localText.length === 0 || this.isPcDevice()) {
+        if (localText.length === 0 || this.isPcDevice() || this.clipboardInitialUploadSuppressed) {
           this.lastLocalClipboardText = localText;
           this.clipboardTextSynchronized = false;
           this.clipboardBaselineInitialized = true;

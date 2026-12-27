@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.2'
-export const RELEASE_NOTES_BUILD: string = '2001002'
+export const RELEASE_NOTES_VERSION: string = '2.1.3'
+export const RELEASE_NOTES_BUILD: string = '2001003'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,12 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.3（2001003）· 远程输入与触控板', [
+            '优化多行文字粘贴，保留换行和空行。粘贴中断时暂存原文，方便核对。',
+            '改善华为触控板双指滚动，轻滑更灵敏，减少滚动过快或重复滚动。',
+            '优化触控模式双击识别，改善网页视频双击进入或退出全屏的体验。',
+            '新增「模拟实体键盘」选项，改善 VirtualBox 等虚拟机中的英文、数字和符号输入。'
+          ])
           this.buildSection('2.1.2（2001002）· 平板竖屏工作台', [
             '平板竖屏支持上半屏远控、下半屏打字，可切换中文输入法、符号、功能键和常用快捷键。',
             '新增悬浮触控板，可从键盘左侧或右侧滑入，拖动顶部手柄即可换边。',

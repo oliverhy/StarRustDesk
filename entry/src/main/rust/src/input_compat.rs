@@ -11,6 +11,40 @@ pub fn auto_map_keyboard(platform: &str, one_kvm: bool) -> bool {
     !one_kvm && (p.contains("mac") || p.contains("darwin") || p.contains("osx"))
 }
 
+// Only advertise software-key mapping where we know the desktop's raw key
+// table. Never guess Windows scan codes for an unknown peer or a KVM adapter.
+pub fn supports_soft_map(platform: &str, one_kvm: bool) -> bool {
+    !one_kvm && matches!(
+        platform.trim().to_ascii_lowercase().as_str(),
+        "windows" | "linux" | "mac" | "mac os" | "macos" | "darwin" | "osx"
+    )
+}
+
+// US keyboard positions, not Unicode values or Windows virtual key codes.
+// USB HID 0x32 (non-US #) is deliberately absent.
+pub fn soft_key_hid(byte: u8) -> Option<(u32, bool)> {
+    let key = match byte {
+        b'a'..=b'z' => (0x04 + byte - b'a', false),
+        b'A'..=b'Z' => (0x04 + byte - b'A', true),
+        b'1'..=b'9' => (0x1e + byte - b'1', false),
+        b'0' => (0x27, false),
+        b' ' => (0x2c, false),
+        b'-' | b'_' => (0x2d, byte == b'_'),
+        b'=' | b'+' => (0x2e, byte == b'+'),
+        b'[' | b'{' => (0x2f, byte == b'{'),
+        b']' | b'}' => (0x30, byte == b'}'),
+        b'\\' | b'|' => (0x31, byte == b'|'),
+        b';' | b':' => (0x33, byte == b':'),
+        b'\'' | b'"' => (0x34, byte == b'"'),
+        b'`' | b'~' => (0x35, byte == b'~'),
+        b',' | b'<' => (0x36, byte == b'<'),
+        b'.' | b'>' => (0x37, byte == b'>'),
+        b'/' | b'?' => (0x38, byte == b'?'),
+        _ => (0x1e + b"!@#$%^&*()".iter().position(|&symbol| byte == symbol)? as u8, true),
+    };
+    Some((u32::from(key.0), key.1))
+}
+
 pub fn control_key_event(code: i32, action: i32, modifiers: i32, mode: i32,
     platform: &str, one_kvm: bool) -> KeyEvent {
     let mut event = KeyEvent {

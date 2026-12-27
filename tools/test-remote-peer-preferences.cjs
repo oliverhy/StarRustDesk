@@ -196,7 +196,7 @@ const method = name => {
 };
 function pageHarness(h, server, id, pc = false) {
   const names = ['inputModeOptionKey', 'compatibilityOptionKey', 'loadInputMode', 'loadLocalCursorPreference',
-    'loadKeyboardSubmitPreference', 'setKeyboardSubmitPreference',
+    'loadKeyboardSubmitPreference', 'setKeyboardSubmitPreference', 'setSoftKeyboardMap', 'saveKeyboardFlag',
     'loadEdgeAutoPanPreference', 'loadVirtualMousePreference', 'loadMobileActionsPreference',
     'syncMobileActionsForPeer', 'setMobileActionsVisible', 'loadToolbarOrderPreferences', 'readToolbarOrder',
     'loadInputCompatibility', 'loadRemoteToolbarPosition', 'loadPeerToolbarState', 'resetRemoteViewportForSession',
@@ -235,6 +235,33 @@ test('page saves submit behavior transactionally and leaves the prior setting on
   missing.showFileToast = text => { missingToast = text; };
   missing.setKeyboardSubmitPreference(true);
   assert.equal(missing.keyboardHideOnSubmit, false); assert(missingToast.includes('失败'));
+});
+test('soft keyboard mapping is opt-in, scoped and disabled on unsupported peers', () => {
+  const h = harness();
+  h.context.RustDeskNapi.getInputCapabilities = () => 16;
+  const load = (server, peer) => {
+    const p = pageHarness(h, server, peer);
+    p.loadInputCompatibility();
+    return p;
+  };
+  const p = load('srv', 'A');
+  assert.equal(p.softKeyboardMap, false);
+  assert.equal(p.peerPreferences.set('soft-keyboard-map', '2'), false);
+  p.setSoftKeyboardMap(true);
+  assert.equal(load('srv', 'A').softKeyboardMap, true);
+  assert.equal(load('srv', 'B').softKeyboardMap, false);
+  assert.equal(load('other', 'A').softKeyboardMap, false);
+  h.failWrite(true);
+  p.setSoftKeyboardMap(false);
+  assert.equal(p.softKeyboardMap, true);
+  h.failWrite(false);
+  h.context.RustDeskNapi.getInputCapabilities = () => 1;
+  assert.equal(load('srv', 'A').softKeyboardMap, false);
+  h.context.RustDeskNapi.getInputCapabilities = () => 16;
+  const restored = load('srv', 'A');
+  assert.equal(restored.softKeyboardMap, true);
+  restored.setSoftKeyboardMap(false);
+  assert.equal(load('srv', 'A').softKeyboardMap, false);
 });
 test('production page restores isolated input, toolbar order/state/positions and view scale', () => {
   const h = harness(new Map([['show-local-cursor', '1']]));

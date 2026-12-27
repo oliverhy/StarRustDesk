@@ -22,8 +22,8 @@ const context = vm.createContext({
   ConnectionStatus: { CONNECTED: 2 }, KEYBOARD_CAPTURE_SENTINEL: '1'.repeat(64),
   ConnectionService: {
     sendText(value) { packets.push(['text', value]); return sendResult; },
-    sendImeEdit(id, removed, value) {
-      edits.push([id, removed, value]);
+    sendImeEdit(id, removed, value, map) {
+      edits.push(map ? [id, removed, value, true] : [id, removed, value]);
       if (sendResult === 0) {
         for (let i = 0; i < removed; i++) packets.push(['control', 8]);
         if (value.length > 0) packets.push(['text', value]);
@@ -62,6 +62,26 @@ function test(name, run) { run(); passed++; console.log('PASS ' + name); }
 async function asyncTest(name, run) { await run(); passed++; console.log('PASS ' + name); }
 
 async function main() {
+  test('VM mode sends each correction once, skips preview, keeps Enter and paste separate', () => {
+    const p = setup(), base = p.keyboardInput;
+    p.softKeyboardMap = true;
+    p.handleDirectKeyboardChange(base + 'abc', { value: 'abc' });
+    assert.deepEqual(edits, []);
+    p.handleDirectKeyboardChange(base + 'abc', { value: '' });
+    p.handleDirectKeyboardChange(base + 'abc', { value: '' });
+    p.handleDirectKeyboardChange(base + 'ab1!', { value: '' });
+    assert.deepEqual(edits, [[1, 0, 'abc', true], [2, 1, '1!', true]]);
+    packets.length = 0;
+    p.handleRemoteKeyboardSubmit();
+    assert.deepEqual(packets, [['control', 13]]);
+    p.handleRemoteKeyboardPaste('qwerty', pasteEvent());
+    assert.deepEqual(packets.at(-1), ['text', 'qwerty']);
+    p.handleRemoteKeyboardPaste('x\ny', pasteEvent());
+    assert.equal(p.pendingKeyboardText, 'x\ny');
+    assert.equal(edits.length, 2);
+    assert.equal(packets.length, 2);
+    assert(!JSON.stringify(logs).includes('qwerty'));
+  });
   test('multiline paste retains exact CRLF, blank lines and emoji without Enter or remote text', () => {
     const p = setup(), raw = '01甲\r\n\r\n02🙂\n03';
     const event = pasteEvent(); p.handleRemoteKeyboardPaste(raw, event);

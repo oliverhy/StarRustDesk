@@ -71,7 +71,7 @@ const gc=vm.createContext({Date:{now:()=>now},Math,TouchType,SourceType:{Mouse:9
 vm.runInContext(ts.transpile(read('entry/src/main/ets/model/RemoteDisplaySwipe.ets')),gc);
 Object.assign(gc,gc.exports);
 vm.runInContext(ts.transpile('class Gesture {'+['touchGesturePoint','handleRemoteTouch','handleMultiTouch','finishMultiTouchGesture','syncOrdinaryMouseButtonPosition',
- 'canSwipeRemoteDisplays','displaySwipePoints','handleThreeFingerGesture','finishThreeFingerGesture'].map(method).join('\n')+'};globalThis.Gesture=Gesture;'),gc);
+ 'handlePadContacts','canSwipeRemoteDisplays','displaySwipePoints','handleThreeFingerGesture','finishThreeFingerGesture'].map(method).join('\n')+'};globalThis.Gesture=Gesture;'),gc);
 function make(full=false){
   now=1000;output=[];
   const p=Object.assign(new gc.Gesture(),{isFullScreen:full,inputMode:0,multiTouchActive:false,
@@ -181,8 +181,12 @@ test('display topology change, background and disconnect cannot complete a switc
 test('physical mouse and touchpad compatibility events never enter display swipe recognition',()=>{
  for(const sourceTool of [99,98]){
   const p=make(true);p.displayCount=3;let forwarded=0;p.handlePointerCompatibilityTouch=()=>forwarded++;
-  for(const type of [0,1,2])p.handleRemoteTouch({type,sourceTool,touches:[{id:0},{id:1},{id:2}],changedTouches:[]});
-  assert.equal(forwarded,3);assert(!p.threeFingerGestureActive);assert.deepEqual(output,[]);
+  let consumed=0;
+  for(const type of [0,1,2])p.handleRemoteTouch({type,sourceTool,touches:[{id:0},{id:1},{id:2}],
+    changedTouches:[],stopPropagation(){consumed++;}});
+  assert.equal(forwarded,sourceTool===99?3:0);
+  assert.equal(consumed,sourceTool===98?3:0,'pad multi-contact must not synthesize mouse buttons');
+  assert(!p.threeFingerGestureActive);assert.deepEqual(output,[]);
  }
 });
 test('switch request failure reports failure and still drains remaining fingers',()=>{

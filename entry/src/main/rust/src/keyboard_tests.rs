@@ -23,7 +23,7 @@ fn ime_edit_keeps_the_peer_protocol_order_and_single_line_contract() {
     use super::{build_ime_edit_messages, MAX_IME_BACKSPACES, MAX_IME_TEXT_BYTES};
     use hbb_common::message_proto::message;
     for platform in ["Linux", "Windows", "macOS"] {
-        let messages = build_ime_edit_messages(2, "你好🙂", 2, platform, false).unwrap();
+        let messages = build_ime_edit_messages(2, "你好🙂", 2, platform, false, false).unwrap();
         assert_eq!(messages.len(), 3);
         for entry in &messages[..2] {
             let Some(message::Union::KeyEvent(event)) = &entry.union else {
@@ -38,14 +38,14 @@ fn ime_edit_keeps_the_peer_protocol_order_and_single_line_contract() {
         };
         assert_eq!(event.seq(), "你好🙂");
     }
-    assert_eq!(build_ime_edit_messages(1, "", 0, "Linux", false).unwrap().len(), 1);
-    assert_eq!(build_ime_edit_messages(0, "abc", 0, "Linux", false).unwrap().len(), 1);
+    assert_eq!(build_ime_edit_messages(1, "", 0, "Linux", false, false).unwrap().len(), 1);
+    assert_eq!(build_ime_edit_messages(0, "abc", 0, "Linux", false, false).unwrap().len(), 1);
     for invalid in ["", "a\nb", "a\rb", "a\0b"] {
-        assert!(build_ime_edit_messages(0, invalid, 0, "Linux", false).is_none());
+        assert!(build_ime_edit_messages(0, invalid, 0, "Linux", false, false).is_none());
     }
-    assert!(build_ime_edit_messages(2, "a\nb", 0, "Linux", false).is_none());
-    assert!(build_ime_edit_messages(MAX_IME_BACKSPACES + 1, "a", 0, "Linux", false).is_none());
-    assert!(build_ime_edit_messages(1, &"x".repeat(MAX_IME_TEXT_BYTES + 1), 0, "Linux", false).is_none());
+    assert!(build_ime_edit_messages(2, "a\nb", 0, "Linux", false, false).is_none());
+    assert!(build_ime_edit_messages(MAX_IME_BACKSPACES + 1, "a", 0, "Linux", false, false).is_none());
+    assert!(build_ime_edit_messages(1, &"x".repeat(MAX_IME_TEXT_BYTES + 1), 0, "Linux", false, false).is_none());
 }
 
 #[test]
@@ -79,6 +79,61 @@ fn punctuation_and_unknown_platform_are_stable() {
     assert_eq!(map_usb_hid_to_peer_code(0x35, "Android"), Some(68)); // grave
     assert_eq!(map_usb_hid_to_peer_code(0x04, ""), Some(0x1E));
     assert_eq!(map_usb_hid_to_peer_code(0xFF, "Linux"), None);
+}
+
+#[test]
+fn soft_keyboard_maps_complete_presses_including_corrections_and_shift() {
+    fn keys(platform: &str, removed: u32, text: &str) -> Vec<(u32, bool)> {
+        super::build_ime_edit_messages(removed, text, 0, platform, false, true)
+            .unwrap().iter().map(|msg| {
+                let ev = msg.key_event();
+                assert_eq!(ev.mode.enum_value(), Ok(KeyboardMode::Map));
+                assert!(!ev.press && ev.modifiers.is_empty());
+                let Some(key_event::Union::Chr(code)) = ev.union else { panic!("not a position") };
+                (code, ev.down)
+            }).collect()
+    }
+    let taps = |codes: &[u32]| codes.iter().flat_map(|&n| [(n, true), (n, false)]).collect::<Vec<_>>();
+    assert_eq!(keys("Windows", 2, "12345"), taps(&[14, 14, 2, 3, 4, 5, 6]));
+    assert_eq!(keys("Windows", 1, ""), taps(&[14]));
+    assert_eq!(keys("Windows", 0, "A!a"), vec![
+        (42, true), (30, true), (30, false), (42, false),
+        (42, true), (2, true), (2, false), (42, false), (30, true), (30, false),
+    ]);
+    assert_eq!(keys("Linux", 0, "a09"), taps(&[38, 19, 18]));
+    assert_eq!(keys("macOS", 0, "A"), vec![(56, true), (0, true), (0, false), (56, false)]);
+    let mut positions = std::collections::HashSet::new();
+    for byte in b' '..=b'~' {
+        let (hid, shifted) = super::input_compat::soft_key_hid(byte).unwrap();
+        assert!(positions.insert((hid, shifted)));
+        for platform in ["Windows", "Linux", "macOS"] {
+            let events = keys(platform, 0, &(byte as char).to_string());
+            assert_eq!(events.len(), if shifted { 4 } else { 2 });
+            for (down, up) in events.iter().zip(events.iter().rev()).take(events.len() / 2) {
+                assert!(down.1 && !up.1 && down.0 == up.0);
+            }
+        }
+    }
+    assert_eq!(positions.len(), 95);
+}
+
+#[test]
+fn soft_keyboard_preserves_whole_ime_commits_and_limits_event_expansion() {
+    use super::build_ime_edit_messages;
+    for (text, platform, kvm, enabled) in [
+        ("abc123", "Windows", false, false), ("123", "Android", false, true),
+        ("123", "", false, true), ("123", "Linux", true, true),
+        ("a中文🙂", "Windows", false, true), ("ab\t", "macOS", false, true),
+        ("a\u{0301}", "Linux", false, true), (&"@".repeat(129), "Windows", false, true),
+    ] {
+        let messages = build_ime_edit_messages(1, text, 0, platform, kvm, enabled).unwrap();
+        assert_eq!(messages.len(), 2);
+        assert_eq!(messages[0].key_event().control_key(), ControlKey::Backspace);
+        assert_eq!(messages[1].key_event().seq(), text);
+    }
+    for text in ["a\rb", "a\nb", "a\0b"] {
+        assert!(build_ime_edit_messages(1, text, 0, "Windows", false, true).is_none());
+    }
 }
 
 #[test]

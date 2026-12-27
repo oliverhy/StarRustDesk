@@ -1433,13 +1433,15 @@ static napi_value SendText(napi_env env, napi_callback_info info) {
 }
 
 static napi_value SendImeEdit(napi_env env, napi_callback_info info) {
-    size_t argc = 3;
-    napi_value args[3] = {nullptr};
+    size_t argc = 4;
+    napi_value args[4] = {nullptr};
+    bool mapSoftKeys = false;
     uint32_t editId = 0;
     uint32_t backspaces = 0;
     size_t textLen = 0;
     int result = -3;
-    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && argc == 3 &&
+    if (napi_get_cb_info(env, info, &argc, args, nullptr, nullptr) == napi_ok && (argc == 3 || argc == 4) &&
+        (argc == 3 || napi_get_value_bool(env, args[3], &mapSoftKeys) == napi_ok) &&
         napi_get_value_uint32(env, args[0], &editId) == napi_ok &&
         napi_get_value_uint32(env, args[1], &backspaces) == napi_ok &&
         napi_get_value_string_utf8(env, args[2], nullptr, 0, &textLen) == napi_ok && textLen <= 128 * 1024) {
@@ -1447,7 +1449,8 @@ static napi_value SendImeEdit(napi_env env, napi_callback_info info) {
         size_t copied = 0;
         if (napi_get_value_string_utf8(env, args[2], buffer.data(), buffer.size(), &copied) == napi_ok &&
             copied == textLen) {
-            result = rust_send_ime_edit(editId, backspaces, buffer.data(), copied);
+            result = mapSoftKeys ? rust_send_mapped_ime_edit(editId, backspaces, buffer.data(), copied)
+                                 : rust_send_ime_edit(editId, backspaces, buffer.data(), copied);
         }
     }
     napi_value ret;

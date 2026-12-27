@@ -11,7 +11,7 @@ const native = {
   sendPrintableShortcutKey: (code, mask) => { packets.push(['printable', code, mask]); return 0; },
   sendKeyEvent: (code, action, mask) => { packets.push(['control', code, action, mask]); return 0; },
   sendText: text => { packets.push(['text', text]); return 0; },
-  sendImeEdit: (editId, backspaces, text) => { packets.push(['ime', editId, backspaces, text]); return 0; },
+  sendImeEdit: (editId, backspaces, text, map) => { packets.push([map ? 'map' : 'ime', editId, backspaces, text]); return 0; },
   appendDiagnosticLog: (...args) => logs.push(args),
 };
 const context = vm.createContext({ exports: {}, RustDeskNapi: native });
@@ -78,6 +78,29 @@ context.ConnectionService.heldModifierMask = 0;
 assert.equal(context.ConnectionService.sendImeEdit(2, 1, '测试'), 0);
 assert.deepEqual(packets, [['ime', 2, 1, '测试']]);
 console.log('PASS IME replacement is kept separate from active modifier shortcuts');
+
+probe.softKeyboardMap = true;
+probe.keyboardEditId = 9;
+assert.deepEqual(send('1', 0), [['map', 10, 0, '1']], 'deck tap uses an independent IME batch');
+assert.deepEqual(send('a', 1), [['printable', 65, 1]], 'Ctrl+A keeps its shortcut path');
+mask = 0;
+packets.length = 0;
+probe.sendKeyboardTextSegment('12345', 11);
+assert.deepEqual(packets, [['map', 11, 0, '12345']]);
+const serviceClass = context.ConnectionService;
+for (const held of ['heldHidCodes', 'heldLegacyKeys', 'keyboardOwnedHids', 'gamepadOwnedHids']) {
+  serviceClass[held].push(4);
+  assert.equal(send('a', 0)[0][0], 'ime');
+  assert.deepEqual(serviceClass[held].slice().join(','), '4');
+  serviceClass[held].pop();
+}
+serviceClass.heldModifierMask = 1;
+assert.equal(send('ab', 0)[0][0], 'ime');
+assert.equal(serviceClass.sendImeEdit(12, 1, 'A', true), -4);
+serviceClass.heldModifierMask = 0;
+assert.equal(send('a', 0)[0][0], 'map');
+assert(!JSON.stringify(logs).includes('12345'));
+console.log('PASS opt-in soft keys preserve shortcuts, held keys and gamepad ownership');
 
 const napi = read('entry/src/main/ets/service/RustDeskNapi.ets');
 const cpp = read('entry/src/main/cpp/napi_init.cpp');

@@ -12,6 +12,9 @@ class DirectTapCounts {
   changed: number = 0;
   swipe: number = 0;
   failed: number = 0;
+  lastResult: DirectTapResult | 'none' = 'none';
+  lastGapMs: number = -1;
+  pairedGapMs: number = -1;
 }
 
 export class OrdinaryPointerDiagnostics {
@@ -35,13 +38,18 @@ export class OrdinaryPointerDiagnostics {
   private pressFailed: number = 0;
   private moveFailed: number = 0;
   private recentEvents: string[] = [];
-  // Only aggregate gesture decisions. Do not retain touch positions, IDs or timestamps.
+  // Keep only decisions and bounded local dispatch intervals, never touch positions, IDs or timestamps.
   private directTaps: DirectTapCounts = new DirectTapCounts();
 
-  noteDirectTap(result: DirectTapResult): void {
+  noteDirectTap(result: DirectTapResult, gapMs: number = -1): void {
+    this.directTaps.lastResult = result;
+    this.directTaps.lastGapMs = Number.isFinite(gapMs) && gapMs >= 0 && gapMs <= 2000 ? Math.round(gapMs) : -1;
     switch (result) {
       case 'first': this.directTaps.first++; break;
-      case 'paired': this.directTaps.paired++; break;
+      case 'paired':
+        this.directTaps.paired++;
+        this.directTaps.pairedGapMs = this.directTaps.lastGapMs;
+        break;
       case 'far': this.directTaps.far++; break;
       case 'expired': this.directTaps.expired++; break;
       case 'changed': this.directTaps.changed++; break;
@@ -109,6 +117,8 @@ export class OrdinaryPointerDiagnostics {
       `touch_first=${this.directTaps.first} touch_paired=${this.directTaps.paired} touch_far=${this.directTaps.far} ` +
       `touch_expired=${this.directTaps.expired} touch_changed=${this.directTaps.changed} ` +
       `touch_swipe=${this.directTaps.swipe} touch_failed=${this.directTaps.failed} ` +
+      `touch_last=${this.directTaps.lastResult} touch_gap_ms=${this.directTaps.lastGapMs} ` +
+      `touch_paired_gap_ms=${this.directTaps.pairedGapMs} ` +
       `pointer_events=${this.recentEvents.length > 0 ? this.recentEvents.join(',') : 'none'} ` +
       `remote_cursor_feedback=${this.feedback} cursor_feedback_samples=${this.feedbackCount} ` +
       `cursor_feedback_applied=${this.feedbackApplied} cursor_feedback_local_guard=${this.feedbackLocalGuard} ` +

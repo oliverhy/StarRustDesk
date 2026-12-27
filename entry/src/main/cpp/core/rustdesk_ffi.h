@@ -71,6 +71,7 @@ int rust_set_input_modes(int mode, int relative);
 int rust_send_mouse_relative(double dx, double dy, int modifier_mask);
 int rust_send_text(const char* text);
 int rust_send_ime_edit(uint32_t edit_id, uint32_t backspaces, const char* text, size_t text_len);
+int rust_send_mapped_ime_edit(uint32_t edit_id, uint32_t backspaces, const char* text, size_t text_len);
 int rust_send_2fa(const char* code, const char* client_hwid, int trust_requested);
 int rust_submit_peer_password(const char* password);
 int rust_peer_password_accepted();

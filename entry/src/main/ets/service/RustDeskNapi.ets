@@ -343,9 +343,9 @@ export class RustDeskNapi {
     return (rustdeskNapi as ESObject).sendText(text)
   }
 
-  static sendImeEdit(editId: number, backspaces: number, text: string): number {
+  static sendImeEdit(editId: number, backspaces: number, text: string, mapSoftKeys: boolean = false): number {
     if (RustDeskNapi.pcObserver) return -1
-    return rustdeskNapi.sendImeEdit(editId, backspaces, text)
+    return rustdeskNapi.sendImeEdit(editId, backspaces, text, mapSoftKeys)
   }
 
   static send2FA(code: string, trustThisDevice: boolean): number {

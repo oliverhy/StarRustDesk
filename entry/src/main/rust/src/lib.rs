@@ -1834,6 +1834,7 @@ pub extern "C" fn rust_get_input_capabilities() -> i32 {
         && version_at_least(&version, [1, 4, 5]);
     (kvm as i32) | ((relative as i32) << 1) | ((PEER_IS_WAYLAND.load(Ordering::SeqCst) as i32) << 2)
         | ((input_compat::auto_map_keyboard(&platform, kvm) as i32) << 3)
+        | ((input_compat::supports_soft_map(&platform, kvm) as i32) << 4)
 }
 
 #[no_mangle]
@@ -2117,12 +2118,47 @@ fn ime_text_message(text: &str) -> PeerMessage {
     message
 }
 
+// Keep the same upper bound on expanded batches as a regular IME correction.
+// Unsupported input (including a mixed Chinese/ASCII candidate) stays one
+// intact text commit. Only choose a route before anything has been enqueued.
+fn mapped_ime_messages(backspaces: u32, text: &str, platform: &str) -> Option<Vec<PeerMessage>> {
+    const MAX_EVENTS: usize = MAX_IME_BACKSPACES as usize;
+    let pairs = backspaces as usize + text.len();
+    if pairs > MAX_EVENTS / 2 || !text.is_ascii() {
+        return None;
+    }
+    let shift = input_compat::mapped_modifier(16, platform)?;
+    let backspace = map_usb_hid_to_peer_code(0x2a, platform)?;
+    let mut messages = Vec::with_capacity(pairs * 2);
+    for _ in 0..backspaces {
+        messages.push(mapped_key_message(backspace, true));
+        messages.push(mapped_key_message(backspace, false));
+    }
+    for byte in text.bytes() {
+        let (hid, shifted) = input_compat::soft_key_hid(byte)?;
+        let code = map_usb_hid_to_peer_code(hid, platform)?;
+        if messages.len() + if shifted { 4 } else { 2 } > MAX_EVENTS {
+            return None;
+        }
+        if shifted { messages.push(mapped_key_message(shift, true)); }
+        messages.push(mapped_key_message(code, true));
+        messages.push(mapped_key_message(code, false));
+        if shifted { messages.push(mapped_key_message(shift, false)); }
+    }
+    Some(messages)
+}
+
 fn build_ime_edit_messages(
-    backspaces: u32, text: &str, mode: i32, platform: &str, kvm: bool,
+    backspaces: u32, text: &str, mode: i32, platform: &str, kvm: bool, map_soft_keys: bool,
 ) -> Option<Vec<PeerMessage>> {
     if backspaces > MAX_IME_BACKSPACES || text.len() > MAX_IME_TEXT_BYTES ||
         (backspaces == 0 && text.is_empty()) || text.contains(['\n', '\r', '\0']) {
         return None;
+    }
+    if map_soft_keys && input_compat::supports_soft_map(platform, kvm) {
+        if let Some(mapped) = mapped_ime_messages(backspaces, text, platform) {
+            return Some(mapped);
+        }
     }
     let mut messages = Vec::with_capacity(backspaces as usize + usize::from(!text.is_empty()));
     if backspaces > 0 {
@@ -2140,6 +2176,19 @@ fn build_ime_edit_messages(
 pub extern "C" fn rust_send_ime_edit(
     edit_id: u32, backspaces: u32, text: *const c_char, text_len: usize,
 ) -> i32 {
+    send_ime_edit(edit_id, backspaces, text, text_len, false)
+}
+
+#[no_mangle]
+pub extern "C" fn rust_send_mapped_ime_edit(
+    edit_id: u32, backspaces: u32, text: *const c_char, text_len: usize,
+) -> i32 {
+    send_ime_edit(edit_id, backspaces, text, text_len, true)
+}
+
+fn send_ime_edit(
+    edit_id: u32, backspaces: u32, text: *const c_char, text_len: usize, map_soft_keys: bool,
+) -> i32 {
     if edit_id == 0 || text.is_null() || text_len > MAX_IME_TEXT_BYTES || backspaces > MAX_IME_BACKSPACES {
         return -3;
     }
@@ -2152,7 +2201,7 @@ pub extern "C" fn rust_send_ime_edit(
     };
     let platform = CURRENT_PEER_PLATFORM.lock().map(|p| p.clone()).unwrap_or_default();
     let Some(messages) = build_ime_edit_messages(backspaces, text, INPUT_KEYBOARD_MODE.load(Ordering::SeqCst),
-        &platform, PEER_IS_ONE_KVM.load(Ordering::SeqCst)) else {
+        &platform, PEER_IS_ONE_KVM.load(Ordering::SeqCst), map_soft_keys) else {
         return -3;
     };
     let Ok(sender) = peer_sender_for_session(session_id) else { return -2; };
@@ -2242,7 +2291,7 @@ fn queue_mouse_mask(mask: i32) -> i32 {
     queue_peer_message(msg)
 }
 
-fn queue_mapped_key(scan_code: u32, down: bool) -> i32 {
+fn mapped_key_message(scan_code: u32, down: bool) -> PeerMessage {
     let mut event = KeyEvent {
         down,
         mode: KeyboardMode::Map.into(),
@@ -2251,7 +2300,11 @@ fn queue_mapped_key(scan_code: u32, down: bool) -> i32 {
     event.union = Some(key_event::Union::Chr(scan_code));
     let mut msg = PeerMessage::new();
     msg.set_key_event(event);
-    queue_peer_message(msg)
+    msg
+}
+
+fn queue_mapped_key(scan_code: u32, down: bool) -> i32 {
+    queue_peer_message(mapped_key_message(scan_code, down))
 }
 
 fn version_at_least(version: &str, required: [u32; 3]) -> bool {

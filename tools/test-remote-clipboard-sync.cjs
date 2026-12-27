@@ -22,6 +22,8 @@ const names = ['onPageHide', 'onPageShow', 'startClipboardSync', 'stopClipboardS
   'syncClipboardFromUserPaste', 'pollClipboardSync', 'handlePcClipboardPasteKey', 'desktopPasteContextValid',
   'offerLocalClipboardFiles', 'offerFileFromAuthorizedPasteButton',
   'readBeforeDesktopPaste', 'waitForClipboardTransport', 'prepareTextPaste', 'syncBeforeDesktopPaste', 'dispatchDesktopPaste',
+  'stagePendingKeyboardText', 'pasteMultilineKeyboardText', 'handleRemoteKeyboardPaste', 'handleDirectKeyboardChange',
+  'handleRemoteKeyboardSubmit',
   'waitForDesktopClipboardWrite', 'deferDesktopKey', 'flushDesktopPasteKeys', 'isCurrentFileClipboardOfferReady',
   'handleNativeKeyInput', 'handleRemoteKey', 'handleDesktopWindowEvent', 'mapControlKeyCode', 'isModifierControlCode',
   'mapHarmonyKeyCodeToLetter', 'mapHarmonyKeyCodeToUsbHidCode'];
@@ -64,7 +66,8 @@ const napi = {
   appendDiagnosticLog(category, state) { logs.push([category, state]); },
 };
 const context = vm.createContext({
-  ConnectionStatus: { CONNECTED: 2 }, RustDeskNapi: napi,
+  ConnectionStatus: { CONNECTED: 2 }, RustDeskNapi: napi, KEYBOARD_CAPTURE_SENTINEL: 'sentinel:',
+  MODIFIER_MASK_META: 8, MODIFIER_MASK_CTRL: 1,
   ConnectionService: { getClipboardShortcutModifiers: mask => mask ?? modifierMask,
     getDeferredInputModifiers: mask => mask ?? 0 },
   RemoteSessionBackgroundTask: { isAppBackground: () => background },
@@ -191,7 +194,104 @@ function clipboardApiHarness() {
   return { api: ctx.Api, state, ClipFile, ClipFolder };
 }
 
+function keyboardPastePage(caps) {
+  const p=create();
+  napi.getInputCapabilities=()=>caps;
+  Object.assign(p, {
+    peerSecurityState: 1, showKeyboardPanel:true, keyboardInput:'sentinel:', directKeyboardCommittedText:'sentinel:',
+    keyboardEditId:0, keyboardComposing:false, pendingKeyboardText:'', pendingKeyboardRevision:0,
+    getVirtualModifierMask:()=>0, isPcDevice:()=>false, closeRemoteKeyboard(){this.showKeyboardPanel=false;},
+    showPendingKeyboardTextDialog(){this.review=true;}
+  });
+  const paste=p.pasteMultilineKeyboardText.bind(p);
+  p.pasteMultilineKeyboardText=revision=>(p.done=paste(revision));
+  return p;
+}
+
 (async () => {
+  const raw='multiline-test\r\n\r\n测试🙂\n'.repeat(12);
+  await test('mobile paste and IME commit send exact multiline text then one desktop paste; no Enter, OS write or replay', async () => {
+    for (const [caps,mask] of [[24,8],[18,1],[16,1]]) for (const ime of [false,true]) {
+      const p=keyboardPastePage(caps);
+      text='unrelated'; receiptAges=[-1,0,200,200];
+      const commit=()=>p.handleDirectKeyboardChange('sentinel:'+raw,{value:''});
+      if (ime) commit(); else p.handleRemoteKeyboardPaste(raw,{preventDefault(){}});
+      commit(); p.handleRemoteKeyboardSubmit();
+      assert.deepEqual(wire,[['text',raw]]);
+      await p.done;
+      assert.deepEqual(wire,[['text',raw],['chord',86,mask]]);
+      assert.equal(p.pendingKeyboardText,''); assert.equal(p.clipboardTextTicket,0);
+      assert.deepEqual(writes,[]); assert.equal(text,'unrelated');
+      assert(!p.clipboardPasteBusy && !p.multilinePasteActive && !p.review);
+      assert(!JSON.stringify(logs).includes('multiline-test'));
+    }
+  });
+  await test('an explicit IME edit supersedes old copies without publishing unrelated local text after the shortcut', async () => {
+    for (const count of [7, -1]) {
+      const p=keyboardPastePage(24);
+      sequence=count; text='unrelated'; remote='old inbox'; p.clipboardPendingRemoteText='old pending';
+      beforeSettle=()=>{remote=raw;};
+      p.handleDirectKeyboardChange('sentinel:'+raw,{value:''});
+      await p.done; beforeSettle=undefined; await poll(p);
+      assert.deepEqual(wire,[['text',raw],['chord',86,8]]);
+      assert.equal(p.pendingKeyboardText,''); assert.deepEqual(writes,[]);
+      assert.equal(text,'unrelated');
+      copy('next'); await poll(p);
+      assert.deepEqual(sent,[raw,'next']);
+    }
+  });
+  await test('mobile pending multiline never sends keys after revoke, supersession, focus loss or failed transport', async () => {
+    for (const change of [
+      p=>p.stopClipboardSync(), p=>p.desktopWindowActive=false, p=>p.peerSecurityState=2,
+      p=>p.localPointerInputRevision=1, p=>p.cancelClipboardShortcut(), p=>p.currentDisplay=1,
+      p=>p.showKeyboardSettings=true, p=>p.controlMenu='display', p=>p.showGestureHelp=true,
+      ()=>fileStatus.textBlocked=true, ()=>fileStatus.textRevision=1, ()=>fileStatus.session++,
+      ()=>background=true, ()=>sequence++, ()=>remote='changed', ()=>receiptAges=[-2]
+    ]) {
+      const p=keyboardPastePage(24);
+      beforeSettle=()=>change(p);
+      p.handleRemoteKeyboardPaste(raw,{preventDefault(){}});
+      await p.done;
+      assert.deepEqual(wire,[['text',raw]],String(change));
+      assert.equal(p.pendingKeyboardText,raw);
+      assert(!p.multilinePasteActive && !p.clipboardPasteBusy);
+    }
+  });
+  await test('local review remains available when automatic multiline paste is unsafe or fails', async () => {
+    for (const disable of [
+      p=>p.stopClipboardSync(), p=>p.peerSecurityState=2, p=>p.keyboardComposing=true,
+      p=>p.keyboardSubmitPending=true, p=>p.getVirtualModifierMask=()=>2,
+      ()=>fileStatus.textBlocked=true, ()=>napi.getInputCapabilities=()=>0,
+      ()=>napi.getInputCapabilities=()=>1, p=>p.clipboardWriteInFlight=true,
+      p=>{napi.getInputCapabilities=()=>20; p.waylandTextAllowed=false;}
+    ]) {
+      const p=keyboardPastePage(24);
+      disable(p); p.handleRemoteKeyboardPaste(raw,{preventDefault(){}});
+      await p.done;
+      assert.deepEqual(wire,[]); assert.equal(p.pendingKeyboardText,raw); assert(p.review);
+    }
+    for (const fail of [()=>napi.sendResults.push(-3),()=>receiptAges=Array(36).fill(-1)]) {
+      const p=keyboardPastePage(24);
+      fail(); p.handleRemoteKeyboardPaste(raw,{preventDefault(){}});
+      await p.done;
+      assert.deepEqual(wire,[['text',raw]]); assert.equal(p.pendingKeyboardText,raw); assert(p.review);
+    }
+    napi.getInputCapabilities=()=>0;
+  });
+  await test('rejected shortcut retains the complete IME edit without a second chord or an Enter', async () => {
+    const p=keyboardPastePage(24), original=napi.sendPrintableShortcutKey;
+    const edit='甲\r\n乙\n'.repeat(34)+'末行🙂';
+    assert.equal(edit.length,174);
+    napi.sendPrintableShortcutKey=(...args)=>{original(...args);return -1;};
+    try {
+      p.handleDirectKeyboardChange('sentinel:'+edit,{value:''});
+      await p.done; p.handleRemoteKeyboardSubmit();
+      assert.deepEqual(wire,[['text',edit],['chord',86,8]]);
+      assert.equal(p.pendingKeyboardText,edit);
+      assert.equal(p.pendingKeyboardReason,'paste_interrupted'); assert(p.review);
+      assert(!JSON.stringify(logs).includes('末行'));
+    } finally {napi.sendPrintableShortcutKey=original; napi.getInputCapabilities=()=>0;}
+  });
   await test('two mounted remote pages share one owner through either refocus order and late teardown', async () => {
     for (const oldFirst of [true, false]) {
       const old = create(), oldWake = peerWake, oldChange = listener;

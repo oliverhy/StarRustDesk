@@ -123,13 +123,36 @@ test('direct taps use the live window distance and a bounded time, not picture s
   for (const pan of [false,true]) for (const zoomScale of [1,4]) {
     const h = directHarness(pan,{zoomScale});
     h.tap();
-    h.advance(270); h.tap(248); // 320 ms between releases, 8 vp apart
+    h.advance(400); h.tap(256); // 450 ms between releases, 16 vp apart
     h.tap(243);                // never pair a third click with the previous double
-    h.advance(271); h.tap(245);
-    h.tap(254);                // 9 vp apart, even when zoomed
+    h.advance(401); h.tap(245); // 451 ms must start another click
+    h.tap(262);                // 17 vp apart, even when zoomed
     h.tap(252);
-    assert.deepEqual(h.presses().map(a=>a[0]),[0,0,3,5,14,14].map(x=>960+4*x/zoomScale));
+    assert.deepEqual(h.presses().map(a=>a[0]),[0,0,3,5,22,22].map(x=>960+4*x/zoomScale));
     assert.deepEqual(h.actions(),Array(6).fill([0,1,2]).flat());
+  }
+});
+test('direct video double taps tolerate a slower second release and diagonal fingertip jitter', () => {
+  for (const pan of [false,true]) for (const zoomScale of [1,2,4]) {
+    for (const [gap,dx,dy] of [[350,3,0],[200,6,6],[390,9,10]]) {
+      const h=directHarness(pan,{zoomScale});
+      h.tap(); h.advance(gap-50); h.tap(240+dx,135+dy,false,1);
+      assert.deepEqual(h.presses(),[[960,540],[960,540]]);
+      assert.deepEqual(h.actions(),[0,1,2,0,1,2]);
+      assert(h.events.every(e=>e.x===960 && e.y===540));
+      assert(h.p.pointerDelivery.summary(2000,960,540,1,1)
+        .includes(`touch_last=paired touch_gap_ms=${gap} touch_paired_gap_ms=${gap}`));
+    }
+  }
+});
+test('second contact may briefly cross the pair radius but must finish inside to snap', () => {
+  for (const pan of [false,true]) for (const end of [255,260]) {
+    const h=directHarness(pan), t=h.TouchType;
+    h.tap(); h.advance(100);
+    h.emit(t.Down,255); h.advance(25); h.emit(t.Move,260);
+    assert.deepEqual(h.actions(),[0,1,2], 'no intermediate hover or speculative second press');
+    h.advance(25); h.emit(t.Up,end);
+    assert.deepEqual(h.presses(),[[960,540],[end===255 ? 960 : 1040,540]]);
   }
 });
 test('a little jitter cannot nudge the host away from the first click; an actual stroke cannot become a tap', () => {
@@ -239,19 +262,25 @@ test('a resolution reset cancels a contact, releases an ongoing drag and never r
     assert.deepEqual(h.presses().at(-1),[968,540]);
   }
 });
-test('touch diagnostics contain counts and reset with the reporting interval, without touch coordinates', () => {
+test('touch diagnostics report bounded dispatch gaps and reset without recording coordinates or timestamps', () => {
   for (const pan of [false,true]) {
     const h=directHarness(pan), t=h.TouchType;
+    const summary=()=>h.p.pointerDelivery.summary(2000,1028,540,1,1);
     h.tap(231,129); h.tap(233,129);
-    h.tap(240); h.tap(255);
+    h.tap(240); h.tap(258);
+    assert.match(summary(), /touch_last=far touch_gap_ms=50 touch_paired_gap_ms=50/);
     h.advance(450); h.tap(256);
+    assert.match(summary(), /touch_last=expired touch_gap_ms=500 touch_paired_gap_ms=50/);
     h.p.currentDisplay++; h.tap(257);
     h.emit(t.Down,257); h.emit(t.Move,266); h.emit(t.Up,266);
-    const summary=()=>h.p.pointerDelivery.summary(2000,1028,540,1,1);
+    assert.match(summary(), /touch_last=swipe touch_gap_ms=-1 touch_paired_gap_ms=50/);
     assert.match(summary(), /touch_first=2 touch_paired=1 touch_far=1 touch_expired=1 touch_changed=1 touch_swipe=1 touch_failed=0/);
     assert.doesNotMatch(summary(), /(?:^|[ _])[xy]=|window[XY]|remote[XY]|\b(?:231|129|924|516)\b|password|token|clipboard/);
     h.p.pointerDelivery.clearInterval();
     assert.match(summary(), /touch_first=0 touch_paired=0 touch_far=0 touch_expired=0 touch_changed=0 touch_swipe=0 touch_failed=0/);
+    assert.match(summary(), /touch_last=none touch_gap_ms=-1 touch_paired_gap_ms=-1/);
+    h.tap(); h.advance(90000); h.tap();
+    assert.match(summary(), /touch_last=expired touch_gap_ms=-1 touch_paired_gap_ms=-1/);
   }
 });
 test('drag buffers subthreshold motion and presses the original position before moving', () => {
