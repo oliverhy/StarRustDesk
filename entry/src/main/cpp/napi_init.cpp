@@ -1,5 +1,6 @@
 #include "napi/native_api.h"
 #include "core/rustdesk_ffi.h"
+#include "core/oidc_proxy_napi.h"
 #include "core/config.h"
 #include "core/diagnostic_log.h"
 #include "core/connection_deadline.h"
@@ -2344,6 +2345,7 @@ static napi_value SetOption(napi_env env, napi_callback_info info) {
     bool accountContextChanged = false;
     const bool saved = Config::instance().setOptionsAndSave({{key, value}}, &accountContextChanged);
     if (saved && accountContextChanged) {
+        rust_oidc_proxy_cancel(0);
         rust_set_api_account_context("");
     }
     napi_value ret;
@@ -2386,7 +2388,10 @@ static napi_value SetServerConfig(napi_env env, napi_callback_info info) {
             {"api-server", values[2]}, {"key", values[3]}
         }, &accountContextChanged);
         result = saved ? 0 : -2;
-        if (saved && accountContextChanged) rust_set_api_account_context("");
+        if (saved && accountContextChanged) {
+            rust_oidc_proxy_cancel(0);
+            rust_set_api_account_context("");
+        }
     }
     napi_value ret;
     napi_create_int32(env, result, &ret);
@@ -2456,7 +2461,10 @@ static napi_value CommitCloudRestore(napi_env env, napi_callback_info info) {
             if (valid) {
                 bool accountContextChanged = false;
                 result = Config::instance().compareAndSetOptionsAndSave(before, after, &accountContextChanged);
-                if (result == 0 && accountContextChanged) rust_set_api_account_context("");
+                if (result == 0 && accountContextChanged) {
+                    rust_oidc_proxy_cancel(0);
+                    rust_set_api_account_context("");
+                }
             }
         }
     }
@@ -3301,6 +3309,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"fileClipboardCommand", nullptr, FileClipboardCommand, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"fileClipboardStatus", nullptr, FileClipboardStatus, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setApiAccountContext", nullptr, SetApiAccountContext, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"oidcProxy", nullptr, oidc_proxy::Start, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelOidcProxy", nullptr, oidc_proxy::Cancel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setOption", nullptr, SetOption, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setServerConfig", nullptr, SetServerConfig, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"commitCloudRestore", nullptr, CommitCloudRestore, nullptr, nullptr, nullptr, napi_default, nullptr},

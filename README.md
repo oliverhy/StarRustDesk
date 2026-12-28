@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.5
+
+新增多组服务器方案和延迟测试，支持分别查看服务器建连耗时与设备会话延迟。优化部分第三方服务器的 GitHub 登录兼容性。详见 [2.1.5 更新说明](docs/releases/2.1.5-2001005.md)。
+
 ## 2.1.4
 
 修复部分第三方服务器的 GitHub 登录跳转问题，优化登录设备识别和错误提示。详见 [2.1.4 更新说明](docs/releases/2.1.4-2001004.md)。
@@ -146,6 +150,16 @@ Open the app settings and configure:
   API 服务器：可选。
 - Key: custom server public key.  
   Key：自定义服务器公钥。
+
+In **Settings → Network & accounts → ID / Relay Server**, save up to 32 local profiles. Relay-only profiles keep the ID server, API and key unchanged. Full profiles replace all four fields. Choose a profile and tap **OK** to apply. Outgoing connections still use the negotiated relay.
+
+在 **设置 → 网络与账号 → ID / 中继服务器** 中，点「新建方案」（已有方案时点「管理方案 → 新建方案」），填写名称并保存。本机最多保存 32 组。默认「仅中继」只更换中继地址，「整套配置」会同时切换 ID、中继、API 和公钥。下拉选用后核对字段，点「确定」生效。删除方案不会清空正在使用的设置。
+
+方案列表只保存在本机，不随二维码、剪贴板或云备份分享；当前生效的配置仍沿用原来的备份规则。切换不会强制改变进行中会话的线路。作为主控时，最终中继以双方协商结果为准。
+
+**Latency:** In **Manage profiles**, test one or all configured ID and relay endpoints. TCP setup excludes DNS time and does not log in. Under **Saved connections → ⋯ → Test latency**, direct addresses also support a TCP check. **Connect and measure** starts a normal remote session with the connection monitor open. Only a delay reported by the peer counts as session latency.
+
+**测延迟：**「管理方案」可单测或批量测试已指定的 ID 和中继服务器，结果为 TCP 建连耗时，不含 DNS 解析。首页「已保存连接 → ⋯ → 测试延迟」可查看最近 30 分钟内的会话延迟和路线；直连地址还可单独测端口，端口测试不登录。设备 ID（含已关联 ID 的地址）点「连接并测量」才会正常发起远控并打开连接信息。会话延迟取自远端回报，不含画面编解码耗时；无回报时不估算。结果仅在本次应用运行期间保留。
 
 The app first asks the rendezvous server for a connection path. If direct punch-through is available it tries direct connection first. If direct connection fails, or the server returns a relay response immediately, the client connects through the relay server.
 

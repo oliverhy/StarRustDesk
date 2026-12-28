@@ -236,7 +236,7 @@ test('both views reuse the exact connect and more actions; compact rows are full
   assert(group.includes('${this.savedConnectionViewMode}'));
   const f = fixture(), calls = [], item = f.page.savedConnections[0];
   for (const name of ['connectSavedConnection', 'requestForSavedConnection', 'onConnect',
-    'showSavedConnectionDetails', 'openGroupPickerForConnection', 'openRenameConnectionDialog', 'editSavedConnection', 'deleteSavedConnection']) {
+    'showSavedConnectionDetails', 'showDeviceLatency', 'openGroupPickerForConnection', 'openRenameConnectionDialog', 'editSavedConnection', 'deleteSavedConnection']) {
     f.page[name] = (...args) => calls.push([name, ...args]);
   }
   f.context.item = item;
@@ -244,11 +244,12 @@ test('both views reuse the exact connect and more actions; compact rows are full
   vm.runInContext(`(function(){${click}}).call(page);`, Object.assign(f.context, { page: f.page }));
   const menu = method('buildSavedConnectionMoreButton').match(/\.bindMenu\((\[[\s\S]*?\]), \{ placement:/)[1];
   vm.runInContext(`globalThis.menu = (function(){return ${menu}}).call(page);`, f.context);
-  assert.equal(f.context.menu.length, 6);
+  assert.equal(f.context.menu.length, 7);
   f.context.menu.forEach(entry => entry.action());
-  assert.deepEqual(calls.map(([name]) => name), ['connectSavedConnection', 'showSavedConnectionDetails', 'connectSavedConnection',
+  assert.deepEqual(calls.map(([name]) => name), ['connectSavedConnection', 'showSavedConnectionDetails', 'showDeviceLatency', 'connectSavedConnection',
     'openGroupPickerForConnection', 'openRenameConnectionDialog', 'editSavedConnection', 'deleteSavedConnection']);
-  assert.equal(calls[1][1], item); assert.equal(calls[2][1], item); assert.equal(calls[2][2], true); assert.equal(calls[3][1], item.id);
+  assert.equal(calls[1][1], item); assert.equal(calls[2][1], item);
+  assert.equal(calls[3][1], item); assert.equal(calls[3][2], true); assert.equal(calls[4][1], item.id);
 });
 test('online dot respects the existing query switch and view never reloads cloud state', () => {
   assert.match(method('buildCompactSavedConnectionStatus'), /if \(this\.peerOnlineQueryEnabled\)/);

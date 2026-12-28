@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 mod kcp_stream;
 mod communication;
 mod api_account;
+mod oidc_proxy;
 mod refusal_diagnostics;
 mod performance;
 mod session_recording;
@@ -5910,7 +5911,7 @@ async fn request_relay_with_type(
 }
 
 #[derive(Clone, Copy)]
-enum RendezvousHandshakeContext { Account, FileAccount, RelayAccount, WebRtc }
+enum RendezvousHandshakeContext { Account, FileAccount, RelayAccount, WebRtc, OidcProxy }
 
 impl RendezvousHandshakeContext {
     fn as_str(self) -> &'static str {
@@ -5919,6 +5920,7 @@ impl RendezvousHandshakeContext {
             Self::FileAccount => "file_account",
             Self::RelayAccount => "relay_account",
             Self::WebRtc => "webrtc",
+            Self::OidcProxy => "oidc_proxy",
         }
     }
 }
@@ -6062,7 +6064,9 @@ async fn secure_rendezvous_attempt(
     }
     conn.set_key(secret_key);
     log_rendezvous_handshake(context, "secure_channel", "ready", started, attempt);
-    emit_event("rendezvous relay request encrypted");
+    if !matches!(context, RendezvousHandshakeContext::OidcProxy) {
+        emit_event("rendezvous relay request encrypted");
+    }
     Ok(())
 }
 

@@ -1260,7 +1260,7 @@ export struct SettingsPage {
       Row({ space: 8 }) {
         this.rowCopy({
           title: translate('ID / 中继服务器', this.uiLanguage),
-          detail: translate('配置自建服务器地址和密钥', this.uiLanguage)
+          detail: translate('保存和切换中继地址或整套服务器配置', this.uiLanguage)
         })
         SettingsAction({ label: translate('配置', this.uiLanguage), tone: 'quiet', trailing: 'next',
           maxWidth: this.actionWidth(), onAction: () => { this.serverConfigDialogController.open() } })

@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.4'
-export const RELEASE_NOTES_BUILD: string = '2001004'
+export const RELEASE_NOTES_VERSION: string = '2.1.5'
+export const RELEASE_NOTES_BUILD: string = '2001005'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,12 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.5（2001005）· 服务器方案与延迟测试', [
+            '支持保存和切换多组服务器方案，可只换中继，也可切换整套配置。',
+            '支持单独或批量测试 ID 服务器和中继服务器的 TCP 建连耗时。',
+            '已保存连接可查看最近的会话延迟和连接方式，直连地址还可单独测试端口。',
+            '优化 GitHub 等第三方网页登录，支持在符合条件的服务器上自动尝试加密 TCP 连接。'
+          ])
           this.buildSection('2.1.4（2001004）· 第三方账号登录', [
             '修复在部分第三方服务器上使用 GitHub 登录时无法打开授权页面的问题。',
             '优化登录时的设备识别，兼容更多服务器返回的授权信息。',

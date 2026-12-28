@@ -265,6 +265,7 @@ const serviceNapi={getConnectionStatus:()=>status,getConnectionRoute:()=>route,
     assert.equal(insecure,true);insecureConnections++;approvedReason=reason;return 0;}};
 const serviceSource = 'entry/src/main/ets/service/ConnectionService.ets';
 const Service = subject((slice(serviceSource, '  private static clearSubmittedPeerPassword():', '  private static finishPeerPassword():') +
+  slice(serviceSource, '  private static resetLatency():', '  static observeLatency(') +
   slice(serviceSource, '  static disconnect():', '  static sendKeyEvent(')).replaceAll('ConnectionService','Subject'), {
   RustDeskNapi:serviceNapi,ConnectionStatus:{CONNECTING:1,CONNECTED:2,FAILED:3},insecureReasonForError,
   AccountSession:{getApi:()=>({sessionRevision:()=>1})},
@@ -291,7 +292,10 @@ test('manual authentication and login failure never automatically retry',()=>{
 test('explicit cancellation clears credentials and prevents delayed retry',()=>{
   Service.submittedPeerPassword='fixture-password';
   Service.saveSubmittedPeerPassword=true;
+  Object.assign(Service,{latencySequence:42,latencyGeneration:7,latencyMonitorRequested:true,latencyKey:'test-scope'});
   status=2; Service.disconnect();
+  assert.equal(Service.latencySequence,0); assert.equal(Service.latencyGeneration,-1);
+  assert.equal(Service.latencyKey,''); assert.equal(Service.latencyMonitorRequested,false);
   assert.equal(Service.submittedPeerPassword,''); assert.equal(Service.saveSubmittedPeerPassword,false);
   assert.equal(Service.retryPassword,''); assert.equal(Service.retryDirectViaRelay('test'),false);
 });

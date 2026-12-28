@@ -1,6 +1,9 @@
 import { readableInputHeight } from '../theme/ReadableLayout'
 import { settingsPalette } from '../theme/SettingsSkin'
-import { SettingsAction } from './SettingsControls'
+import { SettingsAction, SettingsChoice } from './SettingsControls'
+import { RelayProfileManager } from './RelayProfileManager'
+import { matchingProfile, profileFields, RelayProfile } from '../model/RelayProfileModel'
+import { RelayProfileStore } from '../service/RelayProfileStore'
 import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { translate } from '../utils/I18n'
 import { ClipboardImportReadResult, RustDeskNapi } from '../service/RustDeskNapi'
@@ -35,6 +38,11 @@ export struct ServerConfigDialog {
   @State scanning: boolean = false
   @State importing: boolean = false
   @State showQr: boolean = false
+  @State private managing: boolean = false
+  @State private profiles: RelayProfile[] = []
+  @State private chosen: string = ''
+  private previewBase?: ServerConfigModel
+  private original: string = ''
   private alive: boolean = true
   private scanGeneration: number = 0
   private importGeneration: number = 0
@@ -57,6 +65,8 @@ export struct ServerConfigDialog {
       this.relayServer = config.relayServer
       this.apiServer = config.apiServer
       this.serverKey = config.serverKey
+      this.chosen = ''
+      this.showQr = false
       this.errorMsg = ''
       this.testResult = '✓ 已识别配置，请核对服务器地址后点击确定保存'
       trace.end('ready')
@@ -75,9 +85,75 @@ export struct ServerConfigDialog {
     this.relayServer = RustDeskNapi.getOption('relay-server')
     this.apiServer = RustDeskNapi.getOption('api-server')
     this.serverKey = RustDeskNapi.getOption('key')
+    this.original = JSON.stringify([this.idServer, this.relayServer, this.apiServer, this.serverKey])
+    this.chosen = ''
+    this.managing = false
+    this.profiles = new RelayProfileStore().load() ?? []
+  }
+
+  private formFields(): ServerConfigModel {
+    return new ServerConfigModel(this.idServer, this.relayServer, this.apiServer, this.serverKey)
+  }
+
+  private profileChoices(): SettingsChoice[] {
+    return this.profiles.map((item: RelayProfile): SettingsChoice => {
+      return { key: item.name, label: item.name + ' · ' + translate(item.full ? '整套配置' : '仅中继', this.uiLanguage),
+        literal: true }
+    })
+  }
+
+  private selection(): string {
+    return this.chosen || matchingProfile(this.profiles, this.formFields())?.name || ''
+  }
+
+  private selectProfile(item: RelayProfile): void {
+    if (!this.alive || this.importing || this.scanning || this.isTesting) return
+    const latest = new RelayProfileStore().load()
+    this.profiles = latest ?? []
+    const saved = this.profiles.find((entry: RelayProfile) => entry.name === item.name)
+    this.testResult = ''
+    this.errorMsg = ''
+    if (!saved || JSON.stringify(saved) !== JSON.stringify(item)) {
+      this.errorMsg = '服务器方案已变化，请返回后重新打开'
+      return
+    }
+    // Browsing a full profile and then a relay must not silently apply the
+    // previous preview's network, API or key. A manual edit starts a new draft.
+    if (!this.chosen || !this.previewBase) this.previewBase = this.formFields()
+    const fields = profileFields(saved, this.previewBase)
+    this.idServer = fields.idServer
+    this.apiServer = fields.apiServer
+    this.serverKey = fields.serverKey
+    this.relayServer = fields.relayServer
+    this.showQr = false
+    this.chosen = saved.name
   }
 
   build() {
+    Column() {
+      if (this.managing) {
+        RelayProfileManager({ draft: this.formFields(), onReturn: (selected?: RelayProfile) => {
+          this.managing = false
+          if (selected) this.selectProfile(selected)
+          else {
+            this.profiles = new RelayProfileStore().load() ?? []
+            if (!this.profiles.some((p: RelayProfile) => p.name === this.chosen &&
+              matchingProfile([p], this.formFields()) !== undefined)) this.chosen = ''
+          }
+        } })
+      } else {
+        this.serverForm()
+      }
+    }
+    .width('92%').height('85%').constraintSize({ maxWidth: 460, maxHeight: 650 })
+    .backgroundColor(settingsPalette(this.isDarkMode).surface)
+    .border({ width: 1, color: settingsPalette(this.isDarkMode).line })
+    .borderRadius(16)
+    .shadow({ radius: 24, color: '#26345A84', offsetX: 0, offsetY: 8 })
+  }
+
+  @Builder
+  private serverForm() {
     Column() {
       Row({ space: 8 }) {
         Text(translate('ID / 中继服务器', this.uiLanguage)).fontSize(20).fontWeight(700)
@@ -89,8 +165,7 @@ export struct ServerConfigDialog {
       Divider().strokeWidth(1).color(settingsPalette(this.isDarkMode).hair)
       Scroll() {
         Column({ space: 10 }) {
-          Text(translate('为连接指定自建的 ID、Relay 与 API 服务', this.uiLanguage))
-            .fontSize(13).fontColor(settingsPalette(this.isDarkMode).muted).width('100%')
+          this.profileBar()
           Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap }) {
             SettingsAction({ label: translate(this.scanning ? '扫描中' : '扫码导入服务器配置', this.uiLanguage),
               icon: 'scan', isEnabled: !this.scanning && !this.importing, onAction: () => { this.scanConfig() } })
@@ -140,6 +215,8 @@ export struct ServerConfigDialog {
           }
           this.buildField({ label: 'ID Server', value: this.idServer, onChange: (v: string) => { this.idServer = v } })
           this.buildField({ label: 'Relay Server', value: this.relayServer, onChange: (v: string) => { this.relayServer = v } })
+          Text(translate('主控连接时，中继以双方协商的地址为准。', this.uiLanguage))
+            .fontSize(11).fontColor(settingsPalette(this.isDarkMode).muted).width('100%')
           this.buildField({ label: 'API Server', value: this.apiServer, onChange: (v: string) => { this.apiServer = v } })
           this.buildField({ label: 'Key', value: this.serverKey, onChange: (v: string) => { this.serverKey = v } })
 
@@ -188,7 +265,7 @@ export struct ServerConfigDialog {
       Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, justifyContent: FlexAlign.End }) {
         SettingsAction({ label: translate('Cancel', this.uiLanguage), onAction: () => { this.controller?.close() } })
           .margin({ left: 6, top: 6 })
-        SettingsAction({ label: translate('Test Connection', this.uiLanguage),
+        SettingsAction({ label: translate('测试 ID 服务器', this.uiLanguage),
           isEnabled: !this.isTesting && !this.scanning && !this.importing,
           onAction: () => { this.testConnection() } }).margin({ left: 6, top: 6 })
         SettingsAction({ label: translate('OK', this.uiLanguage), icon: 'check', tone: 'primary',
@@ -197,11 +274,35 @@ export struct ServerConfigDialog {
       }
       .width('100%').padding({ left: 12, right: 12, top: 4, bottom: 12 })
     }
-    .width('92%').height('85%').constraintSize({ maxWidth: 460, maxHeight: 650 })
-    .backgroundColor(settingsPalette(this.isDarkMode).surface)
-    .border({ width: 1, color: settingsPalette(this.isDarkMode).line })
-    .borderRadius(16)
-    .shadow({ radius: 24, color: '#26345A84', offsetX: 0, offsetY: 8 })
+    .width('100%').height('100%')
+  }
+
+  @Builder
+  private profileBar() {
+    Column({ space: 6 }) {
+      Row({ space: 6 }) {
+        if (this.profiles.length > 0) {
+          SettingsAction({ label: this.selection() || translate('选择方案', this.uiLanguage), controlId: 'profile-picker',
+            items: this.profileChoices(), selected: this.selection(), stretch: true, tone: 'primary',
+            isEnabled: !this.scanning && !this.importing && !this.isTesting,
+            onSelect: (name: string) => {
+              const item = this.profiles.find((p: RelayProfile) => p.name === name)
+              if (item) this.selectProfile(item)
+            } }).layoutWeight(1)
+        } else {
+          Text(translate('服务器方案', this.uiLanguage)).fontSize(14).fontWeight(600)
+            .fontColor(settingsPalette(this.isDarkMode).ink).layoutWeight(1)
+        }
+        SettingsAction({ label: translate(this.profiles.length ? '管理方案' : '新建方案', this.uiLanguage),
+          icon: 'sliders', controlId: 'profile-manage', maxWidth: 124,
+          isEnabled: !this.scanning && !this.importing && !this.isTesting,
+          onAction: () => { this.showQr = false; this.managing = true } })
+      }.width('100%')
+      Text(translate(this.chosen ? '已填入所选方案，请核对后点「确定」切换。' :
+        '可分别保存中继地址或整套服务器配置。', this.uiLanguage))
+        .fontSize(12).width('100%').fontColor(this.chosen ?
+          settingsPalette(this.isDarkMode).blue : settingsPalette(this.isDarkMode).muted)
+    }.padding(10).width('100%').backgroundColor(settingsPalette(this.isDarkMode).app).borderRadius(14)
   }
 
   testConnection(): void {
@@ -226,6 +327,16 @@ export struct ServerConfigDialog {
     const relayServer: string = this.relayServer.trim()
     const apiServer: string = this.apiServer.trim()
     const serverKey: string = this.serverKey.trim()
+    let unchanged = false
+    try {
+      unchanged = !this.original || this.original === JSON.stringify(['custom-rendezvous-server', 'relay-server', 'api-server', 'key']
+        .map((key: string) => RustDeskNapi.getOption(key)))
+    } catch (_e) { /* Do not write if the live configuration could not be checked. */ }
+    if (!unchanged) {
+      this.testResult = ''
+      this.errorMsg = '服务器设置已变化，请关闭后重新打开'
+      return
+    }
     if (this.applyConfig(idServer, relayServer, apiServer, serverKey) !== 0) {
       this.testResult = ''
       this.errorMsg = '服务器配置保存失败，原配置未更改，请重试'
@@ -247,6 +358,7 @@ export struct ServerConfigDialog {
     }
     // The native transaction is already committed. A nonessential UI/logging
     // failure must not falsely report that the persisted settings were rolled back.
+    this.original = JSON.stringify([idServer.trim(), relayServer.trim(), apiServer.trim(), serverKey.trim()])
     try { CloudSyncService.markLocalChanged() } catch (_error) {}
     try {
       let version: number = AppStorage.get<number>('serverConfigVersion') ?? 0
@@ -317,6 +429,8 @@ export struct ServerConfigDialog {
       this.relayServer = config.relayServer
       this.apiServer = config.apiServer
       this.serverKey = config.serverKey
+      this.chosen = ''
+      this.showQr = false
       this.errorMsg = ''
       this.testResult = ''
       trace.end('completed')
@@ -347,7 +461,12 @@ export struct ServerConfigDialog {
         .backgroundColor(this.isDarkMode ? RustDeskTheme.SURFACE_MUTED_DARK : RustDeskTheme.SURFACE_MUTED)
         .border({ width: 1, color: this.isDarkMode ? RustDeskTheme.DIVIDER_DARK : RustDeskTheme.DIVIDER, radius: 7 })
         .padding({ left: 12, right: 12 })
-        .onChange((v: string) => { $$.onChange(v) })
+        .onChange((v: string) => {
+          $$.onChange(v)
+          this.chosen = ''
+          this.testResult = ''
+          this.errorMsg = ''
+        })
     }
     .width('100%')
     .alignItems(HorizontalAlign.Start)

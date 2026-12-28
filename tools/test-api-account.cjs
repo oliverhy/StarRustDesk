@@ -80,6 +80,131 @@ async function login(api, provider = 'official') {
   respond({ type: 'access_token', access_token: 'private-token', user: { name: 'alice' } }, '/api/login');
   assert.equal(await api.login('alice', 'private-password', true), true);
 }
+async function checkWebProxy() {
+  options.clear();
+  stored = undefined;
+  const start = diagnostics.length;
+  const server = 'https://oidc-secret.example.test:21114/tenant';
+  const idServer = 'oidc-secret.example.test:21116';
+  const key = Buffer.alloc(32, 29).toString('base64');
+  const api = new Api();
+  options.set('diagnostic-log-enabled', '1');
+  options.set('custom-rendezvous-server', idServer);
+  options.set('api-server', server);
+  options.set('key', key);
+  api.configure(server, 'thirdParty', false);
+  const proxied = [];
+  const cancelled = [];
+  let answer;
+  const result = (body, status = 200, reason = 'response') => {
+    const raw = JSON.stringify(body);
+    return JSON.stringify({ status, body: raw, bytes: Buffer.byteLength(raw), reason });
+  };
+  native.oidcProxy = async (id, json) => {
+    const request = JSON.parse(json);
+    assert.equal(request.api, server);
+    assert.equal(request.key, key);
+    assert.equal(request.rendezvous, idServer);
+    assert(!json.includes('Authorization'));
+    assert(!json.includes('access_token'));
+    proxied.push({ id, ...request });
+    return typeof answer === 'function' ? answer(id) : answer;
+  };
+  native.cancelOidcProxy = id => cancelled.push(id);
+  answer = result(['oidc/github']);
+  respond('private-error', '/api/login-options', 503);
+  assert.equal((await api.loginOptions())[0].name, 'github');
+  assert.equal(proxied.at(-1).route, '/api/login-options');
+  assert.equal(proxied.at(-1).body, '');
+  const code = 'private-auth+/=&#';
+  const loginUrl = 'https://private-provider.test/intent?state=private-state';
+  answer = result({ code, url: loginUrl });
+  pending.push({ status: 500, raw: '<html>private-gateway'.padEnd(169, 'x') });
+  assert.equal(await api.startWebLogin('github', true, false), loginUrl);
+  assert.equal(proxied.at(-1).route, '/api/oidc/auth');
+  assert.equal(proxied.at(-1).body, calls.at(-1).content);
+  const { id, uuid } = JSON.parse(proxied.at(-1).body);
+  assert.equal(transportContext, '');
+  answer = result({ type: 'access_token', access_token: 'proxy-token', user: { name: 'proxy-name' } });
+  pending.push({ check: () => { throw { code: 1007900007, message: 'private-connect' }; } });
+  assert(await api.pollWebLogin());
+  assert.equal(proxied.at(-1).route, '/api/oidc/auth-query?code=' + encodeURIComponent(code) +
+    '&id=' + id + '&uuid=' + encodeURIComponent(uuid));
+  assert.equal(api.connectionAuthorizationState(), 'book_only');
+  assert.equal(proxied.length, 3);
+  respond('no', '/api/ab', 500);
+  await assert.rejects(api.request('/api/ab', 'GET'), e => e.status === 500);
+  const next = new Api();
+  next.configure(server, 'thirdParty', false);
+  respond('no', '/api/login', 502);
+  await assert.rejects(next.login('person', 'password', false), e => e.status === 502);
+  for (const status of [301, 307, 400, 401, 403, 404, 408, 429]) {
+    respond('refused', '/api/login-options', status);
+    await assert.rejects(next.loginOptions(), e => e.status === status);
+  }
+  for (const code of [1007900035, 1007900060, 1007900992, 1007900999, 2300060]) {
+    pending.push({ check: () => { throw { code }; } });
+    await assert.rejects(next.loginOptions(), e => e.kind === 'network');
+  }
+  for (const [option, value] of [['key', ''], ['key', 'invalid'], ['allow-websocket', 'Y'],
+    ['custom-rendezvous-server', 'different.test:21116'], ['custom-rendezvous-server', '']]) {
+    const prev = options.get(option);
+    options.set(option, value);
+    respond('refused', '/api/login-options', 500);
+    await assert.rejects(next.loginOptions(), e => e.status === 500);
+    options.set(option, prev || '');
+  }
+  assert.equal(policy.webProxyBlock(Api.PUBLIC_API), 'public');
+  assert.equal(policy.webProxyBlock('http://oidc-secret.example.test'), 'not_https');
+  respond(['oidc/github']); await next.loginOptions();
+  respond({ code, url: '' });
+  await assert.rejects(next.startWebLogin('github', false, false), /未提供网页/);
+  assert.equal(proxied.length, 3, 'no retry of malformed successes, refusals, other routes or insecure configurations');
+
+  // Transport never outranks the existing server-status and browser checks.
+  answer = result({ code, url: 'http://secret-unsafe.test' });
+  respond('server private', '/api/oidc/auth', 500);
+  await assert.rejects(next.startWebLogin('github', false, false), /HTTPS/);
+  for (const status of [302, 403, 429, 500]) {
+    const count = proxied.length;
+    answer = result('not success', status);
+    respond('private', '/api/oidc/auth', 500);
+    await assert.rejects(next.startWebLogin('github', false, false), e => e.status === status);
+    assert.equal(proxied.length, count + 1);
+  }
+  for (const [reason, kind] of [['identity', 'proxy_identity'], ['proxy_error', 'server_busy'],
+    ['unexpected_message', 'server_busy'], ['cancelled', 'cancelled'], ['private-error-value', 'server_busy']]) {
+    answer = result('private', 0, reason);
+    respond('private', '/api/oidc/auth', 500);
+    await assert.rejects(next.startWebLogin('github', false, false), e => e.kind === kind);
+  }
+  answer = requestId => {
+    next.cancel();
+    assert(cancelled.includes(requestId));
+    return result({ code, url: loginUrl });
+  };
+  respond('private', '/api/oidc/auth', 500);
+  await assert.rejects(next.startWebLogin('github', false, false), e => e.kind === 'cancelled');
+  answer = () => {
+    options.set('key', Buffer.alloc(32, 13).toString('base64'));
+    return result({ code, url: loginUrl });
+  };
+  respond('private', '/api/oidc/auth', 500);
+  await assert.rejects(next.startWebLogin('github', false, false), e => e.kind === 'cancelled');
+  const log = diagnostics.slice(start).map(d => d.message).join('\n');
+  for (const marker of ['web_proxy id=', 'via=tcp', 'http=500 error_code=0 bytes=169', 'trigger=transport',
+    'reason=identity', 'reason=different_host', 'reason=invalid_key', 'outcome=cancelled', 'reason=bridge',
+    'shape=markup_like']) {
+    assert(log.includes(marker), marker);
+  }
+  for (const value of [code, encodeURIComponent(code), id, uuid, key, 'oidc-secret', 'proxy-token', 'proxy-name',
+    'private-connect', 'private-error-value', 'secret-unsafe', 'private-state', 'private-provider', 'private-gateway']) {
+    assert(!log.includes(value), 'proxy log exposed a secret');
+  }
+  delete native.oidcProxy; delete native.cancelOidcProxy;
+  console.log('PASS HTTPS-first web login, one secure proxy retry, cancellations, binding and redaction');
+}
+
 async function checkDeviceIdentity() {
   options.clear();
   options.set('diagnostic-log-enabled', '1');
@@ -180,7 +305,7 @@ async function checkWebQueryEncoding() {
   assert(!diagnostics.some(d => d.message.includes(identity.uuid) || d.message.includes(identity.id)));
   api.cancel();
 }
-async function checkWebHandoff() {
+async function checkWebHandoff(viaProxy = false) {
   // Exercise the actual button -> account service -> Want -> poll sequence
   // together. Only RCP, the system browser, storage and the next screen are mocked.
   const src = read('entry/src/main/ets/widget/ApiAccountDialog.ets');
@@ -198,6 +323,20 @@ async function checkWebHandoff() {
   const dialog = new ctx.Dialog();
   const api = new Api();
   const origin = 'https://private-gateway.test/tenant';
+  let proxyCalls = 0;
+  if (viaProxy) {
+    options.set('custom-rendezvous-server', 'private-gateway.test:21116');
+    options.set('api-server', origin);
+    options.set('key', Buffer.alloc(32, 7).toString('base64'));
+    native.oidcProxy = async (id, json) => {
+      proxyCalls++;
+      assert.equal(JSON.parse(json).route, '/api/oidc/auth');
+      const body = JSON.stringify({ code: 200, data: {
+        code: 'private-confirmation', auth_url: 'login/github?state=private%2F%3D'
+      } });
+      return JSON.stringify({ reason: 'response', status: 200, bytes: Buffer.byteLength(body), body });
+    };
+  }
   Object.assign(dialog, { api, alive: true, busy: false, loggedIn: false, webAttempt: 0,
     remember: false, server: origin, provider: 'thirdParty', allowHttp: false, webTimer: -1,
     authorizationForLogin: () => false, showError: e => errors.push(e),
@@ -210,7 +349,8 @@ async function checkWebHandoff() {
   await dialog.webLogin(op);
   assert.equal(errors[0].kind, 'web_rejected');
   assert(!errors[0].message.includes('private')); assert.equal(opened.length, 0); assert.equal(timers.length, 0);
-  respond({ code: 200, data: { code: 'private-confirmation', auth_url: 'login/github?state=private%2F%3D' } });
+  if (viaProxy) pending.push({ raw: '<html>'.padEnd(169), status: 500 });
+  else respond({ code: 200, data: { code: 'private-confirmation', auth_url: 'login/github?state=private%2F%3D' } });
   respond({ error: 'No authed oidc is found' });
   await Promise.all([dialog.webLogin(op), dialog.webLogin(op)]);
   await new Promise(resolve => setImmediate(resolve));
@@ -222,7 +362,11 @@ async function checkWebHandoff() {
   assert(dialog.loggedIn && !dialog.busy && !dialog.webWaiting && api.isLoggedIn());
   assert.equal(dialog.username, 'test-user'); assert.equal(transportContext, '');
   assert.equal(opened.length, 1); assert.equal(timers.length, 0);
-  console.log('PASS dialog + account handoff: rejection, retry, single browser Want and successful polling');
+  if (viaProxy) {
+    assert.equal(proxyCalls, 1);
+    delete native.oidcProxy;
+    console.log('PASS GitHub 500 -> single TCP recovery -> one browser Want -> successful HTTPS polling');
+  } else console.log('PASS dialog + account handoff: rejection, retry, single browser Want and successful polling');
 }
 async function checkWebEnvelopes() {
   const initial = diagnostics.length;
@@ -920,7 +1064,9 @@ async function checkAuthorizationUrls() {
   await checkDeviceIdentity();
   await checkWebEnvelopes();
   await checkWebHandoff();
+  await checkWebHandoff(true);
   await checkWebQueryEncoding();
+  await checkWebProxy();
   assert.equal(pending.length, 0);
   console.log('PASS official/third-party API login, 2FA, legacy/shared/pagination, HTTPS, redirects, tokens, cancellation and safe import');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -3,7 +3,8 @@ const vm = require('node:vm');
 const assert = require('node:assert/strict');
 const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
 const source = fs.readFileSync(require('node:path').join(__dirname, '../entry/src/main/ets/service/ConnectionService.ets'), 'utf8');
-const methods = source.slice(source.indexOf('  static async connect('), source.indexOf('  static async recordNetworkSnapshot('));
+const methods = source.slice(source.indexOf('  private static resetLatency()'), source.indexOf('  static observeLatency(')) +
+  source.slice(source.indexOf('  static async connect('), source.indexOf('  static async recordNetworkSnapshot('));
 const recovery = source.slice(source.indexOf('  private static restartConnection('), source.indexOf('  static retryUnstableGameUdp('));
 const plaintext = source.slice(source.indexOf('  static canRetryWithoutEncryption('), source.indexOf('  static isRememberedInsecureSession('));
 const passwordMethods = source.slice(source.indexOf('  static peerPasswordAttempt('), source.indexOf('  static isRecoveryPending('));

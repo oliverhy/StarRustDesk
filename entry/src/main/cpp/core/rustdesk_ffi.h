@@ -9,6 +9,9 @@ extern "C" {
 #endif
 
 int rust_set_api_account_context(const char* json);
+bool rust_oidc_proxy_reserve(uint32_t id);
+void rust_oidc_proxy_cancel(uint32_t id);
+char* rust_oidc_proxy_run(uint32_t id, const char* json);
 int rust_connect(const char* peer_id, const char* password,
                  const char* rendezvous_server, const char* relay_server,
                  const char* server_key, const char* client_hwid,

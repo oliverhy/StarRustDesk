@@ -921,6 +921,7 @@ fn late_echo_cannot_revive_an_expired_control_session() {
     let mut liveness = Liveness::default();
     let pulse = liveness.probe(Instant::now() - LIVENESS_MAX).unwrap();
     assert!(liveness.reply(&pulse).is_none());
+    assert_eq!(liveness.last_delay_ms, 0);
     assert!(liveness.expired(Instant::now()));
 }
 
@@ -952,6 +953,7 @@ async fn relay_waits_for_matching_echo_before_and_after_the_first_frame() {
     }
     let first = read(&mut client).await;
     assert!(first.has_test_delay() && !first.test_delay().from_client);
+    assert_eq!(first.test_delay().last_delay, 0);
     let mut wrong = first.clone();
     wrong.mut_test_delay().time ^= 1;
     client.send(wrong, CONTROL_CAP).await.unwrap();
@@ -961,6 +963,7 @@ async fn relay_waits_for_matching_echo_before_and_after_the_first_frame() {
     assert!(read(&mut client).await.has_video_frame());
     let second = read(&mut client).await;
     assert!(second.has_test_delay());
+    assert!((70..3000).contains(&second.test_delay().last_delay));
     // Holding this ack stops further enqueue, not the local revoke path.
     assert!(timeout(Duration::from_millis(180),client.read()).await.is_err());
     assert_eq!(stats.delivery.sent.load(Ordering::Relaxed), 1);

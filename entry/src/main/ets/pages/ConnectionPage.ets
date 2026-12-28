@@ -31,6 +31,8 @@ import { ImportPeer, LocalConnectionImport } from '../service/LocalConnectionImp
 import { SavedConnectionEditorDialog } from '../widget/SavedConnectionEditorDialog'
 import { CompactConnectionModeMenu } from '../widget/CompactConnectionModeMenu'
 import { FullTextDialog } from '../widget/FullTextDialog'
+import { LatencySubject, SavedLatencyDialog } from '../widget/SavedLatencyDialog'
+import { PeerLatency } from '../service/PeerLatency'
 import {
   ConnectionBackupGroup,
   ConnectionBackupItem,
@@ -66,6 +68,7 @@ interface SavedConnectionRequest {
   savedId: string
   serverScope: string
   lanDiscovery?: boolean
+  measureLatency?: boolean
 }
 
 interface SavedConnectionGroup {
@@ -197,6 +200,44 @@ export struct ConnectionPage {
     this.showFullText(`${item.name.length > 0 ? item.name : item.remoteId}\n${item.remoteId}\n${this.peerOnlineQueryEnabled ? this.peerOnlineStateHint(item.remoteId, item.serverScope ?? '') : ''}`)
   }
 
+  private latencySubject: LatencySubject = { id: '', name: '', remoteId: '', key: '', version: -1 }
+  private latencyDialog: CustomDialogController = new CustomDialogController({
+    builder: SavedLatencyDialog({
+      subject: this.latencySubject,
+      current: (subject: LatencySubject): boolean => this.latencyItem(subject) !== undefined,
+      connect: (subject: LatencySubject) => {
+        const current = this.latencyItem(subject)
+        if (!current) {
+          promptAction.showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
+          return
+        }
+        this.connectSavedConnection(current, false, true)
+      }
+    }),
+    autoCancel: true, customStyle: true
+  })
+
+  private latencyItem(subject: LatencySubject): SavedConnectionInfo | undefined {
+    if (!this.savePageActive || !this.homeTabActive || this.serverConfigVersion !== subject.version ||
+      !this.savedConnectionsCurrent() || !SavedConnectionEditing.sameNetwork(subject.serverScope, this.currentConnectionScope())) {
+      return undefined
+    }
+    return this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === subject.id &&
+      entry.serverScope === subject.serverScope && entry.remoteId === subject.remoteId &&
+      entry.linkedDeviceId === subject.linkedDeviceId)
+  }
+
+  showDeviceLatency(item: SavedConnectionInfo): void {
+    const active = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === item.id &&
+      entry.remoteId === item.remoteId && entry.linkedDeviceId === item.linkedDeviceId && entry.serverScope === item.serverScope)
+    if (!active || !this.ensureSavedNetwork(active, (bound: SavedConnectionInfo) => this.showDeviceLatency(bound))) return
+    const key = PeerLatency.key(active.linkedDeviceId ?? active.remoteId, active.serverScope ?? '',
+      RustDeskNapi.getOption('relay-server'))
+    this.latencySubject = { id: active.id, name: active.name, remoteId: active.remoteId, serverScope: active.serverScope,
+      linkedDeviceId: active.linkedDeviceId, key: key, version: this.serverConfigVersion }
+    this.latencyDialog.open()
+  }
+
   private connectionEditorController: CustomDialogController = new CustomDialogController({
     builder: SavedConnectionEditorDialog({
       initial: this.connectionEditorDraft,
@@ -286,6 +327,7 @@ export struct ConnectionPage {
     this.stopLanDiscovery()
     this.clearSaveTip()
     this.fullTextController?.close()
+    this.latencyDialog?.close()
     this.closeConnectionEditor()
     if (this.preparingAccount) {
       ConnectionService.cancelPendingConnection()
@@ -315,6 +357,7 @@ export struct ConnectionPage {
   }
 
   onServerConfigVersionChanged(): void {
+    this.latencyDialog?.close()
     this.savedChoices = []
     this.showProConnectionNotice = false
     AccountSession.getApi().onNetworkChanged()
@@ -342,6 +385,7 @@ export struct ConnectionPage {
   }
 
   onCloudConnectionsChanged(): void {
+    this.latencyDialog?.close()
     this.savedChoices = []
     this.closeConnectionEditor()
     this.loadSavedConnections()
@@ -1208,6 +1252,7 @@ export struct ConnectionPage {
   }
 
   onLanTabChanged(): void {
+    if (!this.homeTabActive) this.latencyDialog?.close()
     if (!this.homeTabActive) this.stopLanDiscovery()
     else if (this.savePageActive && this.lanExpanded && !RemoteSessionBackgroundTask.isAppBackground()) {
       this.refreshLanDiscovery()
@@ -2067,6 +2112,7 @@ export struct ConnectionPage {
       .padding(0)
       .bindMenu([
         { value: translate('查看完整信息', this.uiLanguage), action: () => { this.showSavedConnectionDetails(item) } },
+        { value: translate('测试延迟', this.uiLanguage), action: () => { this.showDeviceLatency(item) } },
         { value: translate('文件传输（不打开画面）', this.uiLanguage), action: () => {
           this.connectSavedConnection(item, true)
         } },
@@ -2739,6 +2785,10 @@ export struct ConnectionPage {
       return
     }
     let nativeStatus: ConnectionStatus = this.syncConnectionState()
+    if (request.measureLatency && nativeStatus !== ConnectionStatus.DISCONNECTED && nativeStatus !== ConnectionStatus.FAILED) {
+      promptAction.showToast({ message: translate('请先结束当前连接，再测其他设备', this.uiLanguage) })
+      return
+    }
     if (nativeStatus === ConnectionStatus.CONNECTED || nativeStatus === ConnectionStatus.WAITING_2FA ||
       nativeStatus === ConnectionStatus.WAITING_PASSWORD || nativeStatus === ConnectionStatus.WAITING_PEER_APPROVAL) {
       // A user-triggered connect action means this page is currently visible.
@@ -2836,6 +2886,7 @@ export struct ConnectionPage {
         this.hasOpenedRemotePage = false
         return
       }
+      ConnectionService.latencyMonitorRequested = request.measureLatency === true
       await this.openRemotePage()
     }
   }
@@ -4317,11 +4368,13 @@ export struct ConnectionPage {
     return false
   }
 
-  connectSavedConnection(item: SavedConnectionInfo, fileOnly: boolean = false): void {
+  connectSavedConnection(item: SavedConnectionInfo, fileOnly: boolean = false, measureLatency: boolean = false): void {
     const current = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === item.id && entry.remoteId === item.remoteId)
     if (current !== undefined && this.ensureSavedNetwork(current,
-      (bound: SavedConnectionInfo) => { this.connectSavedConnection(bound, fileOnly) })) {
-      this.onConnect(fileOnly, this.requestForSavedConnection(current))
+      (bound: SavedConnectionInfo) => { this.connectSavedConnection(bound, fileOnly, measureLatency) })) {
+      const request = this.requestForSavedConnection(current)
+      request.measureLatency = measureLatency
+      this.onConnect(fileOnly, request)
     }
   }
 

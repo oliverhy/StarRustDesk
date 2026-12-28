@@ -913,6 +913,14 @@ export class RustDeskNapi {
     return rustdeskNapi.setApiAccountContext(json);
   }
 
+  static oidcProxy(id: number, request: string): Promise<string> {
+    return rustdeskNapi.oidcProxy(id, request);
+  }
+
+  static cancelOidcProxy(id: number): void {
+    rustdeskNapi.cancelOidcProxy(id);
+  }
+
   static prepareSurfaceRebind(): number {
     return rustdeskNapi.prepareSurfaceRebind()
   }

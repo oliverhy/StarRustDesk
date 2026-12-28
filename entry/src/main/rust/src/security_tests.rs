@@ -708,7 +708,7 @@ fn account_handshake_result_codes_do_not_confuse_refusal_and_transport_errors() 
     }
 }
 
-async fn accept_verified_test_handshake(peer: &mut Stream, signer: &sign::SecretKey) {
+pub(super) async fn accept_verified_test_handshake(peer: &mut Stream, signer: &sign::SecretKey) {
     let (server_pk, server_sk) = box_::gen_keypair();
     let mut exchange = RendezvousMessage::new();
     exchange.set_key_exchange(KeyExchange {

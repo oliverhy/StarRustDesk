@@ -25,6 +25,30 @@ export class ApiConnectionPolicy {
     return bytes.length === 32 && bytes.some((b: number) => b !== 0) && codec.encodeToStringSync(bytes) === key;
   }
 
+  // An ID server proxies a path, not an arbitrary HTTPS URL. A separate host
+  // must not receive the login code merely because it appears in Settings.
+  static webProxyBlock(api: string): string {
+    try {
+      if (!api.startsWith('https://')) return 'not_https';
+      const parsed = new url.URL(api);
+      const host = parsed.hostname.toLowerCase();
+      if (host === 'rustdesk.com' || host.endsWith('.rustdesk.com')) return 'public';
+      if (!host || host.endsWith('.') || parsed.port === '0' ||
+        !/^\/[a-zA-Z0-9_./~-]*$/.test(parsed.pathname) || parsed.pathname.includes('//')) return 'invalid_target';
+      const server = RustDeskNapi.getOption('custom-rendezvous-server').trim();
+      if (!server) return 'no_id_server';
+      if (RustDeskNapi.getOption('allow-websocket') === 'Y' || /^wss?:\/\//i.test(server)) return 'websocket';
+      if (server.length > 260 || !/^(?:[a-zA-Z0-9.-]+|\[[0-9A-Fa-f:]+\])(?::[0-9]{1,5})?$/.test(server)) {
+        return 'invalid_target';
+      }
+      const id = new url.URL('https://' + server);
+      if (id.port === '0' || id.hostname.toLowerCase() !== server.replace(/:\d+$/, '').toLowerCase()) return 'invalid_target';
+      if (host !== id.hostname.toLowerCase()) return 'different_host';
+      if (!ApiConnectionPolicy.validKey(RustDeskNapi.getOption('key').trim())) return 'invalid_key';
+      return '';
+    } catch (_e) { return 'invalid_target'; }
+  }
+
   private static endpoint(value: string): string {
     if (value.length > 2048 ||
       !/^https:\/\/(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]{1,5})?(?:\/api)?\/?$/.test(value)) return '';

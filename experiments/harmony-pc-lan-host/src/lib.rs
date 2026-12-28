@@ -112,6 +112,7 @@ const LIVENESS_MAX: Duration = Duration::from_millis(3000);
 #[derive(Default)]
 struct Liveness {
     pending: Option<(i64, Instant)>,
+    last_delay_ms: u32,
 }
 impl Liveness {
     fn probe(&mut self, now: Instant) -> Option<TestDelay> {
@@ -123,6 +124,7 @@ impl Liveness {
         Some(TestDelay {
             time: stamp,
             from_client: false,
+            last_delay: self.last_delay_ms,
             ..Default::default()
         })
     }
@@ -133,6 +135,9 @@ impl Liveness {
             return None;
         }
         self.pending = None;
+        // Report only our own validated round trip on the next existing pulse.
+        // A zero value on the wire means there is no previous sample yet.
+        self.last_delay_ms = elapsed.as_millis().max(1) as u32;
         Some(elapsed)
     }
     fn expired(&self, now: Instant) -> bool {
@@ -147,6 +152,7 @@ fn liveness_requires_a_matching_encrypted_probe_echo() {
     let now = Instant::now();
     let mut lease = Liveness::default();
     let pulse = lease.probe(now).unwrap();
+    assert_eq!(pulse.last_delay, 0);
     assert!(lease.probe(now + LIVENESS_PROBE).is_none());
     let mut wrong = pulse.clone();
     wrong.from_client = true;
@@ -156,8 +162,15 @@ fn liveness_requires_a_matching_encrypted_probe_echo() {
     wrong.time ^= 1;
     lease.reply(&wrong);
     assert!(lease.expired(now + LIVENESS_MAX));
-    lease.reply(&pulse);
+    assert_eq!(lease.last_delay_ms, 0);
+    let mut echo = pulse;
+    echo.last_delay = u32::MAX;
+    let elapsed = lease.reply(&echo).unwrap();
     assert!(!lease.expired(now + LIVENESS_MAX));
+    let next = lease.probe(Instant::now()).unwrap();
+    assert_eq!(next.last_delay, elapsed.as_millis().max(1) as u32);
+    assert_ne!(next.last_delay, echo.last_delay);
+    assert_eq!(Liveness::default().probe(Instant::now()).unwrap().last_delay, 0);
 }
 
 type RootKey = secretbox::Key;

@@ -59,6 +59,8 @@ interface LoginBody {
 interface AccountTransport { token: string; rendezvous: string; key: string; }
 export interface ApiLoginOption { name: string; }
 interface OidcRequest { op: string; id: string; uuid: string; deviceInfo: LoginDevice; apiDomain: string; }
+interface WebProxyRequest { api: string; rendezvous: string; key: string; route: string; body: string; }
+interface WebProxyReply { status: number; body: string; bytes: number; reason: string; }
 
 export class ApiFailure extends Error {
   status: number;
@@ -96,6 +98,7 @@ export class RustDeskApiService {
   private remember: boolean = false;
   private epoch: number = 0;
   private requests: rcp.Session[] = [];
+  private proxyRequests: Set<number> = new Set<number>();
   private boundRendezvous: string = '';
   private boundKey: string = '';
   private transportReady: boolean = false;
@@ -364,6 +367,10 @@ export class RustDeskApiService {
       this.clearTransport();
     }
     this.requests.forEach((session: rcp.Session) => { session.cancel(); });
+    this.proxyRequests.forEach((id: number) => {
+      try { RustDeskNapi.cancelOidcProxy(id); } catch (_e) { /* The epoch still rejects late results. */ }
+    });
+    this.proxyRequests.clear();
     this.secret = ''; this.challenge = '';
     this.oidcCode = ''; this.oidcDeadline = 0;
     if (!this.token) this.clientIdentity = undefined;
@@ -1331,6 +1338,86 @@ export class RustDeskApiService {
       : '服务器拒绝了登录请求，请检查登录方式和服务器策略', 0, 'server_rejected');
   }
 
+  private proxyNetworkError(code: number): boolean {
+    // RCP (and earlier HTTP adapter) network failures only. Do not retry
+    // certificate, TLS, cancellation, policy, decoding or arbitrary exceptions.
+    if (!Number.isSafeInteger(code)) return false;
+    const curl = code >= 1007900000 ? code - 1007900000 : code - 2300000;
+    return [6, 7, 28, 52, 55, 56].includes(curl);
+  }
+
+  // Coarse hint only. No text, URL, header, identifier or body fragment is logged.
+  private failureBodyKind(chunks: Uint8Array[]): string {
+    let inspected = 0;
+    for (const chunk of chunks) {
+      for (let i = 0; i < chunk.length; i++) {
+        if (++inspected > 128) return 'other';
+        const b = chunk[i];
+        if (b === 32 || b === 9 || b === 13 || b === 10) continue;
+        if (b === 123 || b === 91) return 'json_like';
+        if (b === 60) return 'markup_like';
+        return 'other';
+      }
+    }
+    return 'empty';
+  }
+
+  private checkProxyAttempt(operation: string, epoch: number, network: string): void {
+    if (epoch !== this.epoch || network !== ApiConnectionPolicy.network()) {
+      throw new ApiFailure('登录请求已取消或服务器配置已改变，请重试', 0, 'cancelled');
+    }
+    if (operation === 'web_poll') this.checkWebAttempt();
+    else if (operation === 'web_start') this.checkLoginNetwork();
+    else this.checkPreviousSession();
+  }
+
+  private async webFallback(id: number, epoch: number, network: string, path: string, content: string,
+    status: number, errorCode: number, size: number): Promise<WebProxyReply | undefined> {
+    const operation = this.operation(path);
+    this.checkProxyAttempt(operation, epoch, network);
+    const prefix = 'web_proxy id=' + id + ' op=' + operation;
+    const blocked = ApiConnectionPolicy.webProxyBlock(this.server);
+    const trigger = status ? 'server_5xx' : 'transport';
+    this.trace(prefix + ' trigger=' + trigger + ' http=' + status + ' error_code=' + errorCode +
+      ' bytes=' + size + (blocked ? ' outcome=skipped reason=' + blocked : ' outcome=start') + ' raw_redacted=true');
+    if (blocked) return undefined;
+
+    const request: WebProxyRequest = {
+      api: this.server, rendezvous: RustDeskNapi.getOption('custom-rendezvous-server').trim(),
+      key: RustDeskNapi.getOption('key').trim(), route: path, body: content
+    };
+    const started = Date.now();
+    this.proxyRequests.add(id);
+    let reply: WebProxyReply | undefined = undefined;
+    try {
+      reply = JSON.parse(await RustDeskNapi.oidcProxy(id, JSON.stringify(request))) as WebProxyReply;
+    } catch (_e) { /* Preserve the HTTPS failure, never log the bridge exception. */ }
+    finally { this.proxyRequests.delete(id); }
+    const elapsed = ' elapsed_ms=' + (Date.now() - started);
+    try { this.checkProxyAttempt(operation, epoch, network); }
+    catch (error) {
+      this.trace(prefix + ' outcome=cancelled' + elapsed + ' raw_redacted=true');
+      throw error as Error;
+    }
+    if (reply && reply.reason === 'response' && Number.isInteger(reply.status) &&
+      reply.status >= 200 && reply.status <= 599 && typeof reply.body === 'string' &&
+      Number.isInteger(reply.bytes) && reply.bytes >= 0 && reply.bytes <= 2 * 1024 * 1024) {
+      this.trace(prefix + ' outcome=response http=' + reply.status + ' bytes=' + reply.bytes + elapsed + ' raw_redacted=true');
+      return reply;
+    }
+    const reasons: string[] = ['invalid_target', 'invalid_key', 'invalid_request', 'connect', 'identity', 'handshake',
+      'timeout', 'send', 'closed', 'receive', 'invalid_response', 'unexpected_message', 'proxy_error',
+      'response_limit', 'cancelled', 'internal'];
+    const reason = reply && reasons.includes(reply.reason) ? reply.reason : 'bridge';
+    this.trace(prefix + ' outcome=failed reason=' + reason + elapsed + ' raw_redacted=true');
+    if (reason === 'cancelled') throw new ApiFailure('请求已取消', 0, 'cancelled');
+    if (reason === 'identity' || reason === 'invalid_key') {
+      throw new ApiFailure('无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥', 0, 'proxy_identity');
+    }
+    if (reason === 'response_limit') throw new ApiFailure('服务器响应超过安全大小限制', 0, 'response_limit');
+    return undefined;
+  }
+
   private async request(path: string, method: rcp.HttpMethod, content?: string, authenticated: boolean = true): Promise<ApiReply> {
     const operation = this.operation(path);
     if (authenticated && !this.token) {
@@ -1341,6 +1428,9 @@ export class RustDeskApiService {
     const started = Date.now();
     const sampled = operation !== 'web_poll' || this.oidcPolls === 1 || this.oidcPolls % 15 === 0;
     const epoch = this.epoch;
+    const web = !authenticated && (operation === 'login_options' || operation === 'web_start' || operation === 'web_poll');
+    const network = web ? ApiConnectionPolicy.network() : '';
+    let via = this.server.startsWith('https://') ? 'https' : 'http';
     if (sampled) this.trace(`request_start id=${requestId} op=${operation} authenticated=${authenticated}`);
     const session = rcp.createSession();
     this.requests.push(session);
@@ -1355,7 +1445,7 @@ export class RustDeskApiService {
     const headers: Record<string, string> = { 'Content-Type': 'application/json', 'Accept': 'application/json' };
     if (authenticated) headers['Authorization'] = `Bearer ${this.token}`;
     try {
-      const response = await session.fetch(new rcp.Request(this.server + path, method, headers, content,
+      const direct = new rcp.Request(this.server + path, method, headers, content,
         undefined, undefined, {
           transfer: { autoRedirect: false, timeout: { connectMs: 10000, transferMs: 15000 } },
           tracing: { verbose: false, httpEventsHandler: { onDataReceive: (buffer: ArrayBuffer): number => {
@@ -1363,13 +1453,36 @@ export class RustDeskApiService {
             if (size > 2 * 1024 * 1024) { tooLarge = true; session.cancel(); return 0; }
             chunks.push(new Uint8Array(buffer)); return buffer.byteLength;
           } } }
-        }));
-      status = response.statusCode;
+        });
+      let proxy: WebProxyReply | undefined = undefined;
+      try {
+        const response = await session.fetch(direct);
+        status = response.statusCode;
+      } catch (error) {
+        const code = (error as BusinessError)?.code;
+        if (!web || epoch !== this.epoch || tooLarge || size !== 0 || !this.proxyNetworkError(code)) throw error as Error;
+        proxy = await this.webFallback(requestId, epoch, network, path, content || '', 0, code, size);
+        if (!proxy) throw error as Error;
+      }
       phase = 'http_status';
       if (epoch !== this.epoch) throw new ApiFailure('请求已取消');
       if (tooLarge) throw new ApiFailure('服务器响应超过安全大小限制');
-      if (response.statusCode >= 300 && response.statusCode < 400) throw new ApiFailure('API 地址发生跳转，请填写最终地址；为保护凭据已阻止跳转', response.statusCode, 'redirect_blocked');
-      if (response.statusCode === 401 || (response.statusCode === 400 && path === '/api/currentUser')) {
+      // Retry a completed 5xx exactly once; never re-enter the direct request or
+      // retry a rejected login, malformed HTTP 200, redirect, or a TCP reply.
+      if (web && !proxy && status >= 500 && status <= 599) {
+        this.trace('web_http_failure id=' + requestId + ' op=' + operation + ' http=' + status +
+          ' shape=' + this.failureBodyKind(chunks) + ' raw_redacted=true');
+        proxy = await this.webFallback(requestId, epoch, network, path, content || '', status, 0, size);
+      }
+      if (proxy) {
+        this.checkProxyAttempt(operation, epoch, network);
+        via = 'tcp';
+        status = proxy.status;
+        size = proxy.bytes;
+        chunks.length = 0;
+      }
+      if (status >= 300 && status < 400) throw new ApiFailure('API 地址发生跳转，请填写最终地址；为保护凭据已阻止跳转', status, 'redirect_blocked');
+      if (status === 401 || (status === 400 && path === '/api/currentUser')) {
         if (authenticated) {
           this.clearTransport();
           this.token = ''; this.secret = ''; this.challenge = '';
@@ -1377,25 +1490,30 @@ export class RustDeskApiService {
           this.trace(`credential_invalidated id=${requestId} reason=unauthorized credential_disabled=true`);
         }
         if (!authenticated && operation === 'login' && this.challenge) {
-          throw new ApiFailure('验证码不正确或已过期，请检查后重试', response.statusCode, 'verification_rejected');
+          throw new ApiFailure('验证码不正确或已过期，请检查后重试', status, 'verification_rejected');
         }
         throw new ApiFailure(authenticated ? '登录已过期，请重新登录' : '服务器未通过登录验证，请检查账号或登录方式',
-          response.statusCode, 'unauthorized');
+          status, 'unauthorized');
       }
-      if (response.statusCode === 408 || response.statusCode >= 500) {
-        throw new ApiFailure(`API 服务器暂时不可用（HTTP ${response.statusCode}），请稍后重试`, response.statusCode, 'server_busy', true);
+      if (status === 408 || status >= 500) {
+        throw new ApiFailure(`API 服务器暂时不可用（HTTP ${status}），请稍后重试`, status, 'server_busy', true);
       }
-      if (response.statusCode === 429) {
+      if (status === 429) {
         throw new ApiFailure('登录请求过于频繁，请稍后重试', 429, 'rate_limited', true);
       }
-      if (response.statusCode === 403) throw new ApiFailure('服务器拒绝了访问权限，请联系管理员', 403, 'permission_denied');
-      if (response.statusCode === 404) throw new ApiFailure('API 接口不存在，请检查 API 地址和服务器版本', 404, 'endpoint_missing');
-      if (response.statusCode !== 200) throw new ApiFailure(`API 请求被拒绝（HTTP ${response.statusCode}），请检查地址和账号权限`, response.statusCode, 'http_rejected');
+      if (status === 403) throw new ApiFailure('服务器拒绝了访问权限，请联系管理员', 403, 'permission_denied');
+      if (status === 404) throw new ApiFailure('API 接口不存在，请检查 API 地址和服务器版本', 404, 'endpoint_missing');
+      if (status !== 200) throw new ApiFailure(`API 请求被拒绝（HTTP ${status}），请检查地址和账号权限`, status, 'http_rejected');
       phase = 'decode';
-      const bytes = new Uint8Array(size);
-      let offset = 0;
-      for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
-      const raw = util.TextDecoder.create('utf-8').decodeToString(bytes);
+      let raw: string;
+      if (proxy) {
+        raw = proxy.body;
+      } else {
+        const bytes = new Uint8Array(size);
+        let offset = 0;
+        for (const chunk of chunks) { bytes.set(chunk, offset); offset += chunk.length; }
+        raw = util.TextDecoder.create('utf-8').decodeToString(bytes);
+      }
       if (!raw.trim() || raw.trim() === 'null') { outcome = 'empty'; return {}; }
       phase = 'response_format';
       if (path === '/api/login-options') {
@@ -1408,9 +1526,9 @@ export class RustDeskApiService {
       if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new ApiFailure('API 响应格式不兼容', 0, 'invalid_response');
       phase = 'server_result';
       if (operation === 'web_start' || operation === 'web_poll') {
-        const web = this.webResponse(operation, reply as WebEnvelope, sampled);
-        outcome = operation === 'web_start' ? 'received' : web.type ? 'received' : 'pending';
-        return web;
+        const result = this.webResponse(operation, reply as WebEnvelope, sampled);
+        outcome = operation === 'web_start' ? 'received' : result.type ? 'received' : 'pending';
+        return result;
       }
       if (reply.error !== undefined) throw this.serverFailure(operation, typeof reply.error === 'string' ? reply.error : '');
       outcome = 'ok';
@@ -1433,7 +1551,7 @@ export class RustDeskApiService {
       // Query parameters may contain one-time codes and device identities.
       // Only the allowlisted operation label and numeric metadata are exported.
       if (sampled || outcome === 'failed') {
-        this.trace(`request_end id=${requestId} request_epoch=${epoch} op=${operation} outcome=${outcome} phase=${phase} failure_kind=${failureKind} http=${status} error_code=${errorCode} elapsed_ms=${Date.now() - started} bytes=${size} raw_redacted=true`);
+        this.trace(`request_end id=${requestId} request_epoch=${epoch} op=${operation} outcome=${outcome} phase=${phase} failure_kind=${failureKind} http=${status} error_code=${errorCode} elapsed_ms=${Date.now() - started} bytes=${size} via=${via} raw_redacted=true`);
       }
       this.requests = this.requests.filter((item: rcp.Session) => item !== session);
       session.close();

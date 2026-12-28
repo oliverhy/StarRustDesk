@@ -11,6 +11,7 @@ import { RemoteSecurityOptions } from './RustDeskNapi'
 import { InsecureConsentScope, insecureReasonForError } from '../model/InsecureConsent'
 import { SavedConnectionEditing } from '../model/SavedConnectionEditing'
 import { RemotePeerPreferences } from './RemotePeerPreferences'
+import { PeerLatency } from './PeerLatency'
 
 interface MappedHardwarePress {
   identity: number
@@ -121,6 +122,10 @@ export class ConnectionService {
   private static manualRetryPending: boolean = false
   private static manualRetryError: string = ''
   private static sessionAuthenticated: boolean = false
+  static latencyMonitorRequested: boolean = false
+  private static latencySequence: number = 0
+  private static latencyGeneration: number = -1
+  private static latencyKey: string = ''
   private static sessionSettings: string = ''
   private static sessionAccountRevision: number = 0
   private static verifiedPasswordHandler?: (password: string) => Promise<void>
@@ -433,6 +438,7 @@ export class ConnectionService {
     ConnectionService.recoveryStopped = false
     ConnectionService.manualRetryError = ''
     ConnectionService.sessionAuthenticated = false
+    ConnectionService.resetLatency()
     ConnectionService.verifiedPasswordHandler = undefined
     ConnectionService.rememberPasswordChoice = false
     ConnectionService.clearSubmittedPeerPassword()
@@ -568,6 +574,7 @@ export class ConnectionService {
 
   static disconnect(): void {
     ConnectionService.cancelRecovery()
+    ConnectionService.resetLatency()
     ConnectionService.manualRetryError = ''
     ConnectionService.sessionAuthenticated = false
     ConnectionService.gameTransportEnabled = false
@@ -1270,6 +1277,35 @@ export class ConnectionService {
     ConnectionService.heldModifierMask = 0
     ConnectionService.reconcileModifierEvents('release')
     ConnectionService.capsLockKeyHeld = false
+  }
+
+  private static resetLatency(): void {
+    ConnectionService.latencyMonitorRequested = false
+    ConnectionService.latencySequence = 0
+    ConnectionService.latencyGeneration = -1
+    ConnectionService.latencyKey = ''
+  }
+
+  // TestDelay.last_delay is the peer's RTT on this session, not the time
+  // spent looking up an ID. Do no work on repeated frames of the same sample.
+  static observeLatency(generation: number, sequence: number, ms: number): void {
+    if (!ConnectionService.sessionAuthenticated || ConnectionService.fileOnly || !ConnectionService.retryPeer ||
+      ms <= 0 || sequence <= 0 || generation < 0 ||
+      (sequence === ConnectionService.latencySequence && generation === ConnectionService.latencyGeneration)) return
+    try {
+      if (!ConnectionService.latencyKey) {
+        if (ConnectionService.sessionSettings !== ConnectionService.authNetworkSnapshot()) return
+        const scope = SavedConnectionEditing.network(ConnectionService.retryRendezvous, RustDeskNapi.getOption('key'))
+        ConnectionService.latencyKey = PeerLatency.key(ConnectionService.retryPeer, scope, ConnectionService.retryRelay)
+      }
+      const route = ConnectionService.getConnectionRoute()
+      if (route !== 1 && route !== 2) return
+      ConnectionService.latencySequence = sequence
+      ConnectionService.latencyGeneration = generation
+      PeerLatency.record(ConnectionService.latencyKey, route, ms)
+    } catch (_e) {
+      // A missing optional measurement must never interrupt frame polling.
+    }
   }
 
   static getConnectionStatus(): ConnectionStatus {

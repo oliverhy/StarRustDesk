@@ -1038,6 +1038,10 @@ struct RemotePage {
 
   aboutToAppear(): void {
     this.remotePageVisible = true;
+    if (ConnectionService.latencyMonitorRequested) {
+      this.showQualityMonitor = true;
+      ConnectionService.latencyMonitorRequested = false;
+    }
     this.clipboardPageHidden = false;
     this.clipboardMonitor.attach(() => { this.pauseClipboardSync(); });
     this.pictureInPicture = new RemotePictureInPicture((phase: RemotePiPPhase) => {
@@ -16081,6 +16085,9 @@ struct RemotePage {
     const delayMs: number = frame.delayMs ?? 0;
     const targetBitrateKb: number = frame.targetBitrateKb ?? 0;
     this.delayMs = delayMs;
+    if (delayMs > 0 && this.connectionStatus === ConnectionStatus.CONNECTED) {
+      ConnectionService.observeLatency(frame.generation ?? -1, frame.delaySampleSeq ?? 0, delayMs);
+    }
     this.delayText = delayMs > 0 ? `${delayMs} ms` : '-';
     this.targetBitrateText = targetBitrateKb > 0 ? `${targetBitrateKb} kb` : '-';
     const requestedFps: number = frame.requestedFps ?? 0;
