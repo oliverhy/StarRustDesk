@@ -2,7 +2,7 @@ import { rcp } from '@kit.RemoteCommunicationKit';
 import { BusinessError } from '@kit.BasicServicesKit';
 import { url, util } from '@kit.ArkTS';
 import { RustDeskNapi } from './RustDeskNapi';
-import { ApiAccountStore, ApiSession } from './ApiAccountStore';
+import { ApiAccountStore, ApiSession, ApiClientIdentity } from './ApiAccountStore';
 import { ApiConnectionPolicy } from './ApiConnectionPolicy';
 
 export interface ApiPeer {
@@ -36,10 +36,19 @@ interface ApiRow {
   guid?: string; name?: string; owner?: string; rule?: number;
   hash?: string; password?: string; info?: SharedBookInfo; same_server?: boolean; note?: string;
 }
-interface ApiReply {
-  code?: string; url?: string; loginOptions?: string[];
+interface AuthFields {
+  code?: string; url?: string;
   error?: string; access_token?: string; type?: string; tfa_type?: string; secret?: string;
-  user?: ApiUser; name?: string; guid?: string; total?: number;
+  user?: ApiUser;
+}
+interface WebFields extends AuthFields {
+  authUrl?: string; auth_url?: string; authorizationUrl?: string; authorization_url?: string;
+  success?: boolean; status?: string | number; message?: string; msg?: string;
+}
+interface WebEnvelope extends WebFields { data?: WebFields; }
+interface WebOptionsEnvelope extends WebFields { data?: string[]; }
+interface ApiReply extends AuthFields {
+  loginOptions?: string[]; name?: string; guid?: string; total?: number;
   data?: string | ApiRow[]; peers?: ApiRow[];
 }
 interface LoginDevice { name: string; os: string; type: string; }
@@ -47,7 +56,6 @@ interface LoginBody {
   username?: string; password?: string; id: string; uuid: string; autoLogin: boolean;
   type: string; deviceInfo: LoginDevice; secret?: string; verificationCode?: string; tfaCode?: string;
 }
-interface ClientIdentity { id: string; uuid: string; }
 interface AccountTransport { token: string; rendezvous: string; key: string; }
 export interface ApiLoginOption { name: string; }
 interface OidcRequest { op: string; id: string; uuid: string; deviceInfo: LoginDevice; apiDomain: string; }
@@ -105,7 +113,7 @@ export class RustDeskApiService {
   private oidcCode: string = '';
   private oidcDeadline: number = 0;
   private oidcOptions: string[] = [];
-  private oidcIdentity: ClientIdentity | undefined = undefined;
+  private clientIdentity?: ApiClientIdentity;
   private oidcPolls: number = 0;
   private static diagnosticSequence: number = 0;
 
@@ -336,6 +344,7 @@ export class RustDeskApiService {
     this.boundRendezvous = ''; this.boundKey = '';
     this.server = normalized;
     this.oidcOptions = [];
+    this.clientIdentity = undefined;
     this.provider = provider;
     this.allowHttp = allowHttp;
     this.token = ''; this.username = ''; this.challenge = ''; this.secret = ''; this.warning = '';
@@ -356,7 +365,8 @@ export class RustDeskApiService {
     }
     this.requests.forEach((session: rcp.Session) => { session.cancel(); });
     this.secret = ''; this.challenge = '';
-    this.oidcCode = ''; this.oidcDeadline = 0; this.oidcIdentity = undefined;
+    this.oidcCode = ''; this.oidcDeadline = 0;
+    if (!this.token) this.clientIdentity = undefined;
   }
 
   async restore(): Promise<boolean> {
@@ -396,7 +406,8 @@ export class RustDeskApiService {
       this.trace('restore_binding_migrated mode=public');
     }
     try {
-      const user = await this.request('/api/currentUser', 'POST', JSON.stringify(this.identity()));
+      this.clientIdentity = this.restoreIdentity(saved);
+      const user = await this.request('/api/currentUser', 'POST', JSON.stringify(this.clientIdentity));
       if (this.epoch !== restoreEpoch || !this.token) throw new ApiFailure('请求已取消');
       if (typeof user.name !== 'string' || user.name.length === 0) throw new ApiFailure('服务器返回的账号信息无效');
       this.username = user.name;
@@ -412,6 +423,7 @@ export class RustDeskApiService {
     } catch (error) {
       if (this.epoch === restoreEpoch) {
         this.token = '';
+        this.clientIdentity = undefined;
         this.clearTransport();
       }
       throw error as Error;
@@ -465,15 +477,69 @@ export class RustDeskApiService {
     }
   }
 
-  private identity(): ClientIdentity {
-    let uuid = RustDeskNapi.getOption('api-client-uuid');
-    if (!uuid) { uuid = util.generateRandomUUID(true); RustDeskNapi.setOption('api-client-uuid', uuid); }
-    let id = RustDeskNapi.getOption('client-id');
-    if (!id) {
-      id = `harmony-${uuid.replace(/-/g, '').slice(0, 16)}`;
-      RustDeskNapi.setOption('client-id', id);
+  private validIdentity(value: ApiClientIdentity): boolean {
+    if (!value || typeof value.id !== 'string' || !/^[1-9]\d{5,9}$/.test(value.id) ||
+      typeof value.uuid !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(value.uuid)) return false;
+    const codec = new util.Base64Helper();
+    const bytes = codec.decodeSync(value.uuid);
+    return bytes.length === 32 && bytes.some((b: number) => b !== 0) && codec.encodeToStringSync(bytes) === value.uuid;
+  }
+
+  private identityFailure(): ApiFailure {
+    this.trace('client_identity_failed raw_redacted=true');
+    return new ApiFailure('登录设备标识不可用，请检查本机存储后重新登录', 0, 'device_identity');
+  }
+
+  private restoreIdentity(saved: ApiSession): ApiClientIdentity {
+    if (saved.clientIdentity !== undefined) {
+      if (!this.validIdentity(saved.clientIdentity)) throw this.identityFailure();
+      this.trace('client_identity source=session format=base64');
+      return { id: saved.clientIdentity.id, uuid: saved.clientIdentity.uuid };
     }
+    // Do not re-bind an old token to a newly generated ID, even after a failed new login.
+    const id = RustDeskNapi.getOption('client-id');
+    const uuid = RustDeskNapi.getOption('api-client-uuid');
+    if (!id || !uuid || id.length > 128 || uuid.length > 128 || /[\x00-\x1f\x7f]/.test(id + uuid)) {
+      throw this.identityFailure();
+    }
+    this.trace('client_identity source=session format=legacy');
     return { id: id, uuid: uuid };
+  }
+
+  private newIdentity(): ApiClientIdentity {
+    let id = RustDeskNapi.getOption('client-id');
+    if (!/^[1-9]\d{5,9}$/.test(id)) {
+      // Same range as the RustDesk mobile auto-ID. Independent of the UUID.
+      const random = util.generateRandomBinaryUUID(false);
+      const n = new DataView(random.buffer, random.byteOffset, random.byteLength).getUint32(0);
+      id = (1000000000 + n % 1000000000).toString();
+    }
+    // Harmony's RFC 4122 generator is available on all target device types.
+    // This install-local tag is not a key or a substitute for authentication.
+    const tag = new Uint8Array(32);
+    tag.set(util.generateRandomBinaryUUID(false));
+    tag.set(util.generateRandomBinaryUUID(false), 16);
+    return { id: id, uuid: new util.Base64Helper().encodeToStringSync(tag) };
+  }
+
+  private beginIdentity(): ApiClientIdentity {
+    // Match the mobile wire format, not a hardware identifier or the PC host's
+    // private identity. Never replace the native client-id used by remote sessions.
+    const option = 'api-client-identity-v2';
+    try {
+      const stored = RustDeskNapi.getOption(option);
+      const value = stored ? JSON.parse(stored) as ApiClientIdentity : this.newIdentity();
+      if (this.validIdentity(value) && (stored || RustDeskNapi.setOption(option, JSON.stringify(value)) === 0)) {
+        this.clientIdentity = { id: value.id, uuid: value.uuid };
+        this.trace('client_identity source=' + (stored ? 'local' : 'generated') + ' id_kind=numeric format=base64');
+        return this.clientIdentity;
+      }
+    } catch (_e) { /* Do not send an unstable identity or expose local storage errors. */ }
+    throw this.identityFailure();
+  }
+
+  private loginDevice(): LoginDevice {
+    return { name: RustDeskNapi.getDeviceName(), os: 'harmonyos', type: 'client' };
   }
 
   async login(username: string, password: string, remember: boolean, authorizeConnections: boolean = false): Promise<boolean> {
@@ -486,12 +552,19 @@ export class RustDeskApiService {
     // Keep an existing remembered session intact until the new login succeeds.
     this.remember = remember;
     this.username = username.trim();
-    const identity = this.identity();
+    const identity = this.beginIdentity();
     const body: LoginBody = {
       username: this.username, password: password, id: identity.id, uuid: identity.uuid,
-      autoLogin: remember, type: 'account', deviceInfo: { name: RustDeskNapi.getDeviceName(), os: 'HarmonyOS', type: 'client' }
+      autoLogin: remember, type: 'account', deviceInfo: this.loginDevice()
     };
-    return this.acceptLogin(await this.request('/api/login', 'POST', JSON.stringify(body), false));
+    return this.submitLogin(body);
+  }
+
+  private async submitLogin(body: LoginBody): Promise<boolean> {
+    const epoch = this.epoch;
+    const reply = await this.request('/api/login', 'POST', JSON.stringify(body), false);
+    if (epoch !== this.epoch) throw new ApiFailure('请求已取消', 0, 'cancelled');
+    return this.acceptLogin(reply);
   }
 
   private checkLoginNetwork(): void {
@@ -507,36 +580,61 @@ export class RustDeskApiService {
     this.trace(`verification_start challenge=${this.challenge === 'email' ? 'email' : this.challenge === 'totp' ? 'totp' : 'none'}`);
     if (!this.secret || !/^\d{6}$/.test(code)) throw new ApiFailure('请输入 6 位验证码');
     this.checkLoginNetwork();
-    const identity = this.identity();
+    const identity = this.clientIdentity;
+    if (!identity) throw this.identityFailure();
     // Upstream sends email_code for both email and TOTP, with tfaCode for TOTP.
     const body: LoginBody = {
       username: this.username, id: identity.id, uuid: identity.uuid, autoLogin: this.remember,
       type: 'email_code', secret: this.secret, verificationCode: code,
-      deviceInfo: { name: RustDeskNapi.getDeviceName(), os: 'HarmonyOS', type: 'client' }
+      deviceInfo: this.loginDevice()
     };
     if (this.challenge !== 'email') body.tfaCode = code;
-    return this.acceptLogin(await this.request('/api/login', 'POST', JSON.stringify(body), false));
+    return this.submitLogin(body);
+  }
+
+  private parseLoginOptions(raw: string): string[] {
+    const invalid = new ApiFailure('网页登录选项格式不兼容，请检查 API 地址和服务器版本', 0, 'invalid_response');
+    let value: string[] | WebOptionsEnvelope;
+    try { value = JSON.parse(raw) as string[] | WebOptionsEnvelope; }
+    catch (_e) { throw invalid; }
+    if (!Array.isArray(value)) {
+      if (this.provider !== 'thirdParty' || !value || typeof value !== 'object') throw invalid;
+      this.checkWebStatus('login_options', value, true);
+      if (!Array.isArray(value.data) || this.hasLoginResult(value) || this.webUrlFields(value).length) throw invalid;
+      value = value.data;
+    }
+    if (value.some((item: string) => typeof item !== 'string')) throw invalid;
+    return value;
   }
 
   async loginOptions(): Promise<ApiLoginOption[]> {
     this.trace('web_options_start');
+    const epoch = this.epoch;
+    const offered: string[] = [];
+    this.oidcOptions = offered;
     const reply = await this.request('/api/login-options', 'GET', undefined, false);
-    const result: ApiLoginOption[] = [];
-    for (const option of reply.loginOptions || []) {
-      if (option.startsWith('oidc/')) result.push({ name: option.substring(5) });
-      if (option.startsWith('common-oidc/')) {
-        try {
-          const values = JSON.parse(option.substring(12)) as ApiLoginOption[];
-          if (Array.isArray(values)) values.forEach((value: ApiLoginOption) => {
-            if (value && typeof value.name === 'string') result.push({ name: value.name });
-          });
-        } catch (_e) { throw new ApiFailure('网页登录选项格式不兼容'); }
+    if (epoch !== this.epoch || offered !== this.oidcOptions) throw new ApiFailure('请求已取消', 0, 'cancelled');
+    const options = reply.loginOptions || [];
+    const common = options.find((item: string) => item.startsWith('common-oidc/'));
+    let names: string[];
+    // Like upstream, a common list supersedes, rather than extends, legacy options.
+    if (common) {
+      try {
+        const values = JSON.parse(common.substring('common-oidc/'.length)) as ApiLoginOption[];
+        if (!Array.isArray(values)) throw new Error();
+        names = values.map((value: ApiLoginOption) => value.name);
+      } catch (_e) { throw new ApiFailure('网页登录选项格式不兼容', 0, 'invalid_response'); }
+    } else {
+      names = options.filter((item: string) => item.startsWith('oidc/')).map((item: string) => item.substring(5));
+    }
+    for (const name of names) {
+      if (typeof name === 'string' && name.trim() && name.length <= 128 &&
+        !/[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(name) && !this.oidcOptions.includes(name)) {
+        this.oidcOptions.push(name);
+        if (this.oidcOptions.length === 30) break;
       }
     }
-    this.oidcOptions = result.map((value: ApiLoginOption) => value.name)
-      .filter((value: string, index: number, values: string[]) => value.length > 0 && value.length <= 128 &&
-        !/[\r\n]/.test(value) && values.indexOf(value) === index).slice(0, 30);
-    this.trace(`web_options_ready count=${this.oidcOptions.length}`);
+    this.trace('web_options_ready count=' + this.oidcOptions.length + ' format=' + (common ? 'common' : 'legacy'));
     return this.oidcOptions.map((name: string) => { return { name: name } as ApiLoginOption; });
   }
 
@@ -545,11 +643,107 @@ export class RustDeskApiService {
     return new ApiFailure(message, 0, 'invalid_response');
   }
 
+  private webFieldKind(value?: string): string {
+    if (value === undefined) return 'absent';
+    if (value === null) return 'null';
+    if (typeof value === 'number') return 'number';
+    if (typeof value !== 'string') return 'other';
+    return value.trim() ? 'string' : 'empty';
+  }
+
+  private webUrlFields(value: WebFields): string[] {
+    const fields: string[] = [];
+    if (value.url !== undefined) fields.push(value.url);
+    if (value.authUrl !== undefined) fields.push(value.authUrl);
+    if (value.auth_url !== undefined) fields.push(value.auth_url);
+    if (value.authorizationUrl !== undefined) fields.push(value.authorizationUrl);
+    if (value.authorization_url !== undefined) fields.push(value.authorization_url);
+    return fields;
+  }
+
+  private webFormatFailure(): ApiFailure {
+    return new ApiFailure('网页登录响应格式不兼容，请核对 API 地址和服务器版本', 0, 'invalid_response');
+  }
+
+  private webSuccessStatus(status?: string | number): boolean {
+    return status === undefined || status === 0 || status === 200 || status === '0' || status === '200' ||
+      status === 'ok' || status === 'success';
+  }
+
+  private webRefusal(operation: string, value: WebFields): ApiFailure {
+    const message = typeof value.error === 'string' ? value.error : typeof value.msg === 'string' ? value.msg :
+      typeof value.message === 'string' ? value.message : '';
+    const error = this.serverFailure(operation, message);
+    if (error.kind !== 'server_rejected') return error;
+    return new ApiFailure('服务器拒绝了网页登录请求，请核对登录方式和 API 配置', 0, 'web_rejected');
+  }
+
+  private checkWebStatus(operation: string, value: WebFields, statusCode: boolean): void {
+    if (value.error !== undefined || (value.success !== undefined && value.success !== true) ||
+      !this.webSuccessStatus(value.status) || (statusCode && !this.webSuccessStatus(value.code))) {
+      throw this.webRefusal(operation, value);
+    }
+  }
+
+  private hasLoginResult(value: WebFields): boolean {
+    return value.type !== undefined || value.access_token !== undefined || value.secret !== undefined ||
+      value.tfa_type !== undefined;
+  }
+
+  private webResponse(operation: string, root: WebEnvelope, sampled: boolean): ApiReply {
+    const start = operation === 'web_start';
+    const wrapped = root.data !== undefined && root.data !== null;
+    const nested = wrapped && typeof root.data === 'object' && !Array.isArray(root.data);
+    const payload: WebFields = nested && root.data ? root.data : root;
+    const urls = this.webUrlFields(payload);
+    const message = payload.msg !== undefined || payload.message !== undefined ||
+      root.msg !== undefined || root.message !== undefined;
+    if (sampled) {
+      this.trace('web_response op=' + operation + ' shape=' + (nested ? 'data' : wrapped ? 'other' : 'flat') +
+        ' code_kind=' + this.webFieldKind(payload.code) + ' url_kind=' + this.webFieldKind(urls[0]) +
+        ' url_field=' + (urls.length > 1 ? 'multiple' : payload.url !== undefined ? 'standard' :
+          urls.length > 0 ? 'alternate' : 'none') + ' has_message=' + message +
+        ' has_error=' + (root.error !== undefined || payload.error !== undefined) + ' raw_redacted=true');
+    }
+    // Never combine a polling code from one level with a URL or token from another.
+    if (wrapped) {
+      this.checkWebStatus(operation, root, true);
+      if (this.provider !== 'thirdParty' || !nested || this.webUrlFields(root).length || this.hasLoginResult(root)) {
+        throw this.webFormatFailure();
+      }
+    }
+    if (!start && typeof payload.error === 'string' && payload.error.includes('No authed oidc is found') &&
+      !this.hasLoginResult(payload) && !urls.length) return {};
+    this.checkWebStatus(operation, payload, !start);
+    if (start) {
+      if (urls.length > 1 || (urls.length && payload.url === undefined && this.provider !== 'thirdParty') ||
+        this.hasLoginResult(payload)) throw this.webFormatFailure();
+      // Some gateways use a numeric business status in "code" alongside a
+      // message, not the opaque string required by auth-query.
+      if ((payload.msg !== undefined || payload.message !== undefined) &&
+        (typeof payload.code === 'number' || (typeof payload.code === 'string' && /^[+-]?\d{1,6}$/.test(payload.code)))) {
+        if (!this.webSuccessStatus(payload.code)) throw this.webRefusal(operation, payload);
+        throw this.webFormatFailure();
+      }
+      if (!urls.length && (message || typeof payload.code === 'number')) throw this.webRefusal(operation, payload);
+      return { code: payload.code, url: urls[0] };
+    }
+    // The official AuthBody can contain unused 2FA fields. Extra wrappers,
+    // however, must not present conflicting challenge and credential results.
+    if (urls.length || (!payload.type && this.hasLoginResult(payload)) ||
+      (wrapped && payload.type === 'access_token' && payload.secret)) throw this.webFormatFailure();
+    if (!payload.type && (payload.msg !== undefined || payload.message !== undefined)) {
+      throw this.webRefusal(operation, payload);
+    }
+    return { type: payload.type, access_token: payload.access_token, user: payload.user, secret: payload.secret,
+      tfa_type: payload.tfa_type };
+  }
+
   private webLoginAddress(value: string | undefined): string {
     const invalid = '服务器返回的网页登录地址格式无效，请检查第三方登录配置';
     const unsafe = '网页登录仅允许安全 HTTPS 地址，请检查服务器的第三方登录配置';
     if (value === undefined || value === null || (typeof value === 'string' && !value.trim())) {
-      throw this.webStartFailure('missing_url', '服务器未提供网页登录地址，请检查第三方登录配置');
+      throw this.webStartFailure('missing_url', '服务器未提供网页登录地址，请稍后重试或联系管理员检查 API 兼容性');
     }
     // With the Unicode flag a valid surrogate pair counts as one scalar. Reject
     // lone halves rather than silently replacing characters in a signed URL.
@@ -598,9 +792,9 @@ export class RustDeskApiService {
     this.clearTransport();
     this.bindTransport(authorizeConnections);
     this.remember = remember;
-    const identity = this.identity();
-    const body: OidcRequest = { op: op, id: identity.id, uuid: identity.uuid, apiDomain: this.server,
-      deviceInfo: { name: RustDeskNapi.getDeviceName(), os: 'HarmonyOS', type: 'client' } };
+    const identity = this.beginIdentity();
+    const body: OidcRequest = { op: op, id: identity.id, uuid: identity.uuid, deviceInfo: this.loginDevice(),
+      apiDomain: this.server };
     const epoch = this.epoch;
     const reply = await this.request('/api/oidc/auth', 'POST', JSON.stringify(body), false);
     if (epoch !== this.epoch) throw new ApiFailure('请求已取消', 0, 'cancelled');
@@ -610,28 +804,39 @@ export class RustDeskApiService {
       throw this.webStartFailure('invalid_code', '服务器未提供有效的网页登录确认码，请检查第三方登录配置');
     }
     const address = this.webLoginAddress(reply.url);
-    this.oidcCode = reply.code; this.oidcIdentity = identity; this.oidcDeadline = Date.now() + 180000;
+    this.oidcCode = reply.code; this.oidcDeadline = Date.now() + 180000;
     this.oidcPolls = 0;
     return address;
   }
 
-  async pollWebLogin(): Promise<boolean> {
-    if (!this.oidcCode || !this.oidcIdentity) throw new ApiFailure('网页登录已取消，请重新开始');
+  private checkWebAttempt(): void {
+    if (!this.oidcCode) throw new ApiFailure('网页登录已取消，请重新开始');
     this.checkLoginNetwork();
     if (Date.now() >= this.oidcDeadline) {
       this.trace(`web_timeout polls=${this.oidcPolls}`);
       this.cancel(); throw new ApiFailure('网页登录已超时，请重试');
     }
+  }
+
+  async pollWebLogin(): Promise<boolean> {
+    this.checkWebAttempt();
+    const identity = this.clientIdentity;
+    if (!identity) throw this.identityFailure();
+    const epoch = this.epoch;
     this.oidcPolls++;
     const path = `/api/oidc/auth-query?code=${encodeURIComponent(this.oidcCode)}` +
-      `&id=${encodeURIComponent(this.oidcIdentity.id)}&uuid=${encodeURIComponent(this.oidcIdentity.uuid)}`;
+      `&id=${encodeURIComponent(identity.id)}&uuid=${encodeURIComponent(identity.uuid)}`;
     const reply = await this.request(path, 'GET', undefined, false);
+    if (epoch !== this.epoch) throw new ApiFailure('请求已取消', 0, 'cancelled');
+    this.checkWebAttempt();
     if (!reply.type) {
       if (this.oidcPolls === 1 || this.oidcPolls % 15 === 0) this.trace(`web_pending polls=${this.oidcPolls}`);
       return false;
     }
+    // Consume a final result once. A 2FA continuation still uses the very same identity.
+    this.oidcCode = ''; this.oidcDeadline = 0;
     const accepted = await this.acceptLogin(reply);
-    if (accepted) { this.trace(`web_complete polls=${this.oidcPolls}`); this.oidcCode = ''; this.oidcIdentity = undefined; }
+    if (accepted) this.trace(`web_complete polls=${this.oidcPolls}`);
     return accepted;
   }
 
@@ -723,7 +928,7 @@ export class RustDeskApiService {
     if (this.remember) {
       const saved: ApiSession = { server: this.server, provider: this.provider, token: this.token,
         username: this.username, allowHttp: this.allowHttp, boundRendezvous: this.boundRendezvous, boundKey: this.boundKey,
-        connectionChoiceVersion: 1 };
+        connectionChoiceVersion: 1, clientIdentity: this.clientIdentity };
       try { await ApiAccountStore.save(saved); this.trace('credential_save_complete'); }
       catch (_e) { this.trace('credential_save_failed raw_redacted=true'); this.warning = '已登录，但安全存储失败；退出应用后需要重新登录'; }
     } else {
@@ -741,10 +946,12 @@ export class RustDeskApiService {
 
   async logout(): Promise<void> {
     this.trace('logout_start');
-    try { if (this.token) await this.request('/api/logout', 'POST', JSON.stringify(this.identity())); }
+    try {
+      if (this.token && this.clientIdentity) await this.request('/api/logout', 'POST', JSON.stringify(this.clientIdentity));
+    }
     catch (_e) { this.warning = '本机已退出；服务器注销未确认，可在服务端撤销会话'; }
     finally {
-      this.cancel(); this.token = ''; this.username = ''; this.remember = false;
+      this.cancel(); this.token = ''; this.clientIdentity = undefined; this.username = ''; this.remember = false;
       AppStorage.setOrCreate('showProConnectionNotice', false);
       this.clearTransport();
       await ApiAccountStore.clear();
@@ -1192,24 +1399,22 @@ export class RustDeskApiService {
       if (!raw.trim() || raw.trim() === 'null') { outcome = 'empty'; return {}; }
       phase = 'response_format';
       if (path === '/api/login-options') {
-        let options: string[];
-        try { options = JSON.parse(raw) as string[]; }
-        catch (_e) { throw new ApiFailure('网页登录选项格式不兼容，请检查 API 地址和服务器版本', 0, 'invalid_response'); }
-        if (!Array.isArray(options) || options.some((item: string) => typeof item !== 'string')) {
-          throw new ApiFailure('网页登录选项格式不兼容，请检查 API 地址和服务器版本', 0, 'invalid_response');
-        }
+        const options = this.parseLoginOptions(raw);
         outcome = 'ok'; return { loginOptions: options };
       }
-      let reply: ApiReply;
-      try { reply = JSON.parse(raw) as ApiReply; }
+      let reply: ApiReply | WebEnvelope;
+      try { reply = JSON.parse(raw) as ApiReply | WebEnvelope; }
       catch (_e) { throw new ApiFailure('服务器没有返回 JSON，请检查 API 地址是否指向网页', 0, 'invalid_response'); }
       if (!reply || typeof reply !== 'object' || Array.isArray(reply)) throw new ApiFailure('API 响应格式不兼容', 0, 'invalid_response');
-      if (path.startsWith('/api/oidc/auth-query?') && typeof reply.error === 'string' &&
-        reply.error.includes('No authed oidc is found')) { outcome = 'pending'; return {}; }
       phase = 'server_result';
+      if (operation === 'web_start' || operation === 'web_poll') {
+        const web = this.webResponse(operation, reply as WebEnvelope, sampled);
+        outcome = operation === 'web_start' ? 'received' : web.type ? 'received' : 'pending';
+        return web;
+      }
       if (reply.error !== undefined) throw this.serverFailure(operation, typeof reply.error === 'string' ? reply.error : '');
       outcome = 'ok';
-      return reply;
+      return reply as ApiReply;
     } catch (error) {
       if (authenticated && epoch === this.epoch && status !== 404) this.invalidateBookCredentials();
       if (error !== null && error !== undefined) {

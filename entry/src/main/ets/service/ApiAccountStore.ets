@@ -2,6 +2,7 @@ import { asset } from '@kit.AssetStoreKit';
 import { util } from '@kit.ArkTS';
 import { RustDeskNapi } from './RustDeskNapi';
 
+export interface ApiClientIdentity { id: string; uuid: string; }
 export interface ApiSession {
   server: string;
   provider: string;
@@ -11,6 +12,8 @@ export interface ApiSession {
   boundRendezvous?: string;
   boundKey?: string;
   connectionChoiceVersion?: number;
+  // Bound to this token in the device-only vault. Absent in pre-migration sessions.
+  clientIdentity?: ApiClientIdentity;
 }
 interface SessionManifest { parts: number; }
 

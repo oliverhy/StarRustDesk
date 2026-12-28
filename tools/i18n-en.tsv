@@ -952,7 +952,10 @@ API 登录与地址簿	API login and address book
 正在打开安全登录网页…	Opening secure login page…
 正在向服务器请求登录地址…	Requesting a sign-in URL from the server…
 无法打开登录网页，请检查系统默认浏览器后重试	Could not open the sign-in page. Check the default browser and try again.
-服务器未提供网页登录地址，请检查第三方登录配置	No sign-in URL was provided. Check the server’s third-party sign-in settings.
+服务器未提供网页登录地址，请稍后重试或联系管理员检查 API 兼容性	No web sign-in URL was returned. Try again later or ask the administrator to check API compatibility.
+登录设备标识不可用，请检查本机存储后重新登录	The sign-in device ID is unavailable. Check local storage and sign in again.
+网页登录响应格式不兼容，请核对 API 地址和服务器版本	Incompatible web sign-in response. Check the API address and server version.
+服务器拒绝了网页登录请求，请核对登录方式和 API 配置	The server rejected web sign-in. Check the sign-in method and API settings.
 服务器返回的网页登录地址格式无效，请检查第三方登录配置	The server returned an invalid sign-in URL. Check the third-party sign-in settings.
 网页登录仅允许安全 HTTPS 地址，请检查服务器的第三方登录配置	Web sign-in requires a secure HTTPS URL. Check the server’s third-party sign-in settings.
 服务器未提供有效的网页登录确认码，请检查第三方登录配置	The server did not provide a valid sign-in confirmation code. Check the third-party sign-in settings.
@@ -2050,6 +2053,10 @@ ID / 中继服务器	ID / relay server
 打开工作台	Show workspace
 更多控制	More controls
 控制与画面	Controls and view
+2.1.4（2001004）· 第三方账号登录	2.1.4 (2001004) · Third-party sign-in
+修复在部分第三方服务器上使用 GitHub 登录时无法打开授权页面的问题。	Fixed an issue that prevented the GitHub authorization page from opening on some third-party servers.
+优化登录时的设备识别，兼容更多服务器返回的授权信息。	Improved device identification during sign-in and support for more authorization response formats.
+细化登录失败提示，补充脱敏诊断日志，方便排查问题。	Added clearer sign-in errors and redacted diagnostic logs for troubleshooting.
 2.1.3（2001003）· 远程输入与触控板	2.1.3 (2001003) · Remote input and touchpads
 优化多行文字粘贴，保留换行和空行。粘贴中断时暂存原文，方便核对。	Multiline paste keeps line breaks and blank lines. If interrupted, the original text is kept for review.
 改善华为触控板双指滚动，轻滑更灵敏，减少滚动过快或重复滚动。	Improved two-finger scrolling on Huawei touchpads. Short swipes respond more readily with fewer jumps and duplicate scrolls.

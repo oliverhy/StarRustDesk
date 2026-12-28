@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.3'
-export const RELEASE_NOTES_BUILD: string = '2001003'
+export const RELEASE_NOTES_VERSION: string = '2.1.4'
+export const RELEASE_NOTES_BUILD: string = '2001004'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,11 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.4（2001004）· 第三方账号登录', [
+            '修复在部分第三方服务器上使用 GitHub 登录时无法打开授权页面的问题。',
+            '优化登录时的设备识别，兼容更多服务器返回的授权信息。',
+            '细化登录失败提示，补充脱敏诊断日志，方便排查问题。'
+          ])
           this.buildSection('2.1.3（2001003）· 远程输入与触控板', [
             '优化多行文字粘贴，保留换行和空行。粘贴中断时暂存原文，方便核对。',
             '改善华为触控板双指滚动，轻滑更灵敏，减少滚动过快或重复滚动。',

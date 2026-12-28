@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.4
+
+修复部分第三方服务器的 GitHub 登录跳转问题，优化登录设备识别和错误提示。详见 [2.1.4 更新说明](docs/releases/2.1.4-2001004.md)。
+
 ## 2.1.3
 
 优化多行粘贴、华为触控板双指滚动和触控模式视频双击，新增适用于 VirtualBox 等虚拟机的「模拟实体键盘」输入选项。详见 [2.1.3 更新说明](docs/releases/2.1.3-2001003.md)。

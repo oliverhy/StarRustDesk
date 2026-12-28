@@ -1,4 +1,5 @@
 const fs = require('node:fs');
+const crypto = require('node:crypto');
 const vm = require('node:vm');
 const path = require('node:path');
 const assert = require('node:assert/strict');
@@ -49,7 +50,16 @@ function load(file, extra = {}) {
     exports: {}, Uint8Array, ArrayBuffer, AppStorage: storageState,
     setTimeout: (fn, ms) => setTimeout(fn, ms).unref(), clearTimeout,
     require: name => {
-      if (name === '@kit.ArkTS') return { url: { URL }, util: { generateRandomUUID: () => `uuid-${++sequence}`, TextEncoder: class { static create() { return new this(); } encodeInto(text) { return new TextEncoder().encode(text); } }, TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) } } };
+      if (name === '@kit.ArkTS') return { url: { URL }, util: {
+        generateRandomUUID: () => `uuid-${++sequence}`,
+        generateRandomBinaryUUID: () => Buffer.from(crypto.randomUUID().replaceAll('-', ''), 'hex'),
+        Base64Helper: class {
+          decodeSync(value) { return Buffer.from(value, 'base64'); }
+          encodeToStringSync(value) { return Buffer.from(value).toString('base64'); }
+        },
+        TextEncoder: class { static create() { return new this(); } encodeInto(text) { return new TextEncoder().encode(text); } },
+        TextDecoder: { create: () => ({ decodeToString: bytes => new TextDecoder().decode(bytes) }) }
+      } };
       if (name === '@kit.RemoteCommunicationKit') return { rcp };
       if (name === './RustDeskNapi') return { RustDeskNapi: native };
       if (name === './ApiAccountStore') return { ApiAccountStore: vault };
@@ -69,6 +79,245 @@ async function login(api, provider = 'official') {
   api.configure('https://example.test/api/', provider, false);
   respond({ type: 'access_token', access_token: 'private-token', user: { name: 'alice' } }, '/api/login');
   assert.equal(await api.login('alice', 'private-password', true), true);
+}
+async function checkDeviceIdentity() {
+  options.clear();
+  options.set('diagnostic-log-enabled', '1');
+  const initialLog = diagnostics.length;
+  const origin = 'https://oidc-private.test/prefix';
+  const oldId = 'harmony-device-private', oldUuid = 'legacy-uuid-private';
+  options.set('client-id', oldId);
+  options.set('api-client-uuid', oldUuid);
+  options.set('api-server', origin);
+  stored = { server: origin, provider: 'thirdParty', token: 'private-old-token', username: 'prior', allowHttp: false };
+  const key = 'api-client-identity-v2';
+  const api = new Api();
+  api.configure(origin, 'thirdParty', false);
+  respond(['oidc/old', 'common-oidc/[{"name":"GitHub"},{"name":"GitHub"}]', 'common-oidc/[{"name":"ignored"}]']);
+  assert.deepEqual(Array.from(await api.loginOptions(), v => v.name), ['GitHub']);
+  await assert.rejects(api.startWebLogin('old', true, false), /刷新/);
+  await assert.rejects(api.startWebLogin('github', true, false), /刷新/);
+  respond({ code: 'denied-private', url: '' });
+  await assert.rejects(api.startWebLogin('GitHub', true, false), /未提供网页登录地址/);
+  assert.equal(stored.token, 'private-old-token');
+  const first = JSON.parse(calls.at(-1).content);
+  const { id, uuid } = first;
+  assert.match(id, /^1\d{9}$/);
+  assert.equal(Buffer.from(uuid, 'base64').length, 32);
+  assert.equal(Buffer.from(uuid, 'base64').toString('base64'), uuid);
+  assert.deepEqual(first, { op: 'GitHub', id, uuid, apiDomain: origin,
+    deviceInfo: { name: 'test device', os: 'harmonyos', type: 'client' } });
+  assert.equal(calls.at(-1).headers['Content-Type'], 'application/json');
+  assert.equal(calls.at(-1).headers.Authorization, undefined);
+  assert.equal(options.get('client-id'), oldId);
+  assert.equal(options.get('api-client-uuid'), oldUuid);
+  const restored = new Api();
+  respond({ name: 'prior' }, '/api/currentUser'); assert(await restored.restore());
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id: oldId, uuid: oldUuid });
+  options.delete('api-client-uuid');
+  const count = calls.length;
+  await assert.rejects(new Api().restore(), e => e.kind === 'device_identity');
+  assert.equal(calls.length, count, 'never try the new identity on an old account token');
+  respond({}, '/api/logout'); await restored.logout();
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id: oldId, uuid: oldUuid });
+  options.set('api-client-uuid', oldUuid);
+  assert.equal(transportContext, '');
+  const record = options.get(key);
+  respond({ code: 'private+/=?', url: '/auth' });
+  assert.equal(await api.startWebLogin('GitHub', true, false), 'https://oidc-private.test/auth');
+  assert.deepEqual(JSON.parse(calls.at(-1).content), first);
+  options.delete(key);
+  respond({ type: 'tfa_check', secret: 'private-2fa', user: { name: 'private-user' } });
+  assert(!await api.pollWebLogin());
+  assert.deepEqual(Object.fromEntries(new URL(calls.at(-1).url).searchParams), { code: 'private+/=?', id, uuid });
+  assert.equal(calls.at(-1).headers.Authorization, undefined);
+  await assert.rejects(api.pollWebLogin(), /取消/);
+  respond({ type: 'access_token', access_token: 'private-web-token' });
+  assert(await api.verify('681309'));
+  const verification = JSON.parse(calls.at(-1).content);
+  assert.equal(verification.uuid, uuid); assert.equal(verification.id, id);
+  assert.equal(transportContext, '', 'address-book-only must remain unbound');
+  const again = new Api();
+  respond({ name: 'private-user' }, '/api/currentUser'); assert(await again.restore());
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id, uuid });
+  respond({}, '/api/logout'); await again.logout();
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id, uuid });
+  options.set(key, record);
+  respond({ type: 'access_token', access_token: 'private-password-token' });
+  await again.login('private-user', 'private-pw', false);
+  const login = JSON.parse(calls.at(-1).content);
+  assert.equal(login.id, id); assert.equal(login.uuid, uuid);
+  options.delete(key);
+  const setOption = native.setOption;
+  try {
+    native.setOption = (name, value) => name === key ? -1 : setOption(name, value);
+    const before = calls.length;
+    await assert.rejects(again.login('private-user', 'private-pw', false), e => e.kind === 'device_identity');
+    assert.equal(calls.length, before, 'do not send a password with an ephemeral identity');
+  } finally { native.setOption = setOption; }
+  options.set('client-id', '1493830142');
+  respond({ type: 'access_token', access_token: 'private-password-token' });
+  await again.login('private-user', 'private-pw', false);
+  assert.equal(JSON.parse(calls.at(-1).content).id, '1493830142');
+  assert.equal(options.get('client-id'), '1493830142');
+  assert.equal(options.get('api-client-uuid'), oldUuid);
+  const log = diagnostics.slice(initialLog).map(e => e.message).join('\n');
+  for (const value of [id, uuid, 'private', '681309', 'GitHub', 'test device', '1493830142']) assert(!log.includes(value));
+  console.log('PASS stable RustDesk mobile identity, exact op, original saved credentials and web-to-2FA continuity');
+}
+async function checkWebQueryEncoding() {
+  const api = new Api();
+  const identity = { id: '1700000013', uuid: Buffer.alloc(32, 0xfb).toString('base64') };
+  options.set('api-client-identity-v2', JSON.stringify(identity));
+  api.configure('https://private.test', 'thirdParty', false);
+  respond(['oidc/github']); await api.loginOptions();
+  respond({ code: 'private-code', url: '/login' });
+  await api.startWebLogin('github', false, false);
+  respond({}); await api.pollWebLogin();
+  const query = new URL(calls.at(-1).url);
+  assert.equal(query.searchParams.get('uuid'), identity.uuid);
+  assert(query.search.includes('%2B') && query.search.includes('%2F') && query.search.includes('%3D'));
+  assert(!diagnostics.some(d => d.message.includes(identity.uuid) || d.message.includes(identity.id)));
+  api.cancel();
+}
+async function checkWebHandoff() {
+  // Exercise the actual button -> account service -> Want -> poll sequence
+  // together. Only RCP, the system browser, storage and the next screen are mocked.
+  const src = read('entry/src/main/ets/widget/ApiAccountDialog.ets');
+  const methods = (a, b) => {
+    const start = src.indexOf('  ' + a), end = src.indexOf('  ' + b, start);
+    assert(start >= 0 && end > start);
+    return src.slice(start, end);
+  };
+  const dialogCode = 'class WebDialog {' + methods('stopWebLogin():', 'isOfficialPublic():') +
+    methods('async loadLoginOptions(', 'async initialize(') + '} globalThis.Dialog = WebDialog;';
+  const timers = [], opened = [], errors = [];
+  const ctx = { ApiFailure: exported.ApiFailure, clearTimeout: () => {},
+    setTimeout: fn => { timers.push(fn); return timers.length; } };
+  vm.runInNewContext(ts.transpileModule(dialogCode, { compilerOptions: { target: ts.ScriptTarget.ES2020 } }).outputText, ctx);
+  const dialog = new ctx.Dialog();
+  const api = new Api();
+  const origin = 'https://private-gateway.test/tenant';
+  Object.assign(dialog, { api, alive: true, busy: false, loggedIn: false, webAttempt: 0,
+    remember: false, server: origin, provider: 'thirdParty', allowHttp: false, webTimer: -1,
+    authorizationForLogin: () => false, showError: e => errors.push(e),
+    refreshBooks: async () => {}, isOfficialPublic: () => false,
+    getUIContext: () => ({ getHostContext: () => ({ startAbility: async want => { opened.push(want); } }) }) });
+  respond(['oidc/github']);
+  await dialog.loadLoginOptions();
+  const op = dialog.loginOptions[0].name;
+  respond({ code: '401', msg: 'private-rejection' });
+  await dialog.webLogin(op);
+  assert.equal(errors[0].kind, 'web_rejected');
+  assert(!errors[0].message.includes('private')); assert.equal(opened.length, 0); assert.equal(timers.length, 0);
+  respond({ code: 200, data: { code: 'private-confirmation', auth_url: 'login/github?state=private%2F%3D' } });
+  respond({ error: 'No authed oidc is found' });
+  await Promise.all([dialog.webLogin(op), dialog.webLogin(op)]);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(errors.length, 1); assert.equal(opened.length, 1); assert.equal(timers.length, 1);
+  assert.equal(opened[0].action, 'ohos.want.action.viewData');
+  assert.equal(opened[0].uri, origin + '/login/github?state=private%2F%3D');
+  respond({ code: 0, data: { type: 'access_token', access_token: 'private-token', user: { name: 'test-user' } } });
+  timers.shift()(); await new Promise(resolve => setImmediate(resolve));
+  assert(dialog.loggedIn && !dialog.busy && !dialog.webWaiting && api.isLoggedIn());
+  assert.equal(dialog.username, 'test-user'); assert.equal(transportContext, '');
+  assert.equal(opened.length, 1); assert.equal(timers.length, 0);
+  console.log('PASS dialog + account handoff: rejection, retry, single browser Want and successful polling');
+}
+async function checkWebEnvelopes() {
+  const initial = diagnostics.length;
+  const api = new Api();
+  const server = 'https://private-server.test/area';
+  const url = '/github?state=private%2B%2F%3D';
+  const code = 'private-confirmation';
+  const ok = { code, url };
+  api.configure(server, 'thirdParty', false);
+  respond({ code: 0, data: ['oidc/github', 'oidc/github'] });
+  assert.equal((await api.loginOptions()).length, 1);
+  respond({ success: false, data: ['oidc/github'] });
+  await assert.rejects(api.loginOptions(), e => e.kind === 'web_rejected');
+  await assert.rejects(api.startWebLogin('github', false, false), /刷新/);
+  let release;
+  pending.push({ body: ['oidc/private-stale'], check: () => new Promise(resolve => { release = resolve; }) });
+  const late = api.loginOptions();
+  respond(['oidc/github']); await api.loginOptions();
+  release(); await assert.rejects(late, /取消/);
+  await assert.rejects(api.startWebLogin('private-stale', false, false), /刷新/);
+  const start = async body => {
+    respond(body, '/api/oidc/auth');
+    return api.startWebLogin('github', false, false);
+  };
+  const reject = async (body, kind) => {
+    await assert.rejects(start(body), e => e.kind === kind && !e.retryable && !e.message.includes('private'));
+    await assert.rejects(api.pollWebLogin(), /取消/);
+    assert(!api.isLoggedIn()); assert.equal(transportContext, '');
+  };
+  // Same HTTP status and byte count as the report, intentionally different meanings.
+  for (const [body, kind] of [
+    [{ code: 'abcdefghij', url: '' }, 'invalid_response'],
+    [{ code: 'aaaaaaaaaaaaaaaaaaa' }, 'invalid_response'],
+    [{ code: '401', msg: 'invalid' }, 'web_rejected']
+  ]) {
+    assert.equal(Buffer.byteLength(JSON.stringify(body)), 30);
+    await reject(body, kind);
+  }
+  const short = { code: 'abcdefgh', url: '/p' };
+  assert.equal(Buffer.byteLength(JSON.stringify(short)), 30);
+  assert.equal(await start(short), 'https://private-server.test/p');
+  assert.equal(await start({ code: 200, msg: 'ok', data: { code: '432151', url: '/p' } }),
+    'https://private-server.test/p', 'outer status does not change the meaning of an inner code');
+  await reject({ code: '401', msg: 'private-denial', url }, 'web_rejected');
+  await reject({ code: 403, message: 'private-denial', url }, 'web_rejected');
+  await reject({ code: '200', message: 'ok', url }, 'invalid_response');
+  for (const body of [{ code: 0, data: ok }, { code: '200', data: ok }, { data: ok }, { success: true, data: ok },
+    { code, auth_url: url }, { code, authUrl: url }, { code, authorization_url: url }, { code, authorizationUrl: url }]) {
+    assert.equal(await start(body), 'https://private-server.test' + url);
+    respond({ code: 0, data: { error: 'No authed oidc is found' } });
+    assert(!await api.pollWebLogin());
+    assert.equal(new URL(calls.at(-1).url).searchParams.get('code'), code);
+    assert.equal(calls.at(-1).headers.Authorization, undefined);
+  }
+  for (const body of [{ success: false, data: ok }, { status: 403, ...ok }, { code: 401, data: ok },
+    { code: '401', msg: 'private-do-not-show' }, { error: 'private-error', data: ok }, { data: { ...ok, success: false } }]) {
+    await reject(body, 'web_rejected');
+  }
+  for (const body of [{ code, url: '', authUrl: url }, { code, url, auth_url: url }, { data: { code }, url },
+    { code, redirect_uri: url }, { code, auth_url: '//private-host.test' }, { code, authorizationUrl: 'javascript:private' },
+    { data: { code, url: 'http://private.test' } }, { url, data: ok }, { code: 200, data: [] },
+    { data: { ...ok, access_token: 'private-invalid' } }, { code: 0, data: { url } }]) {
+    await reject(body, 'invalid_response');
+  }
+  assert.equal(await start({ code: 0, data: ok }), 'https://private-server.test' + url);
+  const token = { type: 'access_token', access_token: 'private-web-token', user: { name: 'private-user' } };
+  respond({ code: 0, data: token });
+  assert(await api.pollWebLogin()); assert.equal(api.username, 'private-user');
+  assert.equal(transportContext, '');
+  respond({}, '/api/logout'); await api.logout();
+  for (const response of [{ code: 401, data: token }, { data: { access_token: 'private' } },
+    { code: 200, data: { ...token, secret: 'private-2fa' } },
+    { success: false, data: token }, { ...token, data: token }, { error: 'private', ...token }]) {
+    await start(ok); respond(response);
+    await assert.rejects(api.pollWebLogin(), e => !e.retryable && !e.message.includes('private'));
+    assert(!api.isLoggedIn()); assert.equal(transportContext, '');
+  }
+  await start(ok);
+  pending.push({ body: token, check: () => { api.oidcDeadline = 0; } });
+  await assert.rejects(api.pollWebLogin(), /超时/);
+  assert(!api.isLoggedIn());
+  api.configure(server, 'official', false);
+  respond({ code: 0, data: ['oidc/github'] });
+  await assert.rejects(api.loginOptions(), /不兼容/);
+  respond(['oidc/github']); await api.loginOptions();
+  await reject({ data: ok }, 'invalid_response');
+  await reject({ code, auth_url: url }, 'invalid_response');
+  respond(['oidc/github', 'common-oidc/not-json']);
+  await assert.rejects(api.loginOptions(), /不兼容/);
+  await assert.rejects(api.startWebLogin('github', false, false), /刷新/);
+  const log = diagnostics.slice(initial).map(e => e.message).join('\n');
+  for (const tag of ['shape=flat', 'shape=data', 'url_kind=absent', 'url_kind=empty', 'url_field=alternate',
+    'url_field=multiple', 'has_message=true', 'failure_kind=web_rejected']) assert(log.includes(tag), tag);
+  assert(!/github|private|https?:|abcdefgh|invalid\b|aaaaaaaaaaa|state=|redirect_uri/i.test(log));
+  console.log('PASS 30-byte replies, scoped third-party formats, reject mixed/error responses, late results and privacy');
 }
 async function checkAuthorizationUrls() {
   const start = diagnostics.length;
@@ -355,6 +604,8 @@ async function checkAuthorizationUrls() {
   assert.equal(transportContext, '');
   respond({ name: 'alice' }); await networkFailure.prepareConnection();
   assert.equal(JSON.parse(transportContext).token, 'official-token');
+  options.set('client-id', 'harmony-legacy-device');
+  options.set('api-client-uuid', 'legacy-device-uuid');
   stored = { server: 'https://book.test', provider: 'official', token: 'book-token', username: 'alice',
     allowHttp: false, boundRendezvous: '', boundKey: '' };
   options.set('api-server', 'https://book.test'); respond({}, undefined, 503);
@@ -371,7 +622,7 @@ async function checkAuthorizationUrls() {
   await assert.rejects(expired.prepareConnection(), /恢复/); assert.equal(stored, undefined);
   await checkAuthorizationUrls();
   const web = new Api(); web.configure(Api.PUBLIC_API, 'official', false);
-  respond(['oidc/github', 'common-oidc/[{"name":"company"}]', 'oidc/github']);
+  respond(['oidc/obsolete', 'common-oidc/[{"name":"company"},{"name":"github"}]', 'oidc/github']);
   const webOptions = await web.loginOptions(); assert.equal(webOptions.length, 2);
   await assert.rejects(web.startWebLogin('unlisted', false, false), /刷新/);
   respond({ code: 'one-time-secret', url: 'https://identity.example.test/auth' }, '/api/oidc/auth');
@@ -469,12 +720,21 @@ async function checkAuthorizationUrls() {
   const longSession = { server: 'https://pro.test', username: '中文账号', provider: 'official', token: 'long-token'.repeat(800), allowHttp: false };
   await Store.save(longSession); assert.equal((await Store.load()).token, longSession.token);
   assert(assets.size > 2);
+  const deviceBound = { ...longSession, clientIdentity: { id: '1700000013', uuid: Buffer.alloc(32, 0xfb).toString('base64') } };
+  await Store.save(deviceBound);
+  const loaded = await Store.load();
+  assert.equal(loaded.clientIdentity.id, deviceBound.clientIdentity.id);
+  assert.equal(loaded.clientIdentity.uuid, deviceBound.clientIdentity.uuid);
+  assert.equal(loaded.token, longSession.token);
+  for (const entry of assets.values()) assert.equal(entry.get(asset.Tag.SYNC_TYPE), asset.SyncType.NEVER);
   removalFails = true; await Store.clear(); assert.equal(await Store.load(), undefined);
   removalFails = false;
   const saving = Store.save(longSession); const clearing = Store.clear();
   await Promise.all([saving, clearing]); assert.equal(await Store.load(), undefined);
 
   options.clear();
+  options.set('client-id', 'harmony-legacy-device');
+  options.set('api-client-uuid', 'legacy-device-uuid');
   const server = 'https://same.test:21114';
   const idServer = 'same.test:21116';
   const key = Buffer.alloc(32, 7).toString('base64');
@@ -656,6 +916,11 @@ async function checkAuthorizationUrls() {
     assert.equal(pending.length, 0);
     console.log('PASS real login and connection gates, password priority, personal-only cache and protected empty challenge');
   }
+  assert.equal(pending.length, 0);
+  await checkDeviceIdentity();
+  await checkWebEnvelopes();
+  await checkWebHandoff();
+  await checkWebQueryEncoding();
   assert.equal(pending.length, 0);
   console.log('PASS official/third-party API login, 2FA, legacy/shared/pagination, HTTPS, redirects, tokens, cancellation and safe import');
 })().catch(error => { console.error(error); process.exitCode = 1; });
