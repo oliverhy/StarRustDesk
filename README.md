@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.6
+
+已保存连接新增快速检测和单台设备 ID 预测速。区分服务器建连耗时、设备预测速与近期真实会话延迟。详见 [2.1.6 更新说明](docs/releases/2.1.6-2001006.md)。
+
 ## 2.1.5
 
 新增多组服务器方案和延迟测试，支持分别查看服务器建连耗时与设备会话延迟。优化部分第三方服务器的 GitHub 登录兼容性。详见 [2.1.5 更新说明](docs/releases/2.1.5-2001005.md)。

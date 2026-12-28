@@ -32,6 +32,7 @@ import { SavedConnectionEditorDialog } from '../widget/SavedConnectionEditorDial
 import { CompactConnectionModeMenu } from '../widget/CompactConnectionModeMenu'
 import { FullTextDialog } from '../widget/FullTextDialog'
 import { LatencySubject, SavedLatencyDialog } from '../widget/SavedLatencyDialog'
+import { QuickRow, QuickSnapshot, SavedQuickCheck } from '../widget/SavedQuickCheck'
 import { PeerLatency } from '../service/PeerLatency'
 import {
   ConnectionBackupGroup,
@@ -200,6 +201,33 @@ export struct ConnectionPage {
     this.showFullText(`${item.name.length > 0 ? item.name : item.remoteId}\n${item.remoteId}\n${this.peerOnlineQueryEnabled ? this.peerOnlineStateHint(item.remoteId, item.serverScope ?? '') : ''}`)
   }
 
+  private latencyOpened: boolean = false
+  private quickDialog: CustomDialogController = new CustomDialogController({
+    builder: SavedQuickCheck({
+      snapshot: (refresh: boolean): QuickSnapshot | undefined => this.quickSnapshot(refresh)
+    }),
+    autoCancel: true, customStyle: true
+  })
+
+  private quickSnapshot(refresh: boolean): QuickSnapshot | undefined {
+    if (!this.savePageActive || !this.homeTabActive || !this.savedConnectionsCurrent() ||
+      !SavedConnectionEditing.sameNetwork(this.peerStateScope, this.currentConnectionScope()) ||
+      this.peerStateServer !== RustDeskNapi.getOption('custom-rendezvous-server').trim()) return undefined
+    if (refresh && this.peerOnlineQueryEnabled) this.refreshSavedConnectionOnlineStates(true)
+    const relay = RustDeskNapi.getOption('relay-server').trim()
+    const rows: QuickRow[] = []
+    for (const item of this.savedConnections) {
+      if (item.serverScope !== this.peerStateScope || this.isDirectPeerEndpoint(item.remoteId)) continue
+      const state = this.peerOnlineStates[item.remoteId]
+      const status = state === PEER_STATE_ONLINE ? '在线' : (state === PEER_STATE_OFFLINE ? '离线' : '待确认')
+      const time = PeerLatency.latest(PeerLatency.key(item.remoteId, this.peerStateScope, relay))
+      rows.push({ name: item.name || item.remoteId, status: status, recent: time ?
+        time.ms + ' ms · ' + translate(time.route === 1 ? '直连' : '中继', this.uiLanguage) : '' })
+    }
+    return { rows: rows, server: this.peerStateServer, relay: relay, enabled: this.peerOnlineQueryEnabled,
+      pending: this.peerOnlineQueryEnabled && this.peerOnlineQueryInFlight && rows.length > 0 }
+  }
+
   private latencySubject: LatencySubject = { id: '', name: '', remoteId: '', key: '', version: -1 }
   private latencyDialog: CustomDialogController = new CustomDialogController({
     builder: SavedLatencyDialog({
@@ -219,6 +247,7 @@ export struct ConnectionPage {
 
   private latencyItem(subject: LatencySubject): SavedConnectionInfo | undefined {
     if (!this.savePageActive || !this.homeTabActive || this.serverConfigVersion !== subject.version ||
+      !!subject.relayOnly !== !!(this.pcPane && this.pcRelay) || this.preparingAccount ||
       !this.savedConnectionsCurrent() || !SavedConnectionEditing.sameNetwork(subject.serverScope, this.currentConnectionScope())) {
       return undefined
     }
@@ -234,7 +263,9 @@ export struct ConnectionPage {
     const key = PeerLatency.key(active.linkedDeviceId ?? active.remoteId, active.serverScope ?? '',
       RustDeskNapi.getOption('relay-server'))
     this.latencySubject = { id: active.id, name: active.name, remoteId: active.remoteId, serverScope: active.serverScope,
-      linkedDeviceId: active.linkedDeviceId, key: key, version: this.serverConfigVersion }
+      linkedDeviceId: active.linkedDeviceId, key: key, version: this.serverConfigVersion,
+      relayOnly: this.pcPane && this.pcRelay }
+    this.latencyOpened = true
     this.latencyDialog.open()
   }
 
@@ -328,6 +359,7 @@ export struct ConnectionPage {
     this.clearSaveTip()
     this.fullTextController?.close()
     this.latencyDialog?.close()
+    this.quickDialog?.close()
     this.closeConnectionEditor()
     if (this.preparingAccount) {
       ConnectionService.cancelPendingConnection()
@@ -358,6 +390,7 @@ export struct ConnectionPage {
 
   onServerConfigVersionChanged(): void {
     this.latencyDialog?.close()
+    this.quickDialog?.close()
     this.savedChoices = []
     this.showProConnectionNotice = false
     AccountSession.getApi().onNetworkChanged()
@@ -377,6 +410,7 @@ export struct ConnectionPage {
   }
 
   onPeerOnlineQuerySettingChanged(): void {
+    this.quickDialog?.close()
     this.markAllPeerStatesUnknown()
     this.nextPeerOnlineRefreshAt = 0
     if (this.peerOnlineQueryEnabled && !this.peerOnlineQueryInFlight) {
@@ -386,6 +420,7 @@ export struct ConnectionPage {
 
   onCloudConnectionsChanged(): void {
     this.latencyDialog?.close()
+    this.quickDialog?.close()
     this.savedChoices = []
     this.closeConnectionEditor()
     this.loadSavedConnections()
@@ -394,6 +429,11 @@ export struct ConnectionPage {
   startStatusPolling(): void {
     let poll = () => {
       if (RemoteSessionBackgroundTask.isAppBackground()) {
+        if (this.latencyOpened) {
+          this.latencyOpened = false
+          this.latencyDialog?.close()
+          this.quickDialog?.close()
+        }
         if (this.lanScanning || this.lanPeers.length > 0) this.stopLanDiscovery()
       } else if (!this.lanScanning && this.lanPeers.length > 0 && !this.lanNetworkCheckBusy &&
         Date.now() >= this.lanNextNetworkCheck) {
@@ -1253,6 +1293,7 @@ export struct ConnectionPage {
 
   onLanTabChanged(): void {
     if (!this.homeTabActive) this.latencyDialog?.close()
+    if (!this.homeTabActive) this.quickDialog?.close()
     if (!this.homeTabActive) this.stopLanDiscovery()
     else if (this.savePageActive && this.lanExpanded && !RemoteSessionBackgroundTask.isAppBackground()) {
       this.refreshLanDiscovery()
@@ -1575,6 +1616,20 @@ export struct ConnectionPage {
             .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE)
             .borderRadius(RustDeskTheme.HOME_CONTROL_RADIUS)
           } else {
+            if (this.savedConnections.length > 0) {
+              Row({ space: 8 }) {
+                Text(translate('服务器延迟与设备状态', this.uiLanguage)).layoutWeight(1).fontSize(13)
+                  .fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
+                Button(translate('快速检测', this.uiLanguage)).id('saved-quick-check')
+                  .fontSize(14).height(this.savedToolbarButtonHeight()).fontColor(this.selectedControlText())
+                  .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_BG_DARK : RustDeskTheme.ACCENT_SOFT)
+                  .attributeModifier(new ButtonShapeModifier(this.roundedRectButtons, 12, ButtonType.Capsule))
+                  .onClick(() => {
+                    this.latencyOpened = true
+                    this.quickDialog.open()
+                  })
+              }.width('100%')
+            }
             if (this.connectionsForGroup('').length > 0) {
               this.buildSavedConnectionGroup('', '未分组', this.ungroupedExpanded, false)
             }

@@ -2128,3 +2128,32 @@ VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输
 保存和切换中继地址或整套服务器配置	Save and switch relays or complete server configurations
 登录请求已取消或服务器配置已改变，请重试	Sign-in was cancelled or the server settings changed. Try again.
 无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥	Web sign-in stopped because the ID server could not be verified. Check the server public key.
+2.1.6（2001006）· 设备预测速	2.1.6 (2001006) · Device latency preview
+新增已保存连接快速检测，集中查看设备在线状态、服务器建连耗时和近期会话延迟。	Quick Check shows saved devices’ online status, server connection times and recent session latency.
+支持手动预测速单个设备 ID，区分直连与中继。仅建立临时加密链路，不发送设备密码、不进入桌面。	Manually test one device ID over a temporary encrypted direct or relayed link without sending the device password or opening the desktop.
+不支持预测速时可正常连接后查看延迟。	If preview is unavailable, check latency in a normal session.
+请先配置有效的 ID 服务器公钥	Configure a valid ID server public key first
+未能验证设备身份，已停止预测速	Device identity could not be verified. Test stopped.
+设备离线	Device offline
+服务器未找到此设备	Device not found on this server
+服务器拒绝了本次预测速，请检查访问权限	Test refused by the server. Check access permissions.
+账号认证未就绪，请检查服务器登录状态	Account authentication is not ready. Check your server sign-in.
+正在连接或测速，请稍后再试	A connection or test is in progress. Try again later.
+未能建立加密测速链路	Could not establish an encrypted test link
+远端未返回有效延迟，可正常连接后查看	No valid delay reported. Check during a normal session.
+预测速失败，请稍后重试	Latency test failed. Try again later.
+地址无效	Invalid address
+自动分配	Automatic
+快速检测	Quick check
+ID 服务器	ID server
+上方为服务器 TCP 建连耗时，不是设备延迟。本次检测不会连接远端设备。	These TCP times are for servers, not devices. No remote device will be contacted.
+在线查询已关闭，未查询设备状态	Device status was not queried because online checks are off.
+当前网络 · 最近会话延迟（30 分钟内）	Current network · Session latency in the last 30 min
+当前网络没有已保存的设备 ID	No device IDs saved for this network
+查询中…	Checking…
+重新检测	Check again
+设备预测速	Device latency preview
+开始预测速	Start test
+仅测试获准连接的设备。会按 ID 短暂建立加密链路，远端可能有连接记录。不发送设备密码，不进入桌面。	Only test devices you are authorized to access. A brief encrypted connection via ID may be logged by the host. No device password or desktop access is involved.
+预测速只反映本次链路。正式连接时的路径和延迟可能不同。	This result is for the current path only. An actual session may use a different path and have different latency.
+服务器延迟与设备状态	Server latency and device status

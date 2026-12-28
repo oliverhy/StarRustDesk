@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.5'
-export const RELEASE_NOTES_BUILD: string = '2001005'
+export const RELEASE_NOTES_VERSION: string = '2.1.6'
+export const RELEASE_NOTES_BUILD: string = '2001006'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,11 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.6（2001006）· 设备预测速', [
+            '新增已保存连接快速检测，集中查看设备在线状态、服务器建连耗时和近期会话延迟。',
+            '支持手动预测速单个设备 ID，区分直连与中继。仅建立临时加密链路，不发送设备密码、不进入桌面。',
+            '不支持预测速时可正常连接后查看延迟。'
+          ])
           this.buildSection('2.1.5（2001005）· 服务器方案与延迟测试', [
             '支持保存和切换多组服务器方案，可只换中继，也可切换整套配置。',
             '支持单独或批量测试 ID 服务器和中继服务器的 TCP 建连耗时。',

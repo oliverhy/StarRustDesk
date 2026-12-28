@@ -18,10 +18,13 @@ const cut = (source, start, end) => {
 };
 const program = [
   read('model/EndpointTarget'), read('model/SavedConnectionEditing'), read('service/PeerLatency'),
-  read('service/EndpointLatency'), cut(read('widget/SavedLatencyDialog'), '@CustomDialog', '  build()') + '}',
+  read('service/EndpointLatency'), read('service/PeerPreflight'),
+  cut(read('widget/SavedQuickCheck'), 'const PUBLIC_BOOTSTRAP:', '  @Builder') + '}',
+  cut(read('widget/SavedLatencyDialog'), '@CustomDialog', '  build()') + '}',
   cut(read('widget/RelayProfileManager'), '@Component', '  @Builder') + '}',
   'export class ConnectionService {' + cut(service, '  private static resetLatency()', '  static getConnectionStatus()') + '}',
-  'export class Home {' + cut(page, '  private latencyItem(', '  private connectionEditorController:') +
+  'export class Home {' + cut(page, '  private quickSnapshot(', '  private latencySubject:') +
+    cut(page, '  private latencyItem(', '  private connectionEditorController:') +
     cut(page, '  connectSavedConnection(', '  savedConnectionForPassword()') + '}'
 ].join('\n').replace(/^@(?:Component|CustomDialog)$/gm, '')
   .replace(/@StorageLink\('[^']+'\)|@State\s/g, '').replace(/export struct /g, 'export class ');
@@ -31,7 +34,8 @@ const js = ts.transpileModule(program, {
 const tick = () => new Promise(r => setImmediate(r));
 function setup(inject = {}) {
   const context = {
-    exports: {}, setTimeout, clearTimeout, url: { URL },
+    exports: {}, setTimeout, clearTimeout, url: { URL }, ConnectionStatus:{DISCONNECTED:0, FAILED:3},
+    PEER_STATE_ONLINE:1, PEER_STATE_OFFLINE:2,
     util: { TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } } },
     systemDateTime: { getUptime: () => Math.floor(performance.now()), TimeType: { STARTUP: 0 } },
     cryptoFramework: { createMd() {
@@ -332,4 +336,117 @@ test('stop during a batch, then retest a single profile without stale writes fro
   mgr.store.save = () => '';
   mgr.commit([mgr.profiles[0]]);
   assert.equal(mgr.timings.length,0);
+});
+
+function preflightFixture(overrides = {}) {
+  const requests=[], stopped=[];
+  const api = {sessionRevision: () => 8, prepareConnection: async()=>{}, connectionAuthorizationState: () => 'ready'};
+  const native = {
+    getOption(key){return ({ 'custom-rendezvous-server':'id.test',key:'public-key','relay-server':'relay.test' })[key]||''},
+    getConnectionStatus:()=>0,
+    peerPreflight:async(id,json)=>{requests.push(JSON.parse(json));return JSON.stringify({route:2,ms:56,reason:'ok'})},
+    cancelPeerPreflight:id=>stopped.push(id), ...overrides
+  };
+  return {...setup({RustDeskNapi:native,AccountSession:{getApi:()=>api}}),requests,stopped,api,native};
+}
+
+test('opening a saved ID is passive; an explicit probe only passes the linked ID, never logs in or poisons history', async()=>{
+  const {SavedLatencyDialog,PeerLatency,requests,stopped}=preflightFixture();
+  const dialog=new SavedLatencyDialog();
+  dialog.current=()=>true;
+  dialog.subject={remoteId:'192.0.2.1',linkedDeviceId:'123456789',key:'recent',relayOnly:true,password:'not-sent'};
+  dialog.connect=()=>assert.fail('must not log in');
+  PeerLatency.record('recent',1,9);
+  dialog.aboutToAppear();
+  assert.equal(requests.length,0);
+  await Promise.all([dialog.measure(),dialog.measure()]);
+  assert.deepEqual(requests,[{peer:'123456789',server:'id.test',key:'public-key',relay_only:true,account_required:true}]);
+  assert.equal(dialog.report,'56 ms · 中继');
+  assert.equal(PeerLatency.latest('recent').ms,9);
+  assert.equal(dialog.probing,false);
+  assert.equal(stopped.length,1);
+});
+
+test('stale authorization, dismissal and queued cancellation cannot start a later measurement',async()=>{
+  const {PeerPreflight,api,native,requests}=preflightFixture();
+  const job=new PeerPreflight();
+  let ready;
+  api.prepareConnection=()=>new Promise(resolve=>{ready=resolve});
+  const old=job.run('1234',false,()=>true);
+  job.stop();
+  assert.equal((await old).reason,'cancelled');
+  ready(); await tick();
+  assert.equal(requests.length,0);
+  api.prepareConnection=async()=>{};
+  api.connectionAuthorizationState=()=> 'rejected';
+  assert.equal((await job.run('1234',false,()=>true)).reason,'account');
+  native.getConnectionStatus=()=>1;
+  assert.equal((await job.run('1234',false,()=>true)).reason,'busy');
+  native.getConnectionStatus=()=>0;
+  for (const id of ['127.0.0.1','[::1]:21118','x:555','123@other','id/r','']) {
+    assert.equal((await job.run(id,false,()=>true)).reason,'cancelled');
+  }
+  assert.equal(requests.length,0);
+});
+
+test('old jobs, forced relay mismatches and invalid latency do not produce positive UI readings',async()=>{
+  const {SavedLatencyDialog,PeerPreflight,api,native,stopped}=preflightFixture();
+  const dialog=new SavedLatencyDialog();
+  dialog.current=()=>true;
+  dialog.subject={remoteId:'123456789',key:'latest'};
+  let late;
+  native.peerPreflight=()=>new Promise(resolve=>{late=resolve});
+  const value=dialog.measure();
+  await tick();
+  dialog.aboutToDisappear();
+  await value;
+  late(JSON.stringify({ms:100,route:2,reason:'ok'}));
+  await tick();
+  assert.equal(dialog.report,'');
+  assert.equal(stopped.length,1);
+  native.peerPreflight=async()=>JSON.stringify({ms:12,route:1,reason:'ok'});
+  const job=new PeerPreflight();
+  assert.equal((await job.run('id',true,()=>true)).reason,'invalid');
+  for(const ms of [0, 2.5, -1, 3601]) {
+    native.peerPreflight=async()=>JSON.stringify({ms,route:1,reason:'ok'});
+    assert.equal((await job.run('id',false,()=>true)).reason,'invalid');
+  }
+  native.peerPreflight=async()=>{api.sessionRevision=()=>9;return JSON.stringify({route:1,ms:23,reason:'ok'})};
+  assert.equal((await job.run('id',false,()=>true)).reason,'cancelled');
+});
+
+test('quick check excludes foreign networks and IPs, honors privacy and never dials a saved peer',async()=>{
+  const dialed=[];
+  let refreshed=0;
+  const {SavedQuickCheck,Home,PeerLatency,SavedConnectionEditing}=setup({
+    RustDeskNapi:{getOption:k=> k==='relay-server'?'192.0.2.3':'192.0.2.4'},
+    socket:{constructTCPSocketInstance:()=>({
+      connect:async({address})=>{dialed.push(address.address+':'+address.port)},close:async()=>{}
+    })}
+  });
+  const page=new Home();
+  const scope=SavedConnectionEditing.network('192.0.2.4','key');
+  const record={name:'local',remoteId:'111111',serverScope:scope,password:'never-read'};
+  Object.assign(page,{savePageActive:true,homeTabActive:true,savedConnectionsCurrent:()=>true,
+    currentConnectionScope:()=>scope,peerStateScope:scope,peerStateServer:'192.0.2.4',
+    peerOnlineQueryEnabled:false,peerOnlineStates:{111111:1},peerOnlineQueryInFlight:false,
+    savedConnections:[record,{...record,remoteId:'192.0.2.11:123'}, {...record,serverScope:'other'}],
+    refreshSavedConnectionOnlineStates:()=>refreshed++,isDirectPeerEndpoint:id=>id.includes(':')});
+  PeerLatency.record(PeerLatency.key(record.remoteId,scope,'192.0.2.3'),1,34);
+  const dlg=new SavedQuickCheck();
+  dlg.snapshot=refresh=>page.quickSnapshot(refresh);
+  await dlg.start();
+  assert.equal(dlg.queryEnabled,false);
+  assert.equal(refreshed,0);
+  assert.deepEqual(dialed.sort(),['192.0.2.3:21117','192.0.2.4:21116']);
+  assert.equal(dlg.list.length,1);
+  assert.equal(dlg.list[0].recent,'34 ms · 直连');
+  assert.ok(!JSON.stringify(dlg.list).includes('never-read'));
+  page.peerOnlineQueryEnabled=true;
+  await dlg.start();
+  assert.equal(refreshed,1);
+  assert.equal(dlg.list[0].status,'在线');
+  page.peerStateScope='wrong';
+  assert.equal(page.quickSnapshot(true),undefined);
+  assert.equal(refreshed,1);
 });

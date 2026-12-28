@@ -167,6 +167,8 @@ async fn rustdesk_file_jobs_round_trip_zero_exact_and_partial_blocks() {
             if msg.file_response().has_done() { break; }
             down.write(msg.file_response().block().clone()).await.unwrap();
         }
+        // Match the PC client's completion barrier before synchronous verification.
+        down.flush_download().await.unwrap();
         down.modify_time();
         drop(down);
         assert_eq!(fs::read(dst).unwrap(), data);

@@ -191,6 +191,8 @@ export const commitCloudRestore: (keys: string[], expected: string[], values: st
 export const setApiAccountContext: (json: string) => number;
 export const oidcProxy: (id: number, request: string) => Promise<string>;
 export const cancelOidcProxy: (id: number) => void;
+export const peerPreflight: (id: number, request: string) => Promise<string>;
+export const cancelPeerPreflight: (id: number) => void;
 export const getOption: (key: string) => string;
 export const getAllOptions: () => string;
 export const testIfValidServer: (server: string) => string;

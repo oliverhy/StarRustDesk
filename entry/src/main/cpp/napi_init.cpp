@@ -1,6 +1,6 @@
 #include "napi/native_api.h"
 #include "core/rustdesk_ffi.h"
-#include "core/oidc_proxy_napi.h"
+#include "core/scoped_request_napi.h"
 #include "core/config.h"
 #include "core/diagnostic_log.h"
 #include "core/connection_deadline.h"
@@ -1054,6 +1054,7 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
         napi_create_int32(env, addressBookKind != 0 ? -37 : -1, &ret);
         return ret;
     }
+    rust_peer_preflight_cancel(0);
     uint64_t generation = g_connectionGeneration.fetch_add(1) + 1;
     g_videoReadyGeneration.store(0);
     g_connectionStatus.store(1);
@@ -2321,8 +2322,10 @@ static napi_value SetApiAccountContext(napi_env env, napi_callback_info info) {
     int code = -1;
     if (argc == 1 && napi_get_value_string_utf8(env, arg, nullptr, 0, &length) == napi_ok && length <= 32768) {
         std::vector<char> json(length + 1, '\0');
-        if (napi_get_value_string_utf8(env, arg, json.data(), json.size(), &length) == napi_ok)
+        if (napi_get_value_string_utf8(env, arg, json.data(), json.size(), &length) == napi_ok) {
+            rust_peer_preflight_cancel(0);
             code = rust_set_api_account_context(json.data());
+        }
     }
     napi_create_int32(env, code, &result);
     return result;
@@ -2344,6 +2347,7 @@ static napi_value SetOption(napi_env env, napi_callback_info info) {
     std::string value(valueBuffer.data(), valueLen);
     bool accountContextChanged = false;
     const bool saved = Config::instance().setOptionsAndSave({{key, value}}, &accountContextChanged);
+    if (saved && (accountContextChanged || key == "relay-server")) rust_peer_preflight_cancel(0);
     if (saved && accountContextChanged) {
         rust_oidc_proxy_cancel(0);
         rust_set_api_account_context("");
@@ -2388,6 +2392,7 @@ static napi_value SetServerConfig(napi_env env, napi_callback_info info) {
             {"api-server", values[2]}, {"key", values[3]}
         }, &accountContextChanged);
         result = saved ? 0 : -2;
+        if (saved) rust_peer_preflight_cancel(0);
         if (saved && accountContextChanged) {
             rust_oidc_proxy_cancel(0);
             rust_set_api_account_context("");
@@ -2461,6 +2466,7 @@ static napi_value CommitCloudRestore(napi_env env, napi_callback_info info) {
             if (valid) {
                 bool accountContextChanged = false;
                 result = Config::instance().compareAndSetOptionsAndSave(before, after, &accountContextChanged);
+                if (result == 0) rust_peer_preflight_cancel(0);
                 if (result == 0 && accountContextChanged) {
                     rust_oidc_proxy_cancel(0);
                     rust_set_api_account_context("");
@@ -3311,6 +3317,8 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"setApiAccountContext", nullptr, SetApiAccountContext, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"oidcProxy", nullptr, oidc_proxy::Start, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"cancelOidcProxy", nullptr, oidc_proxy::Cancel, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"peerPreflight", nullptr, peer_preflight::Start, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"cancelPeerPreflight", nullptr, peer_preflight::Cancel, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setOption", nullptr, SetOption, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setServerConfig", nullptr, SetServerConfig, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"commitCloudRestore", nullptr, CommitCloudRestore, nullptr, nullptr, nullptr, napi_default, nullptr},

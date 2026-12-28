@@ -482,6 +482,14 @@ export class RustDeskNapi {
     return rustdeskNapi.getPeerList()
   }
 
+  static peerPreflight(id: number, request: string): Promise<string> {
+    return rustdeskNapi.peerPreflight(id, request)
+  }
+
+  static cancelPeerPreflight(id: number): void {
+    rustdeskNapi.cancelPeerPreflight(id)
+  }
+
   static queryPeerOnlineStates(peerIds: string[], rendezvousServer: string): number {
     return (rustdeskNapi as ESObject).queryPeerOnlineStates(JSON.stringify(peerIds), rendezvousServer)
   }

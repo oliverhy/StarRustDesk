@@ -3,6 +3,7 @@ mod kcp_stream;
 mod communication;
 mod api_account;
 mod oidc_proxy;
+mod peer_preflight;
 mod refusal_diagnostics;
 mod performance;
 mod session_recording;
@@ -813,6 +814,7 @@ fn connect_impl(
         return -37;
     }
     emit_event("rust_connect entered");
+    peer_preflight::rust_peer_preflight_cancel(0);
     let session_id = advance_session_with_mode(view_only);
     PROTOCOL_SESSION_ID.store(new_protocol_session_id(), Ordering::SeqCst);
     CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
@@ -4029,6 +4031,7 @@ fn cstr_to_string(ptr: *const c_char) -> Option<String> {
 }
 
 fn emit_event(message: &str) {
+    if peer_preflight::isolated() { return; }
     // Copy and release before calling native code. Lifecycle events also update
     // connection state, so concurrent emitters must not silently drop them.
     let cb = match EVENT_CALLBACK.lock() {
