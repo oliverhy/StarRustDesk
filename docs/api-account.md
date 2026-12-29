@@ -2,8 +2,16 @@
 
 入口：设置 → 服务器账号 / API 地址簿。
 
-支持两种服务：官方 RustDesk Server Pro、第三方 lejianwen/rustdesk-api。
+支持官方 RustDesk Server Pro 和兼容 RustDesk API 的第三方服务（例如 lejianwen/rustdesk-api）。SCTGDesk 的 GitHub 登录兼容范围见下文。
 使用其兼容 RustDesk 客户端的 `/api` 接口，不是管理后台页面，也不是 ID / 中继端口。
+
+## SCTGDesk 的 GitHub 登录
+
+选择第三方 API，填写服务提供的 HTTPS 地址，刷新登录方式后点「继续使用 GitHub」。无需删除本地连接、清除已保存登录或开启 HTTP。
+
+[SCTGDesk 的授权接口](https://github.com/sctg-development/sctgdesk-server/blob/sctg-v1.1.16-sctg.15/crates/api-server/src/lib.rs#L1732-L1741) 将 Base64 解码结果当作 UTF-8。对非官方地址的第三方旧式 `oidc/github` 入口，客户端复用可打印的文本标识，或用本机安装标识和当前 API 地址生成稳定的 32 字节文本标识后再编码。此标识仅用于识别设备，不是登录凭据。授权、轮询、二次验证和加密回退使用同一标识。恢复和注销仍使用原令牌对应的标识，不覆盖安装标识、旧版 UUID 或远控 ID。
+
+诊断中的 `web_identity` 只记录格式选择（`text_existing`、`text_derived` 或 `unavailable`）。`web_start_rejected reason=uuid_rejected` 表示服务器明确拒绝设备标识；HTTP 500 本身不能确定原因。不要提供设备标识、令牌或授权链接。
 
 ## 网页登录的加密回退
 

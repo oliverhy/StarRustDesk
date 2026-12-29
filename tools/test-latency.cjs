@@ -415,6 +415,45 @@ test('old jobs, forced relay mismatches and invalid latency do not produce posit
   assert.equal((await job.run('id',false,()=>true)).reason,'cancelled');
 });
 
+test('quick check reports each endpoint as it settles and resets both on retry', async () => {
+  const pending = new Map();
+  let now = 100;
+  const { SavedQuickCheck } = setup({
+    systemDateTime: { getUptime: () => now, TimeType: { STARTUP: 0 } },
+    socket: { constructTCPSocketInstance: () => ({
+      connect: ({ address }) => new Promise((resolve, reject) => {
+        pending.set(address.port, { resolve, reject });
+      }),
+      close: async () => {}
+    }) }
+  });
+  const dialog = new SavedQuickCheck();
+  dialog.snapshot = () => ({ server: '192.0.2.1', relay: '192.0.2.1', rows: [], enabled: false, pending: false });
+  const state = () => [dialog.server, dialog.relay, dialog.running];
+  const first = dialog.start();
+  await tick();
+  now += 12;
+  pending.get(21116).resolve();
+  await tick();
+  assert.deepEqual(state(), ['12 ms', '测试中…', true]);
+  pending.get(21117).reject(new Error('refused'));
+  await first;
+  assert.deepEqual(state(), ['12 ms', '无法连接', false]);
+
+  pending.clear();
+  const retry = dialog.start();
+  await tick();
+  assert.deepEqual(state(), ['测试中…', '测试中…', true]);
+  now += 42;
+  pending.get(21117).resolve();
+  await tick();
+  assert.deepEqual(state(), ['测试中…', '42 ms', true]);
+  now += 4000;
+  pending.get(21116).resolve();
+  await retry;
+  assert.deepEqual(state(), ['测试超时', '42 ms', false]);
+});
+
 test('quick check excludes foreign networks and IPs, honors privacy and never dials a saved peer',async()=>{
   const dialed=[];
   let refreshed=0;

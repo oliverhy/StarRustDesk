@@ -4,6 +4,10 @@
 
 Previously **StarRustDesk**. Existing application identity, data and backup formats are retained. The repository URL and internal project names remain unchanged.
 
+## 2.1.7
+
+修复部分 SCTGDesk 服务器无法打开 GitHub 授权页，以及快速检测一直显示「测试中」的问题。详见 [2.1.7 更新说明](docs/releases/2.1.7-2001007.md)。
+
 ## 2.1.6
 
 已保存连接新增快速检测和单台设备 ID 预测速。区分服务器建连耗时、设备预测速与近期真实会话延迟。详见 [2.1.6 更新说明](docs/releases/2.1.6-2001006.md)。

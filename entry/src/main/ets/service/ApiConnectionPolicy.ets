@@ -49,6 +49,24 @@ export class ApiConnectionPolicy {
     } catch (_e) { return 'invalid_target'; }
   }
 
+  // Scope this compatibility label to the normalized API, not to a login or
+  // to the ID server. It grants no trust and never contains a hardware ID.
+  static webIdentityTag(api: string, uuid: string): string {
+    try {
+      if (canIUse('SystemCapability.Security.CryptoFramework.MessageDigest')) {
+        const md = cryptoFramework.createMd('SHA256');
+        const scope = JSON.stringify(['oidc-text-v1', api, uuid]);
+        md.updateSync({ data: new util.TextEncoder().encodeInto(scope) });
+        const bytes = md.digestSync().data;
+        if (bytes.length !== 32) return '';
+        let tag = '';
+        for (let i = 0; i < 16; i++) tag += bytes[i].toString(16).padStart(2, '0');
+        return tag;
+      }
+    } catch (_e) { /* Do not replace an unavailable tag with an ephemeral one. */ }
+    return '';
+  }
+
   private static endpoint(value: string): string {
     if (value.length > 2048 ||
       !/^https:\/\/(?:[a-zA-Z0-9.-]+|\[[a-fA-F0-9:]+\])(?::[0-9]{1,5})?(?:\/api)?\/?$/.test(value)) return '';

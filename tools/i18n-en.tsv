@@ -954,6 +954,7 @@ API 登录与地址簿	API login and address book
 无法打开登录网页，请检查系统默认浏览器后重试	Could not open the sign-in page. Check the default browser and try again.
 服务器未提供网页登录地址，请稍后重试或联系管理员检查 API 兼容性	No web sign-in URL was returned. Try again later or ask the administrator to check API compatibility.
 登录设备标识不可用，请检查本机存储后重新登录	The sign-in device ID is unavailable. Check local storage and sign in again.
+服务器不接受当前登录设备标识，请联系管理员核对 API 版本	The server rejected the sign-in device ID. Ask the administrator to check the API version.
 网页登录响应格式不兼容，请核对 API 地址和服务器版本	Incompatible web sign-in response. Check the API address and server version.
 服务器拒绝了网页登录请求，请核对登录方式和 API 配置	The server rejected web sign-in. Check the sign-in method and API settings.
 服务器返回的网页登录地址格式无效，请检查第三方登录配置	The server returned an invalid sign-in URL. Check the third-party sign-in settings.
@@ -2128,6 +2129,10 @@ VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输
 保存和切换中继地址或整套服务器配置	Save and switch relays or complete server configurations
 登录请求已取消或服务器配置已改变，请重试	Sign-in was cancelled or the server settings changed. Try again.
 无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥	Web sign-in stopped because the ID server could not be verified. Check the server public key.
+2.1.7（2001007）· 登录与快速检测	2.1.7 (2001007) · Sign-in and quick checks
+修复部分 SCTGDesk 服务器使用 GitHub 登录时无法打开授权页面的问题。	Fixed an issue that prevented the GitHub authorization page from opening on some SCTGDesk servers.
+兼容旧版设备标识和已保存的登录状态，优化登录失败提示和脱敏诊断。	Preserved compatibility with older device IDs and saved sessions, and improved sign-in errors and redacted diagnostics.
+修复快速检测中 ID 服务器和中继服务器一直显示「测试中」的问题。	Fixed the ID and relay server cards getting stuck on “Testing” in Quick Check.
 2.1.6（2001006）· 设备预测速	2.1.6 (2001006) · Device latency preview
 新增已保存连接快速检测，集中查看设备在线状态、服务器建连耗时和近期会话延迟。	Quick Check shows saved devices’ online status, server connection times and recent session latency.
 支持手动预测速单个设备 ID，区分直连与中继。仅建立临时加密链路，不发送设备密码、不进入桌面。	Manually test one device ID over a temporary encrypted direct or relayed link without sending the device password or opening the desktop.

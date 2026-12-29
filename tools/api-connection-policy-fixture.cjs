@@ -4,12 +4,12 @@ const vm = require('node:vm');
 const crypto = require('node:crypto');
 const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
 
-module.exports = function loadPolicy(native, storage) {
+module.exports = function loadPolicy(native, storage, canIUse = () => true) {
   const source = fs.readFileSync(path.join(__dirname, '../entry/src/main/ets/service/ApiConnectionPolicy.ets'), 'utf8');
   const script = ts.transpileModule(source, {
     compilerOptions: { target: ts.ScriptTarget.ES2020, module: ts.ModuleKind.CommonJS }
   }).outputText;
-  const context = { exports: {}, AppStorage: storage, require(name) {
+  const context = { exports: {}, AppStorage: storage, canIUse, require(name) {
     if (name === './RustDeskNapi') return { RustDeskNapi: native };
     if (name === '@kit.ArkTS') return { url: { URL }, util: {
       TextEncoder: class { encodeInto(value) { return new TextEncoder().encode(value); } },

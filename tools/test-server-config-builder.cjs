@@ -96,3 +96,42 @@ assert.equal(dials.length,0);
 opened[1].connect(opened[1].subject);
 assert.deepEqual(dials,[[view.latencySubject,false,true]]);
 console.log('PASS compiled device latency dialog reopens with new selection, rejects stale connect and never auto-dials');
+
+// Reuse the two mounted cards. Calling metric() again on each update would
+// hide a by-value @Builder capture of the first "测试中…" strings.
+const quick = fs.readFileSync(path.resolve(
+  'entry/build/default/cache/default/default@CompileArkTS/esmodule/debug/entry/src/main/ets/widget/SavedQuickCheck.ts'), 'utf8');
+const mountCalls = quick.split(/\r?\n/).filter(line => line.includes('this.metric.bind(this)('));
+const metricStart = quick.indexOf('    private metric(');
+const metricEnd = quick.indexOf('\n    initialRender(', metricStart);
+assert.equal(mountCalls.length, 2);
+assert.ok(metricStart >= 0 && metricEnd > metricStart);
+const cardCode = 'class Cards {\n' + quick.slice(metricStart, metricEnd) +
+  '\nmount(){\n' + mountCalls.join('\n') + '\n}\n}\nglobalThis.Cards = Cards;';
+const labels = [], redraw = [];
+const cardsContext = { ...context, Text: new Proxy({}, { get: (_, key) =>
+  key === 'create' ? value => labels.push(value) : () => {} }) };
+vm.runInNewContext(ts.transpileModule(cardCode, { compilerOptions: { target: ts.ScriptTarget.ES2021 } }).outputText,
+  cardsContext);
+const cards = Object.assign(new cardsContext.Cards(), {
+  server: '测试中…', relay: '测试中…',
+  observeComponentCreation2(cb, component) {
+    cb(0, true);
+    if (component === cardsContext.Text) redraw.push(cb);
+  }
+});
+cards.mount();
+assert.deepEqual(labels, ['ID 服务器', '测试中…', '中继服务器', '测试中…']);
+function expectCards(server, relay) {
+  Object.assign(cards, { server, relay });
+  labels.length = 0;
+  redraw.forEach(cb => cb(0, false));
+  assert.deepEqual(labels, ['ID 服务器', server, '中继服务器', relay]);
+}
+expectCards('12 ms', '测试中…');
+expectCards('12 ms', '无法连接');
+expectCards('测试中…', '测试中…');
+expectCards('测试中…', '42 ms');
+expectCards('测试超时', '42 ms');
+expectCards('解析失败', '自动分配');
+console.log('PASS mounted quick-check cards refresh independently across results, failures and retries');

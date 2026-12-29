@@ -17,6 +17,7 @@ const vault = {
 };
 let transportContext = '';
 const diagnostics = [];
+let digestAvailable = true;
 const native = { getOption: key => options.get(key) || '', setOption: (key, value) => { options.set(key, value); return 0; }, getDeviceName: () => 'test device',
   appendDiagnosticLog: (component, message) => diagnostics.push({ component, message }),
   setApiAccountContext: json => { transportContext = json; return 0; } };
@@ -71,7 +72,8 @@ function load(file, extra = {}) {
   vm.runInNewContext(js, context);
   return context.exports;
 }
-const policy = require('./api-connection-policy-fixture.cjs')(native, storageState);
+const policy = require('./api-connection-policy-fixture.cjs')(native, storageState,
+  name => digestAvailable && name === 'SystemCapability.Security.CryptoFramework.MessageDigest');
 const exported = load('entry/src/main/ets/service/RustDeskApiService.ets', { './ApiConnectionPolicy': { ApiConnectionPolicy: policy } });
 const Api = exported.RustDeskApiService;
 function respond(body, path, status) { pending.push({ body, path, status }); }
@@ -124,6 +126,7 @@ async function checkWebProxy() {
   assert.equal(proxied.at(-1).route, '/api/oidc/auth');
   assert.equal(proxied.at(-1).body, calls.at(-1).content);
   const { id, uuid } = JSON.parse(proxied.at(-1).body);
+  assert.match(Buffer.from(uuid, 'base64').toString('utf8'), /^[0-9a-f]{32}$/);
   assert.equal(transportContext, '');
   answer = result({ type: 'access_token', access_token: 'proxy-token', user: { name: 'proxy-name' } });
   pending.push({ check: () => { throw { code: 1007900007, message: 'private-connect' }; } });
@@ -290,14 +293,148 @@ async function checkDeviceIdentity() {
   for (const value of [id, uuid, 'private', '681309', 'GitHub', 'test device', '1493830142']) assert(!log.includes(value));
   console.log('PASS stable RustDesk mobile identity, exact op, original saved credentials and web-to-2FA continuity');
 }
+async function checkSctgWebIdentity() {
+  options.clear();
+  const initial = diagnostics.length;
+  const server = 'https://sctg-private.test/tenant';
+  const key = 'api-client-identity-v2';
+  const original = { id: '1750134678', uuid: Buffer.from(
+    'fa86c118961f4f0cb57834bf20bbb71fca30e4754757471794dd833383fe35ec', 'hex').toString('base64') };
+  options.set(key, JSON.stringify(original));
+  options.set('diagnostic-log-enabled', '1');
+  options.set('api-server', server);
+  const prior = { server, provider: 'thirdParty', token: 'private-saved', username: 'prior',
+    allowHttp: false, clientIdentity: original };
+  stored = prior;
+  const api = new Api();
+  api.configure(server, 'thirdParty', false);
+  respond(['oidc/github'], '/api/login-options'); await api.loginOptions();
+  const code = 'private-code+/=';
+  const url = 'https://github.test/authorize?state=private-state';
+  respond({ code, url }, '/api/oidc/auth');
+  assert.equal(await api.startWebLogin('github', true, false), url);
+  const { id, uuid } = JSON.parse(calls.at(-1).content);
+  assert.equal(id, original.id);
+  const bytes = Buffer.from(uuid, 'base64');
+  assert.equal(bytes.length, 32);
+  assert.equal(bytes.toString('base64'), uuid);
+  // SCTGDesk decodes standard Base64 then calls String::from_utf8 on these bytes.
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
+  assert.match(text, /^[0-9a-f]{32}$/);
+  assert.equal(text, crypto.createHash('sha256').update(JSON.stringify(['oidc-text-v1', server, original.uuid]))
+    .digest('hex').slice(0, 32), 'the device tag must be stable across releases');
+  assert.equal(options.get(key), JSON.stringify(original));
+  api.cancel();
+  assert.equal(stored, prior);
+  const before = calls.length;
+  digestAvailable = false;
+  try {
+    await assert.rejects(api.startWebLogin('github', true, false), e => e.kind === 'device_identity');
+    assert.equal(calls.length, before, 'never send another identity when the selected format is unavailable');
+    assert.equal(stored, prior);
+  } finally { digestAvailable = true; }
+  for (const address of ['', url]) {
+    const count = calls.length;
+    respond({ code: 'UUID_ERROR', url: address }, '/api/oidc/auth');
+    await assert.rejects(api.startWebLogin('github', true, false),
+      e => !e.retryable && /服务器不接受当前登录设备标识/.test(e.message));
+    await assert.rejects(api.pollWebLogin(), /取消/);
+    assert.equal(calls.length, count + 1, 'no blind retry with a different identity');
+    assert.equal(stored, prior);
+  }
+  const old = new Api();
+  respond({ name: 'prior' }, '/api/currentUser'); assert(await old.restore());
+  assert.deepEqual(JSON.parse(calls.at(-1).content), original);
+  respond({}, '/api/logout'); await old.logout();
+  assert.deepEqual(JSON.parse(calls.at(-1).content), original);
+
+  respond({ code, url }, '/api/oidc/auth');
+  assert.equal(await api.startWebLogin('github', true, false), url);
+  assert.equal(JSON.parse(calls.at(-1).content).uuid, uuid);
+  respond(null); assert.equal(await api.pollWebLogin(), false);
+  assert.deepEqual(Object.fromEntries(new URL(calls.at(-1).url).searchParams), { code, id, uuid });
+  respond({ type: 'access_token', access_token: 'private-token', user: { name: 'private-name' },
+    tfa_type: '', secret: '' });
+  assert(await api.pollWebLogin());
+  assert.equal(stored.clientIdentity.uuid, uuid);
+  assert.equal(transportContext, '');
+  const restored = new Api();
+  respond({ name: 'private-name' }, '/api/currentUser'); assert(await restored.restore());
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id, uuid });
+  respond({}, '/api/logout'); await restored.logout();
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id, uuid });
+  assert.equal(options.get(key), JSON.stringify(original));
+
+  // A challenge must not re-read the installation identity or send the
+  // original binary tag. A malformed local record blocks only new logins.
+  respond({ code, url }); await api.startWebLogin('github', true, false);
+  respond({ type: 'tfa_check', secret: 'private-secret', user: { name: 'private-user' } });
+  assert.equal(await api.pollWebLogin(), false);
+  options.set(key, JSON.stringify({ id, uuid: Buffer.alloc(32).toString('base64') }));
+  respond({ type: 'access_token', access_token: 'private-tfa-token' }, '/api/login');
+  assert(await api.verify('037921'));
+  const verified = JSON.parse(calls.at(-1).content);
+  assert.equal(verified.id, id);
+  assert.equal(verified.uuid, uuid);
+  const saved = stored;
+  const count = calls.length;
+  await assert.rejects(api.startWebLogin('github', true, false), e => e.kind === 'device_identity');
+  assert.equal(calls.length, count);
+  assert.equal(stored, saved);
+  respond({ name: 'private-user' }, '/api/currentUser'); assert(await restored.restore());
+  assert.deepEqual(JSON.parse(calls.at(-1).content), { id, uuid });
+  respond({}, '/api/logout'); await restored.logout();
+  const log = diagnostics.slice(initial).map(e => e.message).join('\n');
+  assert.match(log, /web_identity mode=text_derived raw_redacted=true/);
+  assert.match(log, /web_identity mode=unavailable raw_redacted=true/);
+  assert.match(log, /web_start_rejected reason=uuid_rejected raw_redacted=true/);
+  for (const value of [id, uuid, text, original.uuid, 'private', 'github', '037921', 'test device']) assert(!log.includes(value));
+  console.log('PASS SCTGDesk GitHub UTF-8 identity, null polling, cancellation and both saved session formats');
+}
+async function checkWebIdentityScope() {
+  options.clear();
+  const key = 'api-client-identity-v2';
+  const origin = 'https://private.test';
+  const api = new Api();
+  const begin = async (server, provider, offered, op = 'GitHub') => {
+    api.configure(server, provider, false);
+    respond(offered); await api.loginOptions();
+    respond({ code: 'private', url: '/authorize' });
+    await api.startWebLogin(op, false, false);
+    const request = JSON.parse(calls.at(-1).content);
+    assert.equal(request.op, op);
+    return request.uuid;
+  };
+  const quiet = diagnostics.length;
+  const legacy = ['oidc/GitHub'];
+  const first = await begin(origin, 'thirdParty', legacy);
+  const v2 = JSON.parse(options.get(key));
+  assert.notEqual(first, v2.uuid);
+  assert.equal(await begin(origin + '/api/', 'thirdParty', legacy), first);
+  assert.notEqual(await begin(origin + '/other', 'thirdParty', legacy), first);
+  assert.equal(await begin(origin, 'official', legacy), v2.uuid);
+  assert.equal(await begin(Api.PUBLIC_API, 'thirdParty', legacy), v2.uuid);
+  assert.equal(await begin(origin, 'thirdParty', ['oidc/GitHub', 'common-oidc/[{"name":"GitHub"}]']), v2.uuid);
+  assert.equal(await begin(origin, 'thirdParty', ['oidc/github-other'], 'github-other'), v2.uuid);
+  assert.equal(diagnostics.length, quiet);
+  api.cancel();
+  options.set('diagnostic-log-enabled', '1');
+  const printable = Buffer.from('AA>AA?'.padEnd(32, 'x')).toString('base64');
+  options.set(key, JSON.stringify({ id: v2.id, uuid: printable }));
+  assert.equal(await begin(origin, 'thirdParty', legacy), printable);
+  assert(diagnostics.slice(quiet).some(d => d.message.includes('web_identity mode=text_existing')));
+  assert(!diagnostics.slice(quiet).some(d => d.message.includes(printable)));
+  api.cancel();
+  console.log('PASS legacy GitHub scoping, install stability, printable tag reuse and disabled logging');
+}
 async function checkWebQueryEncoding() {
   const api = new Api();
   const identity = { id: '1700000013', uuid: Buffer.alloc(32, 0xfb).toString('base64') };
   options.set('api-client-identity-v2', JSON.stringify(identity));
   api.configure('https://private.test', 'thirdParty', false);
-  respond(['oidc/github']); await api.loginOptions();
+  respond(['oidc/gitlab']); await api.loginOptions();
   respond({ code: 'private-code', url: '/login' });
-  await api.startWebLogin('github', false, false);
+  await api.startWebLogin('gitlab', false, false);
   respond({}); await api.pollWebLogin();
   const query = new URL(calls.at(-1).url);
   assert.equal(query.searchParams.get('uuid'), identity.uuid);
@@ -1062,6 +1199,8 @@ async function checkAuthorizationUrls() {
   }
   assert.equal(pending.length, 0);
   await checkDeviceIdentity();
+  await checkSctgWebIdentity();
+  await checkWebIdentityScope();
   await checkWebEnvelopes();
   await checkWebHandoff();
   await checkWebHandoff(true);

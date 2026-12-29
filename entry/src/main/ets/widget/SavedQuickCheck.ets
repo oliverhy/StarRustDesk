@@ -105,11 +105,15 @@ export struct SavedQuickCheck {
     if (this.epoch === epoch) this.running = false
   }
 
+  // Only pass the fixed card identity. ArkUI snapshots positional string
+  // arguments, so read the live @State in Text's own update callback.
   @Builder
-  private metric(title: string, value: string) {
+  private metric(isRelay: boolean) {
     Column({ space: 5 }) {
-      Text(translate(title, this.lang)).fontSize(13).fontColor(settingsPalette(this.dark).muted).width('100%')
-      Text(value).fontSize(17).fontWeight(600).fontColor(settingsPalette(this.dark).blue).width('100%')
+      Text(translate(isRelay ? '中继服务器' : 'ID 服务器', this.lang))
+        .fontSize(13).fontColor(settingsPalette(this.dark).muted).width('100%')
+      Text(isRelay ? this.relay : this.server)
+        .fontSize(17).fontWeight(600).fontColor(settingsPalette(this.dark).blue).width('100%')
     }.layoutWeight(1).padding(12).borderRadius(14).backgroundColor(settingsPalette(this.dark).app)
   }
 
@@ -123,8 +127,8 @@ export struct SavedQuickCheck {
       Scroll() {
         Column({ space: 12 }) {
           Row({ space: 8 }) {
-            this.metric('ID 服务器', this.server)
-            this.metric('中继服务器', this.relay)
+            this.metric(false)
+            this.metric(true)
           }.width('100%')
           Text(translate('上方为服务器 TCP 建连耗时，不是设备延迟。本次检测不会连接远端设备。', this.lang))
             .fontSize(13).fontColor(settingsPalette(this.dark).muted).width('100%')

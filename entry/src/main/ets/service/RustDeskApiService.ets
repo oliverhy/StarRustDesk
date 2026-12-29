@@ -116,6 +116,7 @@ export class RustDeskApiService {
   private oidcCode: string = '';
   private oidcDeadline: number = 0;
   private oidcOptions: string[] = [];
+  private legacyOidc: boolean = false;
   private clientIdentity?: ApiClientIdentity;
   private oidcPolls: number = 0;
   private static diagnosticSequence: number = 0;
@@ -347,6 +348,7 @@ export class RustDeskApiService {
     this.boundRendezvous = ''; this.boundKey = '';
     this.server = normalized;
     this.oidcOptions = [];
+    this.legacyOidc = false;
     this.clientIdentity = undefined;
     this.provider = provider;
     this.allowHttp = allowHttp;
@@ -529,7 +531,28 @@ export class RustDeskApiService {
     return { id: id, uuid: new util.Base64Helper().encodeToStringSync(tag) };
   }
 
-  private beginIdentity(): ApiClientIdentity {
+  // SCTGDesk's legacy GitHub endpoint interprets the decoded tag as UTF-8.
+  // Keep the 32-byte RustDesk wire contract and never rewrite the installation
+  // identity or re-bind an existing token. This is a label, not a credential.
+  private webUuid(uuid: string, op: string): string {
+    if (this.provider !== 'thirdParty' || !this.legacyOidc || op.toLowerCase() !== 'github' ||
+      RustDeskApiService.isPublicServer(this.server)) return uuid;
+    const codec = new util.Base64Helper();
+    if (codec.decodeSync(uuid).every((b: number) => b >= 32 && b <= 126)) {
+      this.trace('web_identity mode=text_existing raw_redacted=true');
+      return uuid;
+    }
+    const tag = ApiConnectionPolicy.webIdentityTag(this.server, uuid);
+    if (!tag) {
+      this.trace('web_identity mode=unavailable raw_redacted=true');
+      throw new Error();
+    }
+    const encoded = codec.encodeToStringSync(util.TextEncoder.create().encodeInto(tag));
+    this.trace('web_identity mode=text_derived raw_redacted=true');
+    return encoded;
+  }
+
+  private beginIdentity(webOp: string = ''): ApiClientIdentity {
     // Match the mobile wire format, not a hardware identifier or the PC host's
     // private identity. Never replace the native client-id used by remote sessions.
     const option = 'api-client-identity-v2';
@@ -537,7 +560,7 @@ export class RustDeskApiService {
       const stored = RustDeskNapi.getOption(option);
       const value = stored ? JSON.parse(stored) as ApiClientIdentity : this.newIdentity();
       if (this.validIdentity(value) && (stored || RustDeskNapi.setOption(option, JSON.stringify(value)) === 0)) {
-        this.clientIdentity = { id: value.id, uuid: value.uuid };
+        this.clientIdentity = { id: value.id, uuid: webOp ? this.webUuid(value.uuid, webOp) : value.uuid };
         this.trace('client_identity source=' + (stored ? 'local' : 'generated') + ' id_kind=numeric format=base64');
         return this.clientIdentity;
       }
@@ -619,6 +642,7 @@ export class RustDeskApiService {
     const epoch = this.epoch;
     const offered: string[] = [];
     this.oidcOptions = offered;
+    this.legacyOidc = false;
     const reply = await this.request('/api/login-options', 'GET', undefined, false);
     if (epoch !== this.epoch || offered !== this.oidcOptions) throw new ApiFailure('请求已取消', 0, 'cancelled');
     const options = reply.loginOptions || [];
@@ -641,6 +665,7 @@ export class RustDeskApiService {
         if (this.oidcOptions.length === 30) break;
       }
     }
+    this.legacyOidc = !common;
     this.trace('web_options_ready count=' + this.oidcOptions.length + ' format=' + (common ? 'common' : 'legacy'));
     return this.oidcOptions.map((name: string) => { return { name: name } as ApiLoginOption; });
   }
@@ -799,13 +824,16 @@ export class RustDeskApiService {
     this.clearTransport();
     this.bindTransport(authorizeConnections);
     this.remember = remember;
-    const identity = this.beginIdentity();
+    const identity = this.beginIdentity(op);
     const body: OidcRequest = { op: op, id: identity.id, uuid: identity.uuid, deviceInfo: this.loginDevice(),
       apiDomain: this.server };
     const epoch = this.epoch;
     const reply = await this.request('/api/oidc/auth', 'POST', JSON.stringify(body), false);
     if (epoch !== this.epoch) throw new ApiFailure('请求已取消', 0, 'cancelled');
     this.checkLoginNetwork();
+    if (this.provider === 'thirdParty' && reply.code === 'UUID_ERROR') {
+      throw this.webStartFailure('uuid_rejected', '服务器不接受当前登录设备标识，请联系管理员核对 API 版本');
+    }
     if (typeof reply.code !== 'string' || !reply.code.trim() || reply.code.length > 16384 ||
       /[\x00-\x1f\x7f-\x9f\ud800-\udfff]/u.test(reply.code)) {
       throw this.webStartFailure('invalid_code', '服务器未提供有效的网页登录确认码，请检查第三方登录配置');
