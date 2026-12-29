@@ -3175,7 +3175,8 @@ export struct ConnectionPage {
     }
     const compactQuery: string = query.replace(/\s+/g, '')
     const compactRemoteId: string = item.remoteId.toLowerCase().replace(/\s+/g, '')
-    return item.name.toLowerCase().includes(query) || compactRemoteId.includes(compactQuery)
+    return item.name.toLowerCase().includes(query) || compactRemoteId.includes(compactQuery) ||
+      item.name.toLowerCase().replace(/\s+/g, ' ').includes(query.replace(/\s+/g, ' '))
   }
 
   filteredSavedConnectionCount(): number {
