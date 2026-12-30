@@ -871,6 +871,7 @@ struct RemotePage {
   private multiTouchMoved: boolean = false;
   private multiTouchRemoteX: number = 0;
   private multiTouchRemoteY: number = 0;
+  private multiTouchScrollPositioned: boolean = false;
   private threeFingerGestureActive: boolean = false;
   private displaySwipe: RemoteDisplaySwipe = new RemoteDisplaySwipe();
   private threeFingerDisplayAtStart: number = 0;
@@ -2117,7 +2118,7 @@ struct RemotePage {
     // Counters are per interval, not per event logs. Also sample idle intervals
     // so a report can distinguish no movement delivery from invisible rendering.
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') === '1') {
+      if (RustDeskNapi.diagnosticsActive()) {
         let virtualHotspotError: number = -1;
         if (this.showVirtualMouse && !this.relativeMouseEnabled && this.pointerInitialized &&
           this.componentWidth > 0 && this.componentHeight > 0 && this.remoteWidth > 0 && this.remoteHeight > 0) {
@@ -8283,6 +8284,7 @@ struct RemotePage {
         Math.hypot(secondSample.windowX - this.foldPadPairSecondX, secondSample.windowY - this.foldPadPairSecondY) >= FOLD_PAD_TAP_SLOP);
       if (moved) this.foldPadPairCanTap = false;
       if (event.type === TouchType.Move && first && second && this.foldPadButton === 0 && (moved || this.foldPadScrolling)) {
+        if (!this.foldPadScrolling) this.remoteWheel.reset();
         this.foldPadScrolling = true;
         const x = (first.windowX + second.windowX) / 2;
         const y = (first.windowY + second.windowY) / 2;
@@ -11399,7 +11401,7 @@ struct RemotePage {
       this.lastPinchCenterX = centerX;
       this.lastPinchCenterY = centerY;
       this.lastPinchUpdateAt = Date.now();
-      if (this.inputMode === INPUT_MODE_TOUCH) {
+      if (this.inputMode === INPUT_MODE_TOUCH && !this.showVirtualMouse && !this.relativeMouseEnabled) {
         let remotePoint: RemotePoint = this.updatePointerFromLocal(
           (event.touches[0].x + event.touches[1].x) / 2,
           (event.touches[0].y + event.touches[1].y) / 2);
@@ -11427,7 +11429,20 @@ struct RemotePage {
           this.isPinching = true;
         } else if (centerMove >= MULTI_TOUCH_MOVE_THRESHOLD) {
           this.multiTouchGesture = 1;
+          this.remoteWheel.reset();
+          this.multiTouchScrollPositioned = false;
         }
+      }
+
+      // Keep the original centroid while deciding. The wheel has its own
+      // burst limit: the pinch renderer's 16 ms throttle would lose short swipes.
+      if (this.multiTouchGesture === 1) {
+        const scrollX: number = centerX - this.multiTouchLastCenterX;
+        const scrollY: number = centerY - this.multiTouchLastCenterY;
+        this.multiTouchLastCenterX = centerX;
+        this.multiTouchLastCenterY = centerY;
+        this.sendTouchScroll(scrollX, scrollY, true);
+        return;
       }
 
       let now: number = Date.now();
@@ -11439,8 +11454,6 @@ struct RemotePage {
       this.lastPinchUpdateAt = now;
       this.lastPinchCenterX = centerX;
       this.lastPinchCenterY = centerY;
-      this.multiTouchLastCenterX = centerX;
-      this.multiTouchLastCenterY = centerY;
 
       if (this.multiTouchGesture === 2 && this.pinchStartDistance > 0) {
         let nextScale: number = Math.max(0.5,
@@ -11452,8 +11465,6 @@ struct RemotePage {
         let displayLocalX: number = this.inputMode === INPUT_MODE_MOUSE ? localCenterX - this.getDisplayLeft() : localCenterX;
         let displayLocalY: number = this.inputMode === INPUT_MODE_MOUSE ? localCenterY - this.getDisplayTop() : localCenterY;
         this.applyPinchTransform(displayLocalX, displayLocalY, nextScale, deltaX, deltaY);
-      } else if (this.multiTouchGesture === 1) {
-        this.sendTouchScroll(deltaX, deltaY);
       }
     }
 
@@ -11497,11 +11508,24 @@ struct RemotePage {
     this.clampViewportOffset();
   }
 
-  sendTouchScroll(deltaX: number, deltaY: number): void {
+  sendTouchScroll(deltaX: number, deltaY: number, fromCanvas: boolean = false): void {
+    if (this.connectionStatus !== ConnectionStatus.CONNECTED) return;
     const step: RemoteWheelStep = this.remoteWheel.convert(-deltaX, -deltaY, 'touch', -1, Date.now());
-    if (step.x !== 0 || step.y !== 0) {
-      ConnectionService.sendMouseWheel(step.x, step.y);
+    if (step.x === 0 && step.y === 0) return;
+    // Wheel packets have no position. In direct touch only, target the area
+    // under the initial fingers once, without clicking or dragging the cursor.
+    if (fromCanvas && this.inputMode === INPUT_MODE_TOUCH && !this.showVirtualMouse &&
+      !this.relativeMouseEnabled && !this.multiTouchScrollPositioned) {
+      const x: number = this.multiTouchRemoteX;
+      const y: number = this.multiTouchRemoteY;
+      if (!Number.isFinite(x) || !Number.isFinite(y) ||
+        x < 0 || y < 0 || x >= this.remoteWidth || y >= this.remoteHeight) return;
+      const result: number | undefined = ConnectionService.sendMouseEvent(x, y, 0);
+      this.pointerDelivery?.noteMove(x, y, result);
+      if (result !== 0) return;
+      this.multiTouchScrollPositioned = true;
     }
+    ConnectionService.sendMouseWheel(step.x, step.y);
   }
 
   updateEdgeAutoPan(remoteX: number, remoteY: number, fromTouch: boolean): void {

@@ -140,7 +140,7 @@ export class CloudSyncTrace {
     if (!STAGES.includes(stage)) return
     // Detail records do not replace the failing operation's stage.
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') return
+      if (!RustDeskNapi.diagnosticsActive()) return
       const fields: SafeTraceField[] = [
         { key: 'enabled', value: details.enabled }, { key: 'baseline_ready', value: details.baselineReady },
         { key: 'encrypted', value: details.encrypted }, { key: 'server_configured', value: details.serverConfigured },
@@ -181,7 +181,7 @@ export class CloudSyncTrace {
   counts(stage: 'restore_preview' | 'restore_verified', connections: number, groups: number): void {
     this.event(stage)
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') return
+      if (!RustDeskNapi.diagnosticsActive()) return
       RustDeskNapi.appendDiagnosticLog('cloud-sync',
         `op_id=${this.id} stage=${stage} connections=${Math.max(0, Math.floor(connections))} groups=${Math.max(0, Math.floor(groups))}`)
     } catch (_e) {}
@@ -191,7 +191,7 @@ export class CloudSyncTrace {
     if (!stage.startsWith('system_') && !stage.startsWith('cleanup_') &&
       !['success', 'pending', 'failed', 'cancelled', 'coalesced', 'busy'].includes(stage)) this.stage = stage
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') return
+      if (!RustDeskNapi.diagnosticsActive()) return
       RustDeskNapi.appendDiagnosticLog('cloud-sync',
         `op_id=${this.id} action=${this.action} stage=${stage} operation_stage=${this.stage} code=${Number.isFinite(code) ? code : 0} state=${Number.isFinite(state) ? state : -1} elapsed_ms=${Math.max(0, Date.now() - this.started)}`)
     } catch (_e) {}

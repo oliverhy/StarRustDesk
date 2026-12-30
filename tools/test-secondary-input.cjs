@@ -34,13 +34,14 @@ const c = { exports: {}, Number, Math, Date: { now: () => 10000 }, setTimeout: (
 };
 vm.runInNewContext(ts.transpile(model), c); c.secondaryRemotePoint = c.exports.secondaryRemotePoint;
 vm.runInNewContext(ts.transpile(fs.readFileSync(path.join(root, 'model/SecondaryTouchGesture.ets'), 'utf8')), c);
+vm.runInNewContext(ts.transpile(fs.readFileSync(path.join(root, 'model/RemoteWheelNormalizer.ets'), 'utf8')), c);
 c.SecondaryTouchGesture = c.exports.SecondaryTouchGesture;
 vm.runInNewContext(ts.transpile('class Page {' + ['releaseInputs','modifiers','point','mouse','axis','touch','clearTouchLongPress','sendTouchActions'].map(method).join('\n') + '} globalThis.Page=Page;'), c);
 const p = Object.assign(new c.Page(), { frameReady: true, token: 7, touchId: -1, mouseButtons: 0,
   touchDraining: false, lastTouchAt: 0, lastMoveAt: 0, areaWidth: 1000, areaHeight: 1000,
   remoteWidth: 1920, remoteHeight: 1080, zoom: 1, panX: 0, panY: 0, longPressTimer: -1,
   touchGesture: new c.SecondaryTouchGesture(), focusInput() {}, showTouchCursor() {},
-  touchWheel: { reset() {}, convert: (x,y) => ({x,y}) }, wheel: { reset() {}, convert: (x,y) => ({x,y}) } });
+  touchWheel: new c.exports.RemoteWheelNormalizer(), wheel: { reset() {}, convert: (x,y) => ({x,y}) } });
 const event = (action, button, x, y, extra={}) => ({ action, button, x, y, source: 2, sourceTool: 1,
   stopPropagation() {}, ...extra });
 p.mouse(event(2, 1, 500, 500));
@@ -58,6 +59,19 @@ p.touch(touch(1, [finger, { id: 3, x: 600, y: 500 }], [{ id: 3, x: 600, y: 500 }
 const count = calls.length; p.touch(touch(3, [], [finger]));
 assert.equal(calls.length, count + 2, 'two-finger tap emits one balanced right click');
 assert.equal(calls.at(-2)[4], 3); assert.equal(calls.at(-1)[4], 4);
+for (const distance of [11, 13]) {
+  const start = calls.length;
+  const pair = [finger, {id: 3, x: 600, y: 500}];
+  p.touch(touch(1, [finger], [finger]));
+  p.touch(touch(1, pair, [pair[1]]));
+  for (let i=1; i<=distance; ++i) {
+    const moved = pair.map(f=>({...f, y: f.y+i}));
+    p.touch(touch(2, moved, moved));
+  }
+  p.touch(touch(3, [], pair));
+  assert.deepEqual(calls.slice(start).map(v=>[v[0], ...v.slice(4)]), distance===11 ? [] : [['wheel',0,-1,0]],
+    'secondary display: no right click or remainder from another stroke');
+}
 p.releaseInputs(); assert.deepEqual(calls.at(-1), ['release', 7]);
 vm.runInNewContext(ts.transpile('class SwitchPage {' + method('onRemoteDisplayChanged') +
   '} globalThis.SwitchPage=SwitchPage;'), c);

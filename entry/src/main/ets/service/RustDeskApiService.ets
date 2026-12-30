@@ -125,7 +125,7 @@ export class RustDeskApiService {
   // Never pass a URL, request/response body, account name or exception message.
   private trace(event: string): void {
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') === '1') {
+      if (RustDeskNapi.diagnosticsActive()) {
         RustDeskNapi.appendDiagnosticLog('api-account', `epoch=${this.epoch} ${event}`);
       }
     } catch (_e) { /* Diagnostics must not change authentication behavior. */ }

@@ -244,6 +244,33 @@ export class RustDeskNapi {
     return (rustdeskNapi as ESObject).setDiagnosticLogEnabled(enabled)
   }
 
+  // Use only for application events that go through appendDiagnosticLog.
+  // It must not affect system logging, fault collection or the saved preference.
+  static diagnosticsActive(): boolean {
+    try {
+      return RustDeskNapi.getOption('diagnostic-log-enabled') === '1' ||
+        RustDeskNapi.feedbackLogRemaining() > 0
+    } catch (_) {
+      return false
+    }
+  }
+
+  static beginFeedbackLog(): number {
+    return rustdeskNapi.beginFeedbackLog()
+  }
+
+  static feedbackLogRemaining(): number {
+    return rustdeskNapi.feedbackLogRemaining()
+  }
+
+  static finishFeedbackLog(): string {
+    return rustdeskNapi.finishFeedbackLog()
+  }
+
+  static discardFeedbackLog(): void {
+    rustdeskNapi.discardFeedbackLog()
+  }
+
   static appendDiagnosticLog(component: string, message: string): number {
     return (rustdeskNapi as ESObject).appendDiagnosticLog(component, message)
   }

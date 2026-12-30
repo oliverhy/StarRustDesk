@@ -2070,6 +2070,32 @@ static napi_value GetDiagnosticLog(napi_env env, napi_callback_info info) {
     return ret;
 }
 
+static napi_value BeginFeedbackLog(napi_env env, napi_callback_info) {
+    napi_value ret;
+    napi_create_int32(env, DiagnosticLog::instance().beginFeedbackLog(), &ret);
+    return ret;
+}
+
+static napi_value FeedbackLogRemaining(napi_env env, napi_callback_info) {
+    napi_value ret;
+    napi_create_int32(env, DiagnosticLog::instance().feedbackLogRemaining(), &ret);
+    return ret;
+}
+
+static napi_value FinishFeedbackLog(napi_env env, napi_callback_info) {
+    const auto snapshot = DiagnosticLog::instance().finishFeedbackLog();
+    napi_value ret;
+    napi_create_string_utf8(env, snapshot.c_str(), snapshot.size(), &ret);
+    return ret;
+}
+
+static napi_value DiscardFeedbackLog(napi_env env, napi_callback_info) {
+    DiagnosticLog::instance().discardFeedbackLog();
+    napi_value ret;
+    napi_get_undefined(env, &ret);
+    return ret;
+}
+
 static napi_value ClearDiagnosticLog(napi_env env, napi_callback_info info) {
     DiagnosticLog::instance().clear();
     DiagnosticLog::instance().append("I", "app", "diagnostic_log_cleared");
@@ -3234,6 +3260,10 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"setDiagnosticLogEnabled", nullptr, SetDiagnosticLogEnabled, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"appendDiagnosticLog", nullptr, AppendDiagnosticLog, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getDiagnosticLog", nullptr, GetDiagnosticLog, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"beginFeedbackLog", nullptr, BeginFeedbackLog, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"feedbackLogRemaining", nullptr, FeedbackLogRemaining, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"finishFeedbackLog", nullptr, FinishFeedbackLog, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"discardFeedbackLog", nullptr, DiscardFeedbackLog, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"clearDiagnosticLog", nullptr, ClearDiagnosticLog, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setPerformancePreset", nullptr, SetPerformancePreset, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"setGameMode", nullptr, SetGameMode, nullptr, nullptr, nullptr, napi_default, nullptr},

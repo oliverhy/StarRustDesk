@@ -111,6 +111,7 @@ function environment(config = {}) {
         keys.forEach((key, i) => options.set(key, values[i])); config.afterCommit?.(options, credentials)
         return config.undefinedCommitResult ? undefined : 0
       },
+      diagnosticsActive: () => options.get('diagnostic-log-enabled') === '1',
       appendDiagnosticLog: (_, value) => { if (config.logError) throw new Error('logger'); logs.push(value) } },
     asset: {
       Tag: { ALIAS: 'alias', SECRET: 'secret', ACCESSIBILITY: 'accessibility', SYNC_TYPE: 'sync', RETURN_TYPE: 'return' },

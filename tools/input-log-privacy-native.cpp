@@ -19,6 +19,28 @@ static std::tm* localtime_r(const std::time_t* time, std::tm* out) {
 
 int main(int argc, char** argv) {
     assert(argc == 2);
+    constexpr int64_t window = 15LL * 60 * 1000;
+    FeedbackLogBuffer capture;
+    assert(capture.remaining(5000) == 0);
+    assert(capture.begin(5000) == window);
+    assert(capture.begin(5012) == window - 12); // returning to settings cannot extend consent
+    capture.push(5000 + window - 1, "last valid event");
+    capture.push(5000 + window, "too late");
+    assert(capture.remaining(5000 + window) == -1);
+    assert(capture.finish(5000 + window + 60000) == "last valid event");
+    assert(capture.finish(5000 + 2 * window).empty());
+    assert(!capture.present());
+    assert(capture.begin(99) == window);
+    capture.push(100, "fail closed");
+    assert(capture.finish(98).empty());
+    assert(capture.begin(-1) == 0);
+    capture.begin(100);
+    for (int n = 0; n < 400; ++n) capture.push(100 + n, std::string(1024, 'x'));
+    capture.push(550, "tail");
+    const auto capped = capture.finish(551);
+    assert(capped.size() <= 256 * 1024 && capped.substr(capped.size() - 4) == "tail");
+    capture.push(552, "after stop");
+    assert(capture.finish(553) == capped);
     const std::string root = argv[1];
     auto& log = DiagnosticLog::instance();
     log.initialize(root);
@@ -68,5 +90,32 @@ int main(int argc, char** argv) {
     log.setEnabled(false);
     log.append("I", "input", "disabled-marker");
     assert(log.exportText().find("disabled-marker") == std::string::npos);
+    const auto before = log.exportText();
+    assert(log.beginFeedbackLog() > 0);
+    log.setEnabled(false); // SettingsPage re-applies the user's normal preference
+    log.append("I", "test", "temp-marker password=private-value");
+    const auto snapshot = log.finishFeedbackLog();
+    assert(snapshot.find("temp-marker") != std::string::npos);
+    assert(snapshot.find("private-value") == std::string::npos);
+    assert(snapshot.find("previous") == std::string::npos);
+    assert(log.feedbackLogRemaining() == -1);
+    log.append("I", "test", "ignored-marker");
+    assert(log.finishFeedbackLog() == snapshot);
+    assert(log.exportText() == before);
+    log.discardFeedbackLog();
+    assert(log.feedbackLogRemaining() == 0 && log.finishFeedbackLog().empty());
+    assert(log.beginFeedbackLog() > 0);
+    log.append("I", "test", "new-session-only");
+    log.setEnabled(true);
+    assert(log.beginFeedbackLog() == 0);
+    log.append("I", "test", "persistent-only");
+    assert(log.finishFeedbackLog().find("new-session-only") != std::string::npos);
+    assert(log.finishFeedbackLog().find("temp-marker") == std::string::npos);
+    assert(log.finishFeedbackLog().find("persistent-only") == std::string::npos);
+    assert(log.exportText().find("persistent-only") != std::string::npos);
+    assert(log.exportText().find("new-session-only") == std::string::npos);
+    log.clear();
+    assert(log.feedbackLogRemaining() == 0);
+    std::cout << "PASS temporary capture: deadline, suspend, discard, capacity, isolation, persistent preference\n";
     std::cout << "PASS input log privacy: production writer, legacy current/previous export, content redaction, preserved stages and disabled gate\n";
 }

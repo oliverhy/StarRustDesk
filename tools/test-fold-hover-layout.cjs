@@ -57,19 +57,22 @@ const sandbox = { TouchType, ConnectionStatus: { CONNECTED: 1 }, VIRTUAL_MODIFIE
   setTimeout: (callback, delay) => { timers.set(++nextTimer, callback); dueAt.set(nextTimer, now + delay); return nextTimer; },
   clearTimeout: id => { timers.delete(id); dueAt.delete(id); },
   ConnectionService: { sendMouseEvent: (x, y, action) => events.push(action),
+    sendMouseWheel: (x, y) => events.push(['scroll',x,y]),
     sendKeyEvent: code => events.push(['key', code]), sendShortcutKey: (key, mods) => events.push(['shortcut', key, mods]) },
   RustDeskNapi: { appendDiagnosticLog() {}, getInputCapabilities: () => 0, setOption(key, value) {
     assert.equal(key, 'remote-split-keyboard'); localPreference = value;
   } } };
 const functions = ['applyFoldHoverLayout', 'releaseFoldHoverInputs', 'releaseFoldPadPointer', 'setFoldHoverPadOpen',
   'foldHoverCanInput', 'splitTrackpadCanInput', 'handleFoldHoverKey', 'syncFoldPadPointer', 'handleFoldPadButton', 'handleFoldPadTouch',
-  'finishFoldPadGesture', 'clearFoldPadTap', 'canClickFoldPad', 'flushFoldPadTap', 'tapFoldPad', 'beginFoldPadContact',
+  'finishFoldPadGesture', 'clearFoldPadTap', 'canClickFoldPad', 'flushFoldPadTap', 'tapFoldPad', 'beginFoldPadContact', 'sendTouchScroll',
   'canUseManualSplitKeyboard', 'getSplitInputPageHeight', 'readManualSplitKeyboardLayout', 'toggleManualSplitKeyboard',
   'closeManualSplitKeyboard', 'handleTabletKey', 'handleTabletWheel', 'scheduleTabletWheel',
   'readFoldHoverLayout', 'refreshFoldHoverLayout'];
 const constants = page.match(/^const FOLD_PAD_[A-Z_]+: number = \d+;/gm).join('\n');
 vm.runInNewContext(ts.transpile(constants + '\nclass FoldPage {' + functions.map(method).join('\n') +
   '} globalThis.FoldPage = FoldPage;'), sandbox);
+const wheelModel = { exports: {} };
+vm.runInNewContext(ts.transpile(read('model/RemoteWheelNormalizer.ets')), wheelModel);
 const p = Object.assign(new sandbox.FoldPage(), {
   foldHoverTop: 0, foldPadButton: 0, foldPadTouchId: -1, foldPadSecondId: -1, remoteWidth: 1920, remoteHeight: 1080,
   foldPadButtonTouchId: -1, foldPadTapTimer: -1,
@@ -88,7 +91,7 @@ const p = Object.assign(new sandbox.FoldPage(), {
   sendLeftClick() { events.push(1, 2); },
   sendRightDown() { this.rightButtonHeld = true; events.push(3); },
   sendRightUp() { this.rightButtonHeld = false; events.push(4); },
-  sendTouchScroll(_x, y) { events.push(['scroll', y]); },
+  remoteWheel: new wheelModel.exports.RemoteWheelNormalizer(),
   getPrintableShortcutKeyCode(key) { return key.charCodeAt(0); },
   toggleVirtualModifier(code) { if (code === 17) this.virtualCtrlSelected = !this.virtualCtrlSelected; },
   getVirtualModifierMask() { return this.virtualCtrlSelected ? 1 : 0; },
@@ -217,7 +220,17 @@ p.handleFoldPadTouch(e('Down', [a, b], [b]));
 p.handleFoldPadTouch(e('Move', [{ ...a, windowY: 40 }, { ...b, windowY: 40 }]));
 p.handleFoldPadTouch(e('Up', [b], [a]));
 p.handleFoldPadTouch(e('Up', [], [b]));
-assert.deepEqual(events.splice(0), [['scroll', 15]]);
+assert.deepEqual(events.splice(0), [['scroll', 0, -1]]);
+for (const distance of [11, 13]) {
+  pair();
+  for (let i=1; i<=distance; ++i) {
+    advance(8);
+    p.handleFoldPadTouch(e('Move', [a,b].map(f=>({...f, windowY:f.windowY+i}))));
+  }
+  p.handleFoldPadTouch(e('Up', [b], [a]));
+  p.handleFoldPadTouch(e('Up', [], [b]));
+  assert.deepEqual(events.splice(0), distance === 11 ? [] : [['scroll',0,-1]], 'no stale detents or right-click');
+}
 p.handleFoldPadButton(2, e('Down', [a]));
 p.setFoldHoverPadOpen(false);
 p.handleFoldPadButton(2, e('Up', [], [a]));

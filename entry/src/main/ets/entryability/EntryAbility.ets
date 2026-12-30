@@ -11,6 +11,7 @@ import { CommunicationService } from '../service/CommunicationService';
 import { AccountSession } from '../service/RustDeskApiService';
 import { RemoteDisplayPolicy } from '../service/RemoteDisplayPolicy';
 import { SystemFaultDiagnostic } from '../service/SystemFaultDiagnostic';
+import { FeedbackCapture } from '../service/FeedbackCapture';
 import { LanguageService } from '../utils/LanguageService';
 import { PeerOnlinePreference } from '../service/PeerOnlinePreference';
 import { ThemePreference } from '../service/ThemePreference';
@@ -71,6 +72,7 @@ export default class EntryAbility extends UIAbility {
     PcHostDemo.destroy();
     SunshineExperiment.leaveForeground();
     SystemFaultDiagnostic.stop();
+    try { FeedbackCapture.discard(); } catch (_) {}
     CommunicationService.dispose();
     RemoteSessionBackgroundTask.shutdown()
     RustDeskNapi.appendDiagnosticLog('app', 'ability_destroy')

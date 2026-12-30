@@ -934,6 +934,104 @@ API 登录与地址簿	API login and address book
 会话录像	Session recordings
 查看 / 导出  >	View / export >
 加入 QQ 群	Join QQ group
+意见反馈	Feedback
+建议、问题或 Bug，可附图片、视频和诊断日志	Suggestions, issues or bugs, with photos, video or diagnostics
+去反馈	Send feedback
+优化建议	Suggestion
+使用问题	Question
+故障反馈	Bug
+你遇到了什么？请写下操作步骤、实际表现和预期效果。	Describe what you did, what happened and what you expected.
+添加图片	Add photo
+添加视频	Add video
+附诊断日志	Diagnostics
+最多 4 张 JPG/PNG（每张 8 MB）、1 段 MP4/MOV（40 MB），合计不超过 48 MB。	Up to 4 JPG/PNG photos (8 MB each), one MP4/MOV (40 MB), 48 MB total.
+图片附件	Photo
+视频附件	Video
+脱敏日志	Filtered log
+查看日志	View log
+收起日志	Hide log
+移除附件	Remove
+没有可附带的脱敏记录	No diagnostics available
+目前仅支持 JPG、PNG、MP4 和 MOV	Only JPG, PNG, MP4 and MOV are supported
+附件数量或大小超出限制	Too many files or file too large
+请勿提交密码、密钥、设备 ID 或私人画面。图片和视频按原文件上传，可能包含位置信息。	Never include passwords, keys, device IDs or private screens. Original photos and videos may contain location data.
+补充内容将上传至香港服务器，仅由维护者处理。	Additional details go to the Hong Kong server for manual review only.
+文件无法读取，请重新选择	Cannot read file. Select it again.
+反馈未提交，请检查网络后重试	Could not send. Check your connection and retry.
+提交较频繁，请稍后重试	Too many requests. Try again later.
+正在提交反馈	Sending feedback
+正在上传附件	Uploading
+确认提交结果	Check submission
+暂时未收到回执，请重试确认，无需再次上传。	No receipt yet. Retry to check, without uploading again.
+反馈已收到	Feedback received
+反馈编号	Reference
+提交反馈	Submit
+反馈状态已变化，请返回「我的反馈」刷新后查看。	Status changed. Refresh My feedback to check the latest update.
+请先处理当前草稿，再补充资料。	Finish your current draft before adding details.
+补充资料	Add details
+取消补充	Cancel follow-up
+提交补充	Send details
+处理回复	Replies
+维护助手	Maintenance assistant
+有新进展	New update
+无法开启临时诊断，请重新打开反馈页后重试。	Couldn't start temporary diagnostics. Reopen Feedback and try again.
+未采集到可用记录，请复现问题后再添加。	No usable diagnostic events. Reproduce the problem and try again.
+诊断日志未开启	Diagnostics are off
+未能附上日志，可重新勾选或直接提交。	Unable to attach the log. Try again or submit without it.
+临时诊断只在本机记录 15 分钟，不改变常规设置。开启后请再复现一次问题，30 分钟内返回「意见反馈」，即可查看、导出或随反馈提交本次脱敏日志。	Temporary diagnostics record locally for up to 15 minutes without changing your settings. Reproduce the issue, then reopen Feedback within 30 minutes to view, export or submit the filtered log.
+开启并去复现	Enable and reproduce
+不附日志，继续填写	Continue without a log
+临时诊断中	Recording diagnostics
+临时诊断已结束	Recording stopped
+请在开启后 30 分钟内添加或丢弃本次日志，再提交反馈。	Attach or discard this log within 30 minutes of starting, then submit your feedback.
+去复现	Reproduce issue
+结束并添加	Stop and attach
+添加本次日志	Attach log
+无法访问安全存储，请解锁设备后重试。	Secure storage unavailable. Unlock your device and try again.
+写反馈	Send feedback
+我的反馈	My feedback
+反馈已提交，但查询凭证未保存。关闭前请重试保存，无需重新提交。	Feedback sent, but the access key wasn't saved. Retry saving before closing. No need to resubmit.
+重试保存	Retry saving
+查看处理进度	View progress
+部分记录暂时无法读取，请稍后刷新。	Some records couldn't be read. Please refresh later.
+移除失败，请稍后重试。	Couldn't remove this record. Try again later.
+提交待确认	Unconfirmed
+尚未提交	Not submitted
+等待处理	Queued
+处理中	In progress
+待人工处理	Awaiting review
+待复核	Under review
+已有修复草稿	Draft fix
+暂不采纳	Declined
+处理遇到问题	Processing failed
+测试未通过	Test failed
+已处理	Handled
+需要补充信息	More info needed
+验证中	Testing
+已修复	Fixed
+已发布	Released
+状态待确认	Unknown status
+记录已过期或不可用，显示本机记录。	Expired or unavailable. Showing the local record.
+查询较频繁，请稍后刷新。	Too many requests. Please refresh later.
+暂时无法更新，显示上次记录。	Can't refresh now. Showing the last known status.
+处理记录	History
+状态更新	Status updated
+开发者回复	Developer replies
+暂无回复	No replies yet
+提交版本	App version
+附件数量	Attachments
+最近确认	Last checked
+仅移除本机记录和查询凭证，之后将无法查询此反馈。服务器上的反馈不会删除。	Removing the local record and access key will prevent further checks. The server copy won't be deleted.
+确认移除	Remove
+移除本机记录	Remove from device
+本机提交的反馈	From this device
+暂无反馈记录	No feedback yet
+在「写反馈」提交后，可在这里查看处理进度和开发者回复。	Once you send feedback, check here for progress and developer replies.
+仅本机可查。服务器当前暂存最多 14 天，过期后仅保留本机摘要和上次状态。	Available on this device only. The server retains tickets for up to 14 days. After that, only the local summary and last known status are shown.
+上一页	Previous
+下一页	Next
+请至少输入 4 个字	Enter at least 4 characters
+停止上传	Stop upload
 群号 {0}	Group {0}
 浙ICP备2026058556号-2A	浙ICP备2026058556号-2A
 未检测到 QQ，群号 {0} 已复制	QQ not detected. Group number {0} copied.
@@ -2129,6 +2227,14 @@ VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输
 保存和切换中继地址或整套服务器配置	Save and switch relays or complete server configurations
 登录请求已取消或服务器配置已改变，请重试	Sign-in was cancelled or the server settings changed. Try again.
 无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥	Web sign-in stopped because the ID server could not be verified. Check the server public key.
+2.1.10（2001010）· 优化与修复	2.1.10 (2001010) · Improvements and fixes
+修复和优化一系列问题。	Various bug fixes and improvements.
+2.1.9（2001009）· 优化与修复	2.1.9 (2001009) · Improvements and fixes
+一系列的问题优化和修改。	Various improvements and bug fixes.
+2.1.8（2001008）· 意见反馈	2.1.8 (2001008) · Feedback
+在设置中提交意见或问题，可附图片、视频和脱敏诊断日志。	Send suggestions and problems from Settings with photos, videos and filtered diagnostics.
+在「我的反馈」查看处理进度和回复，根据提示补充资料。	Track progress and replies in My feedback and add details when requested.
+支持临时开启 15 分钟诊断，提交前可预览或移除日志。	Record diagnostics for 15 minutes. Preview or remove the log before submitting.
 2.1.7（2001007）· 登录与快速检测	2.1.7 (2001007) · Sign-in and quick checks
 修复部分 SCTGDesk 服务器使用 GitHub 登录时无法打开授权页面的问题。	Fixed an issue that prevented the GitHub authorization page from opening on some SCTGDesk servers.
 兼容旧版设备标识和已保存的登录状态，优化登录失败提示和脱敏诊断。	Preserved compatibility with older device IDs and saved sessions, and improved sign-in errors and redacted diagnostics.
@@ -2162,3 +2268,6 @@ ID 服务器	ID server
 仅测试获准连接的设备。会按 ID 短暂建立加密链路，远端可能有连接记录。不发送设备密码，不进入桌面。	Only test devices you are authorized to access. A brief encrypted connection via ID may be logged by the host. No device password or desktop access is involved.
 预测速只反映本次链路。正式连接时的路径和延迟可能不同。	This result is for the current path only. An actual session may use a different path and have different latency.
 服务器延迟与设备状态	Server latency and device status
+设备延迟 · 近 30 分钟	Device latency · Last 30 min
+收起延迟	Hide latency
+未测	No data

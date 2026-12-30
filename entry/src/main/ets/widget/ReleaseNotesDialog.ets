@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.7'
-export const RELEASE_NOTES_BUILD: string = '2001007'
+export const RELEASE_NOTES_VERSION: string = '2.1.10'
+export const RELEASE_NOTES_BUILD: string = '2001010'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,17 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.10（2001010）· 优化与修复', [
+            '修复和优化一系列问题。'
+          ])
+          this.buildSection('2.1.9（2001009）· 优化与修复', [
+            '一系列的问题优化和修改。'
+          ])
+          this.buildSection('2.1.8（2001008）· 意见反馈', [
+            '在设置中提交意见或问题，可附图片、视频和脱敏诊断日志。',
+            '在「我的反馈」查看处理进度和回复，根据提示补充资料。',
+            '支持临时开启 15 分钟诊断，提交前可预览或移除日志。'
+          ])
           this.buildSection('2.1.7（2001007）· 登录与快速检测', [
             '修复部分 SCTGDesk 服务器使用 GitHub 登录时无法打开授权页面的问题。',
             '兼容旧版设备标识和已保存的登录状态，优化登录失败提示和脱敏诊断。',

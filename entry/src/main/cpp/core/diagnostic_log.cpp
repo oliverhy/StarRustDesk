@@ -9,11 +9,26 @@
 #include <iomanip>
 #include <sstream>
 #include <sys/stat.h>
+#include <utility>
 
 namespace {
 constexpr size_t MAX_LOG_FILE_BYTES = 2 * 1024 * 1024;
 constexpr size_t MAX_PENDING_LINES = 500;
 constexpr size_t MAX_LOG_LINE_BYTES = 4096;
+constexpr size_t MAX_FEEDBACK_BYTES = 256 * 1024;
+constexpr int64_t FEEDBACK_WINDOW_MS = 15 * 60 * 1000;
+
+int64_t feedbackNowMs() {
+#if defined(CLOCK_BOOTTIME)
+    // Includes suspended time; do not rely on an ArkUI timer or wall-clock changes.
+    struct timespec t {};
+    if (clock_gettime(CLOCK_BOOTTIME, &t) != 0) return -1;
+    return static_cast<int64_t>(t.tv_sec) * 1000 + t.tv_nsec / 1000000;
+#else
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+#endif
+}
 
 size_t fileSize(const std::string& path) {
     struct stat info {};
@@ -71,6 +86,50 @@ std::string redactKeyboardRecord(std::string value) {
 }
 }
 
+int FeedbackLogBuffer::remaining(int64_t now) {
+    if (!present()) return 0;
+    // A stopped snapshot remains available for review until 30 minutes from start.
+    if (now < start_ || now - start_ >= 2 * FEEDBACK_WINDOW_MS) {
+        clear();
+        return 0;
+    }
+    if (now - start_ >= FEEDBACK_WINDOW_MS) stopped_ = true;
+    return stopped_ ? -1 : static_cast<int>(FEEDBACK_WINDOW_MS - (now - start_));
+}
+
+int FeedbackLogBuffer::begin(int64_t now) {
+    const int state = remaining(now);
+    if (now < 0 || state != 0) return state;
+    start_ = now;
+    return static_cast<int>(FEEDBACK_WINDOW_MS);
+}
+
+void FeedbackLogBuffer::push(int64_t now, std::string line) {
+    if (remaining(now) <= 0 || line.size() > MAX_FEEDBACK_BYTES) return;
+    while (bytes_ + line.size() > MAX_FEEDBACK_BYTES) {
+        bytes_ -= lines_.front().size();
+        lines_.pop_front();
+    }
+    bytes_ += line.size();
+    lines_.push_back(std::move(line));
+}
+
+std::string FeedbackLogBuffer::finish(int64_t now) {
+    if (remaining(now) == 0) return {};
+    stopped_ = true;
+    std::string result;
+    result.reserve(bytes_);
+    for (const auto& line : lines_) result += line;
+    return result;
+}
+
+void FeedbackLogBuffer::clear() {
+    lines_.clear();
+    bytes_ = 0;
+    start_ = -1;
+    stopped_ = false;
+}
+
 DiagnosticLog& DiagnosticLog::instance() {
     static DiagnosticLog log;
     return log;
@@ -78,10 +137,32 @@ DiagnosticLog& DiagnosticLog::instance() {
 
 void DiagnosticLog::setEnabled(bool enabled) {
     std::lock_guard<std::mutex> lock(mutex_);
+    if (enabled && feedback_.present()) feedback_.finish(feedbackNowMs());
     enabled_ = enabled;
     if (!enabled_) {
         pendingLines_.clear();
     }
+}
+
+int DiagnosticLog::beginFeedbackLog() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (enabled_) return 0;
+    return feedback_.begin(feedbackNowMs());
+}
+
+int DiagnosticLog::feedbackLogRemaining() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return feedback_.present() ? feedback_.remaining(feedbackNowMs()) : 0;
+}
+
+std::string DiagnosticLog::finishFeedbackLog() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return feedback_.finish(feedbackNowMs());
+}
+
+void DiagnosticLog::discardFeedbackLog() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    feedback_.clear();
 }
 
 void DiagnosticLog::initialize(const std::string& filesDirectory) {
@@ -107,6 +188,10 @@ void DiagnosticLog::initialize(const std::string& filesDirectory) {
 void DiagnosticLog::append(const char* level, const char* component, const std::string& message) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!enabled_) {
+        if (feedback_.present()) {
+            const int64_t now = feedbackNowMs();
+            if (feedback_.remaining(now) > 0) feedback_.push(now, makeLine(level, component, message));
+        }
         return;
     }
     std::string line = makeLine(level, component, message);
@@ -156,6 +241,7 @@ std::string DiagnosticLog::exportText() {
 
 void DiagnosticLog::clear() {
     std::lock_guard<std::mutex> lock(mutex_);
+    feedback_.clear();
     pendingLines_.clear();
     if (!currentPath_.empty()) {
         std::remove(currentPath_.c_str());

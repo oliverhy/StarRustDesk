@@ -75,6 +75,7 @@ vm.runInContext(ts.transpile('class Gesture {'+['touchGesturePoint','handleRemot
 function make(full=false){
   now=1000;output=[];
   const p=Object.assign(new gc.Gesture(),{isFullScreen:full,inputMode:0,multiTouchActive:false,
+    remoteWheel:{reset(){}},
     threeFingerGestureActive:false,zoomScale:1,lastAbsX:100,lastAbsY:100,lastPinchEndedAt:0,remoteWidth:1000,remoteHeight:500,
     touchSequenceDraining:false,touchSequenceMaxFingers:0,displaySwipe:new gc.RemoteDisplaySwipe(),
     displayCount:1,currentDisplay:0,displaySwipeEnabled:true,remotePageVisible:true,connectionStatus:1,lastDisplaySwipeAt:-1});

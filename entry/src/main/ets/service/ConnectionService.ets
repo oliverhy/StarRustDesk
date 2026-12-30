@@ -557,7 +557,7 @@ export class ConnectionService {
   }
 
   static async recordNetworkSnapshot(source: 'connect' | 'online_state' = 'connect'): Promise<void> {
-    if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') {
+    if (!RustDeskNapi.diagnosticsActive()) {
       return
     }
     try {

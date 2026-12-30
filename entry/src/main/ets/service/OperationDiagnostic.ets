@@ -52,7 +52,7 @@ export class OperationDiagnostic {
     const after = this.lastStep;
     this.lastStep = step;
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') return;
+      if (!RustDeskNapi.diagnosticsActive()) return;
       let message = `op_id=${this.id} action=${this.action} step=${step} after=${after} reason=${this.failureReason} elapsed_ms=${Math.max(0, Date.now() - this.started)}`;
       const values: (number | boolean | undefined)[] = [fields.code, fields.result, fields.items, fields.bytes,
         fields.written_bytes, fields.conflicts, fields.deletions, fields.remote_items, fields.writes,

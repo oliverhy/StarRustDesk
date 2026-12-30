@@ -23,7 +23,8 @@ const context = vm.createContext({
   NATIVE_MOUSE_ACTION_MOVE: 3, NATIVE_MOUSE_ACTION_PRESS: 1,
   NATIVE_MOUSE_ACTION_RELEASE: 2, NATIVE_MOUSE_ACTION_CANCEL: 13,
   NATIVE_MOUSE_BUTTON_LEFT: 1, NATIVE_MOUSE_BUTTON_RIGHT: 2,
-  RustDeskNapi: { getOption: () => enabled ? '1' : '0', appendDiagnosticLog: (...v) => logs.push(v) },
+  RustDeskNapi: { getOption: () => enabled ? '1' : '0', diagnosticsActive: () => enabled,
+    appendDiagnosticLog: (...v) => logs.push(v) },
   ConnectionService: { sendMouseEvent: (...v) => { sent.push(v); return 0; }, syncNativeModifierState() {} }
 });
 const cursorConsts = source.match(/^const FALLBACK_CURSOR_[^;]+;/gm).join('\n');

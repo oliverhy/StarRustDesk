@@ -2,7 +2,7 @@ const fs = require('node:fs'), path = require('node:path'), vm = require('node:v
 const ts = require('C:/Program Files/Huawei/DevEco Studio/tools/ohpm/node_modules/typescript');
 const root = path.resolve(__dirname, '..');
 const logs = []; let enabled = false, failLog = false, now = 1000;
-const native = { getOption: () => enabled ? '1' : '0', appendDiagnosticLog: (scope, text) => {
+const native = { diagnosticsActive: () => enabled, appendDiagnosticLog: (scope, text) => {
   if (failLog) throw Error('logger unavailable'); logs.push({scope,text});
 } };
 function load(name, deps) {

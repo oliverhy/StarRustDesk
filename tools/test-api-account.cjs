@@ -19,6 +19,7 @@ let transportContext = '';
 const diagnostics = [];
 let digestAvailable = true;
 const native = { getOption: key => options.get(key) || '', setOption: (key, value) => { options.set(key, value); return 0; }, getDeviceName: () => 'test device',
+  diagnosticsActive: () => options.get('diagnostic-log-enabled') === '1',
   appendDiagnosticLog: (component, message) => diagnostics.push({ component, message }),
   setApiAccountContext: json => { transportContext = json; return 0; } };
 class Request {

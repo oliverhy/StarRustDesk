@@ -9,6 +9,7 @@ import { translate } from '../utils/I18n'
 import { LanguageService } from '../utils/LanguageService'
 import { ServerConfigDialog } from '../widget/ServerConfigDialog'
 import { ApiAccountDialog } from '../widget/ApiAccountDialog'
+import { FeedbackDialog } from '../widget/FeedbackDialog'
 import {
   RELEASE_NOTES_SHOWN_OPTION,
   RELEASE_NOTES_SHOWN_ID,
@@ -17,6 +18,8 @@ import {
 } from '../widget/ReleaseNotesDialog'
 import { RustDeskNapi } from '../service/RustDeskNapi'
 import { SystemFaultDiagnostic } from '../service/SystemFaultDiagnostic'
+import { FeedbackCapture } from '../service/FeedbackCapture'
+import { FEEDBACK_ENABLED } from '../service/FeedbackClient'
 import { common } from '@kit.AbilityKit'
 import { pasteboard } from '@kit.BasicServicesKit'
 import { curves, promptAction } from '@kit.ArkUI'
@@ -157,6 +160,11 @@ export struct SettingsPage {
   @Prop tabBarInset: number = 94
   @State pageWidth: number = 0
   @State pageHeight: number = 0
+  private feedbackDialogController: CustomDialogController = new CustomDialogController({
+    builder: FeedbackDialog(),
+    autoCancel: false, customStyle: true,
+    openAnimation: SETTINGS_DIALOG_OPEN, closeAnimation: SETTINGS_DIALOG_CLOSE,
+  })
   private apiAccountDialogController: CustomDialogController = new CustomDialogController({
     builder: ApiAccountDialog(),
     autoCancel: false,
@@ -1169,6 +1177,7 @@ export struct SettingsPage {
         fontColor: palette.red, backgroundColor: palette.redSoft,
         action: () => {
           RustDeskNapi.clearDiagnosticLog()
+          FeedbackCapture.discard()
           SystemFaultDiagnostic.clear()
           promptAction.showToast({ message: translate('诊断日志已清除', this.uiLanguage) })
         },
@@ -1209,6 +1218,19 @@ export struct SettingsPage {
           onAction: () => { this.openQQGroup() } })
       }
       .width('100%').padding({ top: 9, bottom: 9 })
+      if (FEEDBACK_ENABLED) {
+        this.rowDivider()
+        Row({ space: 8 }) {
+          this.rowCopy({
+            title: translate('意见反馈', this.uiLanguage),
+            detail: translate('建议、问题或 Bug，可附图片、视频和诊断日志', this.uiLanguage)
+          })
+          SettingsAction({ label: translate('去反馈', this.uiLanguage), tone: 'quiet', trailing: 'next',
+            accessibleLabel: translate('意见反馈', this.uiLanguage), maxWidth: this.actionWidth(),
+            onAction: () => { this.feedbackDialogController.open() } })
+        }
+        .width('100%').padding({ top: 9, bottom: 9 })
+      }
       this.rowDivider()
       Row({ space: 8 }) {
         this.rowCopy({

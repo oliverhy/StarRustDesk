@@ -105,6 +105,10 @@ export const initializeDiagnosticLog: (filesDirectory: string) => number;
 export const setDiagnosticLogEnabled: (enabled: boolean) => number;
 export const appendDiagnosticLog: (component: string, message: string) => number;
 export const getDiagnosticLog: () => string;
+export const beginFeedbackLog: () => number;
+export const feedbackLogRemaining: () => number;
+export const finishFeedbackLog: () => string;
+export const discardFeedbackLog: () => void;
 export const clearDiagnosticLog: () => number;
 export const connect: (peerId: string, password: string, rendezvousServer?: string, relayServer?: string,
   forceRelay?: boolean, allowInsecureFallback?: boolean, fileOnly?: boolean,

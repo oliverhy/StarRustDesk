@@ -126,14 +126,14 @@ export class CloudSyncService {
 
   static recordUi(stage: CloudSyncUiEvent, details: CloudSyncTraceDetails = {}, error?: Object): void {
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') return
+      if (!RustDeskNapi.diagnosticsActive()) return
       new CloudSyncTrace('ui', false).detail(stage, details, error === undefined ? 0 : OperationDiagnostic.errorCode(error))
     } catch (_error) {} // Diagnostics must never affect saving, restoring or UI refresh.
   }
 
   private static logLocalState(trace: CloudSyncTrace): void {
     try {
-      if (RustDeskNapi.getOption('diagnostic-log-enabled') !== '1') return
+      if (!RustDeskNapi.diagnosticsActive()) return
       trace.detail('request_state', { enabled: CloudSyncService.isEnabled(), baselineReady: CloudSyncService.hasBaseline(),
         encrypted: CloudSyncService.includesSecrets(), localRevision: CloudSyncService.localRevision,
         localChangedAt: CloudSyncService.readTimestamp(CLOUD_SYNC_LOCAL_CHANGED_OPTION),

@@ -248,6 +248,7 @@ struct ExtendedDisplayPage {
       }, 600);
     }
     if (this.touchDraining) { if (points.length === 0) this.touchDraining = false; return; }
+    if (kind === 'down') this.touchWheel.reset();
     if (points.length >= 2 || kind === 'up') this.clearTouchLongPress();
     const actions = this.touchGesture.handle(kind, points, changed, Date.now());
     if (actions.some((item: SecondaryTouchAction) => item.kind === 'down')) this.clearTouchLongPress();
