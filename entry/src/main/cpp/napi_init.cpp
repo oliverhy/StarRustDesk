@@ -973,6 +973,7 @@ static std::string ConnectionResultToMessage(int result) {
         case -35: return "直连无法验证远端身份，连接未加密";
         case -36: return "UDP 直连失败，准备重新协商 TCP";
         case -37: return "无法安全使用地址簿凭证，请检查当前服务器和设备身份";
+        case -38: return "无法验证远端身份，请在被控端核对设备 ID 和服务器设置后重试";
         default: return "连接失败（错误码：" + std::to_string(result) + "）";
     }
 }

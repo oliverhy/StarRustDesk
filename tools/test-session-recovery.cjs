@@ -11,7 +11,7 @@ function fixture(){
   calls.push({peer,password,server,relay,forceRelay,insecure,fileOnly,security,osPassword,credential});status=1;return 0;
  };
  const c=vm.createContext({exports:{},Date:{now:()=>now},ConnectionStatus:{DISCONNECTED:0,CONNECTING:1,CONNECTED:2,FAILED:3,WAITING_2FA:4},
-  RustDeskNapi:{getConnectionStatus:()=>status,getConnectionRoute:()=>2,getConnectionTransport:()=>1,getLastConnectionError:()=> '远端传输中断',getOption:k=>options[k]||'',
+  RustDeskNapi:{diagnosticsActive:()=>false,getConnectionStatus:()=>status,getConnectionRoute:()=>2,getConnectionTransport:()=>1,getLastConnectionError:()=> '远端传输中断',getOption:k=>options[k]||'',
    appendDiagnosticLog:(tag,text)=>logs.push([tag,text]),setPerformancePreset(){},setGameMode(){},setHighPerformance(){},connectWithServer:connect,
    connect:(peer,pw,insecure,fileOnly,security,os,reason,policy,credential)=>connect(peer,pw,'','',false,insecure,fileOnly,security,os,reason,policy,credential),disconnect:()=>{status=0;}},
   RemotePeerPreferences:class {get(){return '';}dispose(){}},

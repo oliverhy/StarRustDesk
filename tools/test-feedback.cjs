@@ -51,6 +51,15 @@ test('saved network decisions contain only fixed events, never the server, crede
   assert.equal(policy.safeFeedbackLog(raw.join('\n')),states.map(s=>'phase=saved_connection step='+s).join('\n'))
 })
 
+test('peer registration feedback keeps fixed outcomes only, including a failed fresh verification',()=>{
+  const events=['notified','waiting','retrying','verified','notify_failed','not_verified','unavailable','cancelled']
+  const raw=events.map(s=>'I rv_diag phase=peer_registration outcome='+s+' peer=123456789 key=private.example')
+  raw.push('rv_diag phase=peer_registration outcome=notified_untrusted',
+    'rv_diag phase=peer_registration outcome=arbitrary','rust_connect_finished generation=3 result=-38 message=private')
+  assert.equal(policy.safeFeedbackLog(raw.join('\n')),
+    [...events.map(s=>'phase=peer_registration outcome='+s),'phase=connect_finished result=-38'].join('\n'))
+})
+
 test('connection feedback preserves ordered reason codes but never values or mutable messages',()=>{
   const result=policy.safeFeedbackLog([
     'I rv_diag phase=peer_security step=wait_signed_id outcome=received elapsed_ms=18',
@@ -616,6 +625,34 @@ function dialogFixture(capture, client) {
 }
 const settled=()=>new Promise(resolve=>setImmediate(resolve))
 
+test('usage questions can skip diagnostics, keep issue routing and follow the existing reply channel',async()=>{
+  const {ctx,capture}=captureFixture()
+  const {dialog:d,calls}=dialogFixture(capture)
+  d.aboutToAppear()
+  assert.ok(d.askCapture)
+  d.askUsage()
+  assert.equal(d.category,'issue')
+  assert.match(d.messageHint(),/触控板/)
+  assert.equal(d.sendLabel(),'提交问题')
+  assert.equal(d.askCapture||d.includeLog,false)
+  assert.equal(ctx.starts+ctx.reads+ctx.faults,0)
+  d.message='平板怎么打开触控板？'
+  await d.send()
+  assert.deepEqual(calls[0].slice(0,6),['issue','2.1.8','平板怎么打开触控板？',true,true,[]])
+  const value=status.feedbackProgress(JSON.stringify({id:ticket.id,state:'need_info',revision:4,
+    rounds:0,ai:true,request:['steps'],replies:[{source:'assistant',text:'点键盘上方的「触控板」。'}]}),ticket.id)
+  d.beginFollowup(value.followup)
+  assert.equal(d.target.prompt,value.replies[0].text)
+  assert.equal(d.includeLog,false)
+  assert.equal(d.sendLabel(),'提交补充')
+  d.askUsage()
+  assert.ok(d.target)
+  d.message='怎么换到左边？'
+  await d.send()
+  assert.deepEqual(calls[1].slice(0,5),[value.followup,'怎么换到左边？',true,true,[]])
+  d.aboutToDisappear()
+})
+
 test('persistent logging: exactly one removable filtered snapshot; no networking before submit',async()=>{
   const {ctx,capture}=captureFixture()
   ctx.regular=true
@@ -872,7 +909,18 @@ if (process.env.FEEDBACK_SERVICE_DIR) test('local service: submit, restart, stat
     '    try:',
     '        for line in sys.stdin:',
     '            if line.strip()=="claim":',
-    '                print(server.store.worker("claim",dict(projects=["sesame"],claim=secrets.token_hex(32)))["state"])',
+    '                cmd=dict(projects=["sesame"],claim=secrets.token_hex(32))',
+    '                current=server.store.worker("claim",cmd)',
+    '                print(current["state"])',
+    '            if line.strip()=="review":',
+    '                print(server.store.worker("finish",dict(cmd,id=current["id"],state="review"))["state"])',
+    '            if line.strip()=="answer":',
+    '                assert current["body"]["category"]=="issue"',
+    '                assert not current["body"]["files"] and current["body"]["ai"]',
+    '                follow=bool(current["body"].get("supplements"))',
+    '                reply="远端分辨率" if follow else "上画面下键盘"',
+    '                result=dict(cmd,id=current["id"],state="need_info",reply=reply,request=["steps"],analysis="PRIVATE")',
+    '                print(server.store.worker("finish",result)["state"])',
     '    finally: server.shutdown()'
   ].join('\n')
   const proc=spawn('python',['-B','-u','-c',script,process.env.FEEDBACK_SERVICE_DIR],
@@ -930,6 +978,37 @@ if (process.env.FEEDBACK_SERVICE_DIR) test('local service: submit, restart, stat
     await other.FeedbackStore.save(bad,false)
     await assert.rejects(other.client.status(ids[0]),/expired/)
     assert.equal((await next.FeedbackStore.summary(ids[0])).state,'running')
+    const step=async(command,state)=>{
+      proc.stdin.write(command+'\n')
+      assert.equal((await output.next()).value,state)
+    }
+    await step('review','review')
+    const help=fixture(local)
+    const question=dialogFixture(captureFixture().capture,help.client).dialog
+    question.aboutToAppear()
+    question.askUsage()
+    question.message='平板怎么打开触控板？'
+    await question.send()
+    const [key]=await help.FeedbackStore.ids()
+    assert.equal(question.reference,status.feedbackReference(key))
+    await step('claim','running')
+    await step('answer','need_info')
+    const history=fixture(local,help.db)
+    const first=await history.client.status(key)
+    assert.equal(first.followup.prompt,'上画面下键盘')
+    assert.equal(first.followup.log,false)
+    assert.ok(!JSON.stringify(first).includes('PRIVATE'))
+    question.beginFollowup(first.followup)
+    question.message='找到了，远端分辨率怎么切换？'
+    await question.send()
+    assert.equal(question.reference,status.feedbackReference(key))
+    await step('claim','running')
+    await step('answer','need_info')
+    const later=await history.client.status(key)
+    assert.deepEqual(later.replies.map(r=>r.text),['上画面下键盘','远端分辨率'])
+    assert.ok(later.replies.every(r=>r.source==='assistant'))
+    assert.deepEqual(await help.FeedbackStore.ids(),[key])
+    question.aboutToDisappear()
   } finally {
     proc.stdin.end()
     const [code]=await exited

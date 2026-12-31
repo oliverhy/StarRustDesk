@@ -197,7 +197,8 @@ export struct FeedbackHistoryView {
     if (item.progress) {
       this.progress(item.progress)
       if (item.progress.followup) {
-        SettingsAction({ label: translate('补充资料', this.lang), tone: 'primary', trailing: 'next',
+        SettingsAction({ label: translate(item.row.category === 'issue' ? '继续提问或补充' : '补充资料', this.lang),
+          tone: 'primary', trailing: 'next',
           isEnabled: !this.removing, onAction: () => { this.supplement(item) } })
       }
     } else if (!item.error && this.busy) {
@@ -229,7 +230,8 @@ export struct FeedbackHistoryView {
               .accessibilityText(translate('有新进展', this.lang))
           }
           Blank()
-          Text(this.state(item.row.state)).fontSize(12).fontWeight(FontWeight.Medium)
+          Text(item.row.category === 'issue' && item.progress?.followup && item.progress.followup.prompt ?
+            translate('已回复，可补充', this.lang) : this.state(item.row.state)).fontSize(12).fontWeight(FontWeight.Medium)
             .fontColor(settingsPalette(this.dark).blue).backgroundColor(settingsPalette(this.dark).blueSoft)
             .borderRadius(10).padding({ left: 9, right: 9, top: 5, bottom: 5 })
           SettingsIcon({ icon: 'next', iconSize: 14, ink: settingsPalette(this.dark).muted,
@@ -279,7 +281,7 @@ export struct FeedbackHistoryView {
           if (!this.items.length && !this.busy && !this.error) {
             Text(translate('暂无反馈记录', this.lang)).fontSize(16).fontWeight(FontWeight.Medium)
               .fontColor(settingsPalette(this.dark).ink).margin({ top: 30 })
-            Text(translate('在「写反馈」提交后，可在这里查看处理进度和开发者回复。', this.lang))
+            Text(translate('提交反馈后，可在这里查看处理进度、AI 和开发者的回复。', this.lang))
               .fontSize(13).fontColor(settingsPalette(this.dark).muted).textAlign(TextAlign.Center)
           }
           ForEach(this.items, (item: FeedbackItem) => {

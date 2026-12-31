@@ -80,8 +80,7 @@ enum Mode {
 async fn fixture(mode: Mode) -> Checked<Report> {
     let (authority, signer) = sign::gen_keypair();
     let (peer_key, peer_signer) = sign::gen_keypair();
-    let rv = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let (rv, listener) = crate::security_tests::signaling_test_listeners().await;
     let endpoint = listener.local_addr().unwrap();
     let mut data = target(
         rv.local_addr().unwrap().to_string(),

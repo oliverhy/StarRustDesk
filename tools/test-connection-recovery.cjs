@@ -484,13 +484,14 @@ test('file-only signature failures reach the same consent prompt without a succe
   const result=cpp.slice(start,cpp.indexOf('}).detach();',start));
   assert.match(result,/if \(result != 0\)\s*\{\s*g_lastConnectionResult\.store\(result\)/);
 });
-test('account-server handshake failures never offer insecure downgrade',()=>{
+test('account-server handshake and exhausted identity refresh never allow downgrade',()=>{
   const cpp = read('entry/src/main/cpp/napi_init.cpp');
-  for (const code of [-29, -30, -31, -32, -33]) {
+  for (const code of [-29, -30, -31, -32, -33, -38]) {
     const message = cpp.match(new RegExp(`case ${code}: return "([^"]+)";`))?.[1];
     assert(message, `missing handshake result ${code}`);
     status=3; lastConnectionError=message; Service.insecureRetryUsed=false;
     assert.equal(Service.canRetryWithoutEncryption(),false, `unsafe retry for ${code}`);
+    if(code===-38) assert.equal(Service.retryRecoverableConnectionFailure(message),'');
   }
 });
 test('rendezvous license mismatch has a distinct message and cannot downgrade',()=>{
@@ -505,7 +506,8 @@ test('all connection error codes have Chinese messages',()=>{
   const mapping = cpp.slice(cpp.indexOf('static std::string ConnectionResultToMessage('),
     cpp.indexOf('static napi_value Connect(', cpp.indexOf('static std::string ConnectionResultToMessage(')));
   const cases = [...mapping.matchAll(/case (-\d+): return "([^"]+)";/g)];
-  assert.equal(cases.length, 36);
+  assert.equal(cases.length, 37);
+  assert.match(mapping, /case -38: return "无法验证远端身份/);
   assert.match(mapping, /case -37: return "无法安全使用地址簿凭证/);
   for (const [, code, message] of cases) {
     assert.match(message, /[\u4e00-\u9fff]/, `code ${code}`);

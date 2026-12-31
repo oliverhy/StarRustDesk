@@ -40,6 +40,8 @@ export function attachmentLimit(files: FeedbackFile[]): boolean {
 
 // Preserve fixed protocol event names, not message strings, session IDs or device data.
 function connectionEvent(line: string): string {
+  const registration = /(?:^|\s)rv_diag phase=peer_registration outcome=(notified|notify_failed|waiting|unavailable|retrying|verified|not_verified|cancelled)(?:\s|$)/.exec(line)
+  if (registration) return 'phase=peer_registration outcome=' + registration[1]
   const saved = /(?:^|\s)scope_check=(blocked|legacy_confirmation|legacy_bound|legacy_aborted|fresh_prompt|fresh_aborted|fresh_connect|fresh_saved)(?:\s|$)/.exec(line)
   if (saved) return 'phase=saved_connection step=' + saved[1]
   const login = /(?:^|\s)peer-login: (transport_ready|first_packet|waiting|request_queued|request_write_start|request_written|request_write_failed|queue_failed|awaiting_remote_approval|password_retry_queued|password_wrong|password_required)(?:\s|$)/.exec(line)

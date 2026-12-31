@@ -967,6 +967,111 @@ fn connect_impl(
         emit_event("rendezvous tcp connected");
         let account_token = api_account::token_for(&active_rendezvous_addr, &key, public_server);
         let transport_policy = GameTransportPolicy::from_wire(transport_policy, file_only != 0);
+        DesktopIdConnection {
+            peer, key, session_id, active_rendezvous_addr, account_token, public_server,
+            relay_override, force_relay, insecure_reason, transport_policy, book_credential,
+        }.connect(rv_conn).await
+        }).await {
+            Ok(result) => result,
+            Err(ConnectionAttemptError::Cancelled) => {
+                emit_event(&format!("connect cancelled session={session_id}"));
+                -19
+            }
+            Err(ConnectionAttemptError::Deadline) => {
+                emit_event(&format!("connect deadline exceeded session={session_id}"));
+                -20
+            }
+      }
+    });
+    if result != 0 && SESSION_ID.load(Ordering::SeqCst) == session_id {
+        if let Ok(mut config) = CURRENT_CONNECTION_CONFIG.lock() { *config = None; }
+    }
+    result
+}
+
+// Only an authenticated ID-server binding followed by an unverifiable peer
+// signature can request a new registration. Neither a relay retry with the
+// old binding nor an insecure-consent prompt can fix that condition.
+const PEER_IDENTITY_UNVERIFIED: i32 = -38;
+// A UDP mediator may wait for its normal registration tick. Leave one tick
+// of slack without extending the 28-second overall connection deadline.
+const PEER_REGISTRATION_WAIT: Duration =
+    Duration::from_millis(hbb_common::config::REG_INTERVAL as u64 + 1_500);
+
+struct DesktopIdConnection {
+    peer: String,
+    key: String,
+    session_id: u64,
+    active_rendezvous_addr: String,
+    account_token: String,
+    public_server: bool,
+    relay_override: String,
+    force_relay: i32,
+    insecure_reason: i32,
+    transport_policy: GameTransportPolicy,
+    book_credential: Option<BookCredential>,
+}
+
+#[derive(Clone, Copy)]
+struct RegistrationRoute {
+    transport: RendezvousTransport,
+    authenticated: bool,
+}
+
+impl DesktopIdConnection {
+    fn current(&self) -> bool {
+        SESSION_ID.load(Ordering::SeqCst) == self.session_id &&
+            api_account::token_for(&self.active_rendezvous_addr, &self.key, self.public_server) == self.account_token
+    }
+
+    async fn connect(mut self, initial: Stream) -> i32 {
+        let mut refresh = None;
+        let result = self.attempt(initial, &mut refresh).await;
+        let Some(route) = refresh else { return result; };
+        // The old stream and all its candidate sockets have been dropped.
+        // Stay inside the original deadline/cancellation guard. Do not restart
+        // connect_impl, change the account, or rediscover another ID server.
+        if !self.current() { return -19; }
+        // There is no usable direct transport here. Leaving the old route
+        // visible makes the UI's 10s direct-login watchdog replay the session.
+        CONNECTION_ROUTE.store(0, Ordering::SeqCst);
+        CONNECTION_TRANSPORT.store(0, Ordering::SeqCst);
+        emit_event("rv_diag phase=peer_registration outcome=waiting");
+        tokio::time::sleep(PEER_REGISTRATION_WAIT).await;
+        if !self.current() {
+            emit_event("rv_diag phase=peer_registration outcome=cancelled");
+            return -19;
+        }
+        let tls = route.transport == RendezvousTransport::WebSocketTls;
+        let Some(next) = connect_punch_retry(&self.active_rendezvous_addr, route.transport, tls, 2).await else {
+            emit_event("rv_diag phase=peer_registration outcome=unavailable");
+            return PEER_IDENTITY_UNVERIFIED;
+        };
+        if !self.current() { return -19; }
+        emit_event("rv_diag phase=peer_registration outcome=retrying");
+        // One fresh punch, including a fresh server-signed identity. Never
+        // surface a retry's transport/consent code to the UI retry machinery.
+        let result = self.attempt(next, &mut refresh).await;
+        match result {
+            0 => { emit_event("rv_diag phase=peer_registration outcome=verified"); 0 }
+            -19 => -19,
+            _ => {
+                emit_event("rv_diag phase=peer_registration outcome=not_verified");
+                PEER_IDENTITY_UNVERIFIED
+            }
+        }
+    }
+
+    async fn attempt(&mut self, rv_conn: Stream, refresh: &mut Option<RegistrationRoute>) -> i32 {
+        let retry = refresh.is_some();
+        let Self { session_id, public_server, force_relay, insecure_reason, transport_policy, .. } = *self;
+        let peer = self.peer.as_str();
+        let key = self.key.as_str();
+        let relay_override = self.relay_override.as_str();
+        let account_token = self.account_token.as_str();
+        let active_rendezvous_addr = &self.active_rendezvous_addr;
+        let require_secure = refresh.is_some_and(|r| r.authenticated);
+        let require_tls = refresh.is_some_and(|r| r.transport == RendezvousTransport::WebSocketTls);
         let mut preparation_policy = transport_preparation_policy(public_server, force_relay != 0);
         if transport_policy == GameTransportPolicy::TcpFallback {
             // Re-negotiate, do not interpret the peer's UDP socket as TCP.
@@ -978,7 +1083,7 @@ fn connect_impl(
             transport_policy.label(), force_relay != 0, insecure_reason != INSECURE_NONE));
         let preparation_started = Instant::now();
         let (mut rv_conn, (udp_candidate, ipv6_candidate)) = match prepare_authenticated_rendezvous(
-            rv_conn, &active_rendezvous_addr, &key, !account_token.is_empty(), public_server,
+            rv_conn, &active_rendezvous_addr, &key, !account_token.is_empty() || require_secure, public_server,
             preparation_policy, transport_policy).await {
             Ok(result) => result,
             Err(error) => return error.connection_result(),
@@ -1021,7 +1126,7 @@ fn connect_impl(
             webrtc_candidate.as_ref().map(|(stream, _)| stream.clone()));
         // ICE candidates must not be disclosed in plaintext, even for an
         // anonymous connection. A failed exchange consumes the old stream.
-        if webrtc_candidate.is_some() && account_token.is_empty() {
+        if webrtc_candidate.is_some() && account_token.is_empty() && !require_secure {
             let encryption_started = Instant::now();
             emit_event("webrtc offer encryption start budget_ms=1500");
             let encryption = tokio::time::timeout(Duration::from_millis(1500),
@@ -1074,7 +1179,11 @@ fn connect_impl(
             webrtc_sdp_offer,
         );
 
-        if !account_token.is_empty() && !rv_conn.is_secured() {
+        if retry && !self.current() { return -19; }
+        if require_tls && rendezvous_stream_transport(&rv_conn) != RendezvousTransport::WebSocketTls {
+            return PEER_IDENTITY_UNVERIFIED;
+        }
+        if (!account_token.is_empty() || require_secure) && !rv_conn.is_secured() {
             emit_event("rv_diag phase=handshake_retry outcome=unsecured_request_blocked token_sent=false");
             return -33;
         }
@@ -1205,6 +1314,9 @@ fn connect_impl(
         // The TCP punch reuses the rendezvous connection's local endpoint.
         // The UDP/KCP sockets and WebRTC ICE sockets were prepared independently.
         let rendezvous_authenticated = rv_conn.is_secured();
+        let registration_route = RegistrationRoute {
+            transport: rendezvous_stream_transport(&rv_conn), authenticated: rendezvous_authenticated,
+        };
         let rendezvous_tls_required = rendezvous_stream_transport(&rv_conn) == RendezvousTransport::WebSocketTls;
         // TCP punching relies on reusing the signaling socket's local TCP
         // address. A WebSocket signaling connection cannot be reused that way;
@@ -1373,10 +1485,17 @@ fn connect_impl(
             attempt_route: &CONNECTION_ROUTE,
             attempt_transport: &CONNECTION_TRANSPORT,
         };
-        let (mut selected, peer_encrypted) = match secure_transport_with_recovery(selected, &security_context).await {
+        if retry && !self.current() { return -19; }
+        let (mut selected, peer_encrypted) = match secure_transport_with_recovery(selected, &security_context, !retry).await {
             Ok(value) => value,
+            Err(PEER_IDENTITY_UNVERIFIED) if !retry => {
+                *refresh = Some(registration_route);
+                return PEER_IDENTITY_UNVERIFIED;
+            }
             Err(code) => return code,
         };
+        if retry && !peer_encrypted { return PEER_IDENTITY_UNVERIFIED; }
+        if retry && !self.current() { return -19; }
         emit_event("secure fallback completed");
 
         if SESSION_ID.load(Ordering::SeqCst) != session_id {
@@ -1387,7 +1506,7 @@ fn connect_impl(
         emit_event(&format!("remote security: e2ee={peer_encrypted}"));
         let trust_scope = CURRENT_CONNECTION_CONFIG.lock().ok().and_then(|guard|
             guard.as_ref().and_then(|config| verified_trust_scope(config, &signed_id_pk, peer_encrypted)));
-        if book_credential.is_some() && trust_scope.is_none() {
+        if self.book_credential.is_some() && trust_scope.is_none() {
             emit_event("address-book-auth phase=identity outcome=unverified");
             return -37;
         }
@@ -1406,25 +1525,10 @@ fn connect_impl(
             // session. Any losing or cancelled offer is closed by the guard.
             webrtc_guard.0 = None;
         }
-        spawn_receive_loop(session_id, selected.stream, selected.kcp, trust, book_credential);
+        spawn_receive_loop(session_id, selected.stream, selected.kcp, trust, self.book_credential.take());
         emit_event(&format!("receive loop spawned transport={}", selected.label));
         0
-        }).await {
-            Ok(result) => result,
-            Err(ConnectionAttemptError::Cancelled) => {
-                emit_event(&format!("connect cancelled session={session_id}"));
-                -19
-            }
-            Err(ConnectionAttemptError::Deadline) => {
-                emit_event(&format!("connect deadline exceeded session={session_id}"));
-                -20
-            }
-      }
-    });
-    if result != 0 && SESSION_ID.load(Ordering::SeqCst) == session_id {
-        if let Ok(mut config) = CURRENT_CONNECTION_CONFIG.lock() { *config = None; }
     }
-    result
 }
 
 #[no_mangle]
@@ -6391,6 +6495,7 @@ struct PeerSecurityRecoveryContext<'a> {
 async fn secure_transport_with_recovery(
     mut selected: ConnectedTransport,
     context: &PeerSecurityRecoveryContext<'_>,
+    allow_recovery: bool,
 ) -> Result<(ConnectedTransport, bool), i32> {
     let mut retried = false;
     let mut kx = peer_kx::Negotiation::default();
@@ -6419,8 +6524,30 @@ async fn secure_transport_with_recovery(
                 return Ok((selected, encrypted));
             }
             Err(error) => {
+                if error.is::<PeerSignatureMismatch>() && allow_recovery &&
+                    context.insecure_reason == INSECURE_NONE && !selected.stream.is_webrtc() {
+                    if context.current_session.load(Ordering::SeqCst) != context.session_id {
+                        return Err(-19);
+                    }
+                    // RustDesk's registration hint is a tagged empty PublicKey,
+                    // NOT an empty Message, login, session key or encryption opt-out.
+                    // No receive loop will ever be installed on this stream.
+                    let mut hint = PeerMessage::new();
+                    hint.set_public_key(PublicKey::new());
+                    if !matches!(tokio::time::timeout(Duration::from_millis(500),
+                        selected.stream.send(&hint)).await, Ok(Ok(()))) {
+                        emit_event("rv_diag phase=peer_registration outcome=notify_failed");
+                        return Err(-16);
+                    }
+                    // KCP queues the write; let the worker flush before it is dropped.
+                    if selected.kcp.is_some() {
+                        tokio::time::sleep(Duration::from_millis(30)).await;
+                    }
+                    emit_event("rv_diag phase=peer_registration outcome=notified");
+                    return Err(PEER_IDENTITY_UNVERIFIED);
+                }
                 let transient = error.downcast_ref::<PeerHandshakeTransportError>().copied();
-                if retried || transient.is_none() || context.insecure_reason != INSECURE_NONE ||
+                if !allow_recovery || retried || transient.is_none() || context.insecure_reason != INSECURE_NONE ||
                     context.relay_server.is_empty() || !(selected.route == 1 || selected.route == 2) {
                     emit_event(&format!("rv_diag phase=peer_security_retry outcome=stopped class={} attempt={}",
                         transient.map(|value| value.label()).unwrap_or("identity_or_protocol"),
@@ -6598,7 +6725,19 @@ async fn secure_peer_attempt(
         hbb_common::bail!("expected signed id");
     };
 
-    match verified_identity(&signed_id.id, &sign_pk) {
+    let identity = match verify_signed_payload(&signed_id.id, &sign_pk) {
+        Ok(payload) => IdPk::parse_from_bytes(&payload),
+        Err(_) => {
+            emit_event("secure peer: rejected reason=invalid_peer_signature");
+            // An unverified payload can only disqualify a refresh. It is never
+            // used as an identity, endpoint, key, or source of trusted data.
+            if plausible_registration_hint(&signed_id.id, peer_id) {
+                return Err(PeerSignatureMismatch.into());
+            }
+            hbb_common::bail!("invalid peer signature");
+        }
+    };
+    match identity {
         Ok(identity) if identity.id == peer_id => {
             if let Stream::WebRTC(channel) = conn {
                 let fingerprint = channel.remote_dtls_fingerprint().await.ok();
@@ -6638,11 +6777,27 @@ async fn secure_peer_attempt(
             hbb_common::bail!("peer signed id mismatch");
         }
         Err(_) => {
-            emit_event("secure peer: rejected reason=invalid_peer_signature");
-            hbb_common::bail!("invalid peer signature");
+            emit_event("secure peer: rejected reason=invalid_handshake_message");
+            hbb_common::bail!("invalid signed identity encoding");
         }
     }
     Ok(true)
+}
+
+#[derive(Debug)]
+struct PeerSignatureMismatch;
+impl std::fmt::Display for PeerSignatureMismatch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("invalid peer signature")
+    }
+}
+impl std::error::Error for PeerSignatureMismatch {}
+
+fn plausible_registration_hint(signed: &[u8], peer_id: &str) -> bool {
+    if signed.len() > 4096 || peer_id.is_empty() { return false; }
+    signed.get(sign::SIGNATUREBYTES..)
+        .and_then(|raw| IdPk::parse_from_bytes(raw).ok())
+        .is_some_and(|untrusted| untrusted.id == peer_id && untrusted.pk.len() == 32)
 }
 
 fn get_rs_pk(str_base64: &str) -> Option<sign::PublicKey> {

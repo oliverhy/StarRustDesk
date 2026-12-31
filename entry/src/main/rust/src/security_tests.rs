@@ -4,6 +4,26 @@ use hbb_common::message_proto::SignedId;
 #[path = "peer_kx_tests.rs"]
 mod peer_kx_tests;
 
+#[path = "peer_registration_tests.rs"]
+mod peer_registration_tests;
+
+// Signaling races TCP against WebSocket on port + 2. Never let a mock
+// relay accept the HTTP upgrade meant for the other fixture's fallback.
+pub(crate) async fn signaling_test_listeners() -> (tokio::net::TcpListener, tokio::net::TcpListener) {
+    use tokio::net::TcpListener;
+    let rv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = rv.local_addr().unwrap().port();
+    let mut reserved = Vec::new();
+    for _ in 0..3 {
+        let peer = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if port.abs_diff(peer.local_addr().unwrap().port()) != 2 {
+            return (rv, peer);
+        }
+        reserved.push(peer);
+    }
+    unreachable!("only two ports can overlap a WebSocket fallback");
+}
+
 #[test]
 fn remote_file_operations_reject_roots_and_consume_their_own_results() {
     for path in ["", "/", "\\", "C:", "C:\\", "D:/", "/home/../", "../file", "a/./b", "a\nfile"] {
@@ -1150,8 +1170,7 @@ fn transient_peer_handshake_retries_once_via_fresh_authenticated_relay() {
             } else {
                 signed_identity("test-peer", encryption_pk.0, &peer_sk)
             };
-            let rendezvous = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let (rendezvous, relay) = signaling_test_listeners().await;
             let rv_addr = rendezvous.local_addr().unwrap();
             let relay_addr = relay.local_addr().unwrap();
             let (uuid_tx, uuid_rx) = tokio::sync::oneshot::channel();
@@ -1206,7 +1225,7 @@ fn transient_peer_handshake_retries_once_via_fresh_authenticated_relay() {
                 require_tls: false, insecure_reason: INSECURE_NONE, session_id: 1, current_session: &current,
                 attempt_route: &route, attempt_transport: &transport };
             let (mut connected, encrypted) = tokio::time::timeout(Duration::from_secs(3),
-                secure_transport_with_recovery(selected, &context)).await.unwrap().unwrap();
+                secure_transport_with_recovery(selected, &context, true)).await.unwrap().unwrap();
             assert!(encrypted && connected.stream.is_secured());
             assert_eq!(connected.route, 2);
             assert_eq!(route.load(Ordering::SeqCst), 2);
@@ -1239,8 +1258,7 @@ fn closed_relay_during_recovery_stops_after_one_retry() {
         let (peer_pk, _) = sign::gen_keypair();
         let key = base64::encode(&server_pk.0, Variant::Original);
         let signed = signed_identity("test-peer", peer_pk.0, &server_sk);
-        let rendezvous = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (rendezvous, relay) = signaling_test_listeners().await;
         let rv_endpoint = rendezvous.local_addr().unwrap().to_string();
         let relay_endpoint = relay.local_addr().unwrap().to_string();
         let rv_task = tokio::spawn(async move {
@@ -1275,7 +1293,7 @@ fn closed_relay_during_recovery_stops_after_one_retry() {
             insecure_reason: INSECURE_NONE, session_id: 1, current_session: &current,
             attempt_route: &route, attempt_transport: &transport };
         let result = tokio::time::timeout(Duration::from_secs(3),
-            secure_transport_with_recovery(selected, &context)).await.unwrap();
+            secure_transport_with_recovery(selected, &context, true)).await.unwrap();
         assert_eq!(result.err(), Some(-16));
         assert_eq!(route.load(Ordering::SeqCst), 2);
         relay_task.await.unwrap();
@@ -1316,7 +1334,7 @@ fn cancelling_during_peer_relay_recovery_closes_pending_socket() {
             insecure_reason: INSECURE_NONE, session_id: 1, current_session: &current,
             attempt_route: &route, attempt_transport: &transport };
         let result = await_connection_attempt(1, &current, Duration::from_secs(3),
-            secure_transport_with_recovery(selected, &context)).await;
+            secure_transport_with_recovery(selected, &context, true)).await;
         assert!(matches!(result, Err(ConnectionAttemptError::Cancelled)));
         server.await.unwrap();
     });
@@ -1352,7 +1370,7 @@ fn peer_security_recovery_never_retries_identity_errors_or_insecure_consent() {
                 insecure_reason: if scenario == 1 { INSECURE_SERVER_KEY } else { INSECURE_NONE },
                 session_id: if scenario == 2 { 2 } else { 1 }, current_session: &current,
                 attempt_route: &route, attempt_transport: &transport };
-            let result = secure_transport_with_recovery(selected, &context).await;
+            let result = secure_transport_with_recovery(selected, &context, true).await;
             assert_eq!(result.err(), Some(if scenario == 2 { -19 } else { -16 }));
             if scenario != 2 {
                 assert_eq!(route.load(Ordering::SeqCst), 1,
@@ -1505,8 +1523,7 @@ fn unsigned_file_only_session_reports_specific_error_without_sending_login() {
     FILE_ONLY_SESSION.store(true, Ordering::SeqCst);
     INSECURE_SESSION_REASON.store(INSECURE_NONE, Ordering::SeqCst);
     runtime().block_on(async {
-        let rendezvous = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let relay = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (rendezvous, relay) = signaling_test_listeners().await;
         let rv_addr = rendezvous.local_addr().unwrap();
         let relay_addr = relay.local_addr().unwrap();
         let rendezvous_task = tokio::spawn(async move {

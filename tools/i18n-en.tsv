@@ -939,6 +939,13 @@ API 登录与地址簿	API login and address book
 去反馈	Send feedback
 优化建议	Suggestion
 使用问题	Question
+请补充说明，或告诉我们试过哪些步骤、结果如何。	Add details or tell us what you tried and what happened.
+想用什么功能，或卡在哪一步？例如：平板怎么打开触控板？远端分辨率怎么调？	What are you trying to do, or where are you stuck? For example, how do I open the touchpad on a tablet or change the remote resolution?
+提交问题	Submit question
+只问用法，不附日志	Ask how to use a feature without logs
+可以问芝麻远控的功能和用法，也可以描述遇到的问题。AI 会先分析，请到「我的反馈」查看回复。	Ask how to use 芝麻远控 or describe where you need help. AI will review your question. Check My feedback for replies.
+继续提问或补充	Ask a follow-up or add details
+已回复，可补充	Reply received · Follow up
 故障反馈	Bug
 你遇到了什么？请写下操作步骤、实际表现和预期效果。	Describe what you did, what happened and what you expected.
 添加图片	Add photo
@@ -1026,7 +1033,7 @@ API 登录与地址簿	API login and address book
 移除本机记录	Remove from device
 本机提交的反馈	From this device
 暂无反馈记录	No feedback yet
-在「写反馈」提交后，可在这里查看处理进度和开发者回复。	Once you send feedback, check here for progress and developer replies.
+提交反馈后，可在这里查看处理进度、AI 和开发者的回复。	Check here for progress and replies from AI or the developer after you submit feedback.
 仅本机可查。服务器当前暂存最多 14 天，过期后仅保留本机摘要和上次状态。	Available on this device only. The server retains tickets for up to 14 days. After that, only the local summary and last known status are shown.
 上一页	Previous
 下一页	Next
@@ -1291,6 +1298,7 @@ IPv6 可输入裸地址，指定端口时请使用 [IPv6]:端口，例如 [2001:
 远端传输中断	Peer transport interrupted
 连接已取消或服务器配置已改变，请重试	Connection cancelled or server configuration changed; retry
 与远端安全握手失败	Peer secure handshake failed
+无法验证远端身份，请在被控端核对设备 ID 和服务器设置后重试	Could not verify the remote device. Check its ID and server settings before trying again.
 直连安全握手失败，正在通过加密中继重试	Direct secure handshake failed; retrying through an encrypted relay
 ID 服务器未响应	ID server did not respond
 注册服务器未响应，正在重新连接（{0}/2）	ID server did not respond; reconnecting ({0}/2)
@@ -2227,6 +2235,9 @@ VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输
 保存和切换中继地址或整套服务器配置	Save and switch relays or complete server configurations
 登录请求已取消或服务器配置已改变，请重试	Sign-in was cancelled or the server settings changed. Try again.
 无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥	Web sign-in stopped because the ID server could not be verified. Check the server public key.
+2.1.13（2001013）· ID 连接与使用咨询	2.1.13 (2001013) · ID connections and help
+修复部分设备能通过 IP 直连、却无法通过 ID 连接的问题。	Fixed an issue where some devices could be reached directly by IP but not by ID.
+在「意见反馈」中选择「使用问题」，无需附日志即可咨询功能用法，在「我的反馈」查看回复并按提示追问。	Choose Question in Feedback to ask how to use a feature without attaching logs. Check My feedback for replies and follow-up options.
 2.1.12（2001012）· 已保存连接	2.1.12 (2001012) · Saved connections
 修复部分已保存设备无法连接、手动输入 ID 却能连接的问题。	Fixed an issue where entering a device ID worked but opening its saved connection did not.
 切换服务器后可仅用 ID 重新验证，另存连接时保留备注和分组，不覆盖原密码。	Verify the ID again after switching servers. Saving a separate connection keeps the name and group without overwriting the original password.

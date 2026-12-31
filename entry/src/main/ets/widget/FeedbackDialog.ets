@@ -256,6 +256,20 @@ export struct FeedbackDialog {
     return this.target ? this.message.trim().length > 0 || this.files.length > 0 : this.message.trim().length >= 4
   }
 
+  private askUsage(): void {
+    if (!this.askCapture || !this.editable() || this.target || this.captureMs !== 0) return
+    this.discardCapture()
+    this.category = 'issue'
+  }
+
+  private messageHint(): string {
+    if (this.target) return translate('请补充说明，或告诉我们试过哪些步骤、结果如何。', this.uiLanguage)
+    if (this.category === 'issue') {
+      return translate('想用什么功能，或卡在哪一步？例如：平板怎么打开触控板？远端分辨率怎么调？', this.uiLanguage)
+    }
+    return translate('你遇到了什么？请写下操作步骤、实际表现和预期效果。', this.uiLanguage)
+  }
+
   // Follow-ups must not broaden the original ticket's processing scope.
   private analyze(): boolean {
     return !this.target || this.target.ai
@@ -317,8 +331,9 @@ export struct FeedbackDialog {
       }
       return translate('正在提交反馈', this.uiLanguage)
     }
-    return this.awaiting ? translate('确认提交结果', this.uiLanguage) :
-      translate(this.target ? '提交补充' : '提交反馈', this.uiLanguage)
+    if (this.awaiting) return translate('确认提交结果', this.uiLanguage)
+    if (this.target) return translate('提交补充', this.uiLanguage)
+    return translate(this.category === 'issue' ? '提交问题' : '提交反馈', this.uiLanguage)
   }
 
   @Builder
@@ -406,6 +421,10 @@ export struct FeedbackDialog {
         .fontSize(14).fontColor(settingsPalette(this.dark).subtle).width('100%')
       SettingsAction({ label: translate('开启并去复现', this.uiLanguage), tone: 'primary', stretch: true,
         onAction: () => { this.beginCapture() } }).width('100%')
+      if (!this.target && !this.message && !this.files.length) {
+        SettingsAction({ label: translate('只问用法，不附日志', this.uiLanguage), tone: 'quiet', stretch: true,
+          onAction: () => { this.askUsage() } }).width('100%')
+      }
       SettingsAction({ label: translate('不附日志，继续填写', this.uiLanguage), tone: 'quiet', stretch: true,
         onAction: () => { this.discardCapture() } }).width('100%')
     }.width('90%').constraintSize({ maxWidth: 420 })
@@ -465,8 +484,12 @@ export struct FeedbackDialog {
           this.choice('issue', translate('使用问题', this.uiLanguage))
           this.choice('bug', translate('故障反馈', this.uiLanguage))
         }.width('100%')
+        if (this.category === 'issue') {
+          Text(translate('可以问芝麻远控的功能和用法，也可以描述遇到的问题。AI 会先分析，请到「我的反馈」查看回复。', this.uiLanguage))
+            .fontSize(13).fontColor(settingsPalette(this.dark).subtle).width('100%')
+        }
       }
-      TextArea({ text: this.message, placeholder: translate('你遇到了什么？请写下操作步骤、实际表现和预期效果。', this.uiLanguage) })
+      TextArea({ text: this.message, placeholder: this.messageHint() })
         .width('100%').height(130).maxLength(2400).fontSize(15).borderRadius(14)
         .fontColor(settingsPalette(this.dark).ink).backgroundColor(settingsPalette(this.dark).app)
         .placeholderColor(settingsPalette(this.dark).muted).showCounter(true)

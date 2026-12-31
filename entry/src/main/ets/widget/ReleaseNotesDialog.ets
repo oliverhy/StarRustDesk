@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.12'
-export const RELEASE_NOTES_BUILD: string = '2001012'
+export const RELEASE_NOTES_VERSION: string = '2.1.13'
+export const RELEASE_NOTES_BUILD: string = '2001013'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,10 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.13（2001013）· ID 连接与使用咨询', [
+            '修复部分设备能通过 IP 直连、却无法通过 ID 连接的问题。',
+            '在「意见反馈」中选择「使用问题」，无需附日志即可咨询功能用法，在「我的反馈」查看回复并按提示追问。'
+          ])
           this.buildSection('2.1.12（2001012）· 已保存连接', [
             '修复部分已保存设备无法连接、手动输入 ID 却能连接的问题。',
             '切换服务器后可仅用 ID 重新验证，另存连接时保留备注和分组，不覆盖原密码。'
