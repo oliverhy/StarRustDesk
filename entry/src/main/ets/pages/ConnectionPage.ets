@@ -70,6 +70,16 @@ interface SavedConnectionRequest {
   serverScope: string
   lanDiscovery?: boolean
   measureLatency?: boolean
+  freshSource?: SavedConnectionSource
+}
+
+// Reference only the old row, never retain its credentials in a new login.
+interface SavedConnectionSource {
+  id: string
+  scope?: string
+  revision: number
+  configVersion: number
+  canSave: boolean
 }
 
 interface SavedConnectionGroup {
@@ -2813,9 +2823,11 @@ export struct ConnectionPage {
       return
     }
     if (!requested && !this.quickEndpointReady(fileOnly)) return
-    const watch = this.pcPane && this.pcWatch
-    const relay = this.pcPane && this.pcRelay
+    const pcPane = this.pcPane
+    const watch = pcPane && this.pcWatch
+    const relay = pcPane && this.pcRelay
     const request: SavedConnectionRequest = requested ?? this.requestForCurrentForm()
+    const freshLogin = request.freshSource !== undefined
     let password: string = requested === undefined ? this.connectionPasswordForUse() : request.draft.password
     if (request.lanDiscovery === true && !await this.lanDiscovery.isCurrentNetwork()) {
       this.lanPeers = []
@@ -2834,7 +2846,7 @@ export struct ConnectionPage {
       this.remoteId = peerId
       this.isIdEmpty = peerId.length === 0
     }
-    if (request.serverScope !== this.currentConnectionScope()) {
+    if (request.serverScope !== this.currentConnectionScope() || (freshLogin && !this.freshSourceCurrent(request))) {
       RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=blocked phase=connect')
       this.connectionStatusText = '此连接属于其他网络，请切换服务器后重试'
       return
@@ -2908,7 +2920,10 @@ export struct ConnectionPage {
         const usedSavedPassword: boolean = request.draft.passwordMode === 'keep' && password.length > 0 &&
           originalSnapshot !== undefined && originalSnapshot.password === password
         const beforeDial = (): boolean => {
-          if (!this.savePageActive || !this.homeTabActive || !this.preparingAccount || !this.beforeRemote ||
+          if (!this.savePageActive || !this.homeTabActive || !this.preparingAccount || pcPane !== this.pcPane ||
+            (freshLogin && (this.savingConnection || !this.freshSourceCurrent(request)))) return false
+          if (!pcPane) return true
+          if (!this.beforeRemote ||
             this.pcWatch !== watch || this.pcRelay !== relay || !this.savedConnectionsCurrent() ||
             this.currentConnectionScope() !== request.serverScope ||
             (!requested && this.normalizeRemoteId(this.remoteId) !== peerId) || !this.beforeRemote(target, ticket)) return false
@@ -2920,10 +2935,12 @@ export struct ConnectionPage {
           this.preparingAccount = false
           return
         }
+        const remember = (verified: string): Promise<void> =>
+          this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified)
         status = await ConnectionService.connect(linked ?? peerId, password, request.draft.performancePreset, fileOnly,
-          security, osPassword, request.lanDiscovery === true, undefined, linked !== undefined,
-          (verified: string): Promise<void> => this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified),
-          usedSavedPassword, relay, watch, this.pcPane ? beforeDial : undefined)
+          security, osPassword, request.lanDiscovery === true, undefined, freshLogin ? 'fresh' : linked !== undefined ? 'linked' : 'normal',
+          request.freshSource?.canSave === false ? undefined : remember,
+          usedSavedPassword, relay, watch, pcPane || freshLogin ? beforeDial : undefined)
       } catch (_error) {
         this.preparingAccount = false
         this.connectionStatusText = _error instanceof ApiFailure ? _error.message :
@@ -3521,6 +3538,10 @@ export struct ConnectionPage {
       if (request.serverScope !== this.currentConnectionScope() || this.savingConnection) {
         throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
       }
+      if (request.freshSource && (!request.freshSource.canSave || !this.freshSourceCurrent(request) ||
+        original !== undefined || this.findDuplicateConnection(request.draft.remoteId, request.serverScope, request.freshSource.id))) {
+        throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
+      }
       if (original !== undefined && (!SavedConnectionEditing.sameEndpoint(original.remoteId, request.draft.remoteId) ||
         original.linkedDeviceId !== request.draft.linkedDeviceId)) throw new ConnectionSaveConflict('连接已改变，请重试')
       this.savingConnection = true
@@ -3529,7 +3550,8 @@ export struct ConnectionPage {
         draft.password = password
         draft.passwordMode = 'replace'
         await this.saveConnectionDraft(draft, original?.id ?? '', original === undefined ? 'new' : 'update',
-          original, request.serverScope)
+          original, request.serverScope, -1, request.freshSource?.id)
+        if (request.freshSource) RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_saved')
       } finally { this.savingConnection = false }
     } catch (_error) {
       promptAction.showToast({ message: translate('连接成功，但未能保存密码', this.uiLanguage) })
@@ -4344,7 +4366,7 @@ export struct ConnectionPage {
       }
       this.onConnect(fileOnly, request)
     }
-    if (this.ensureSavedNetwork(item, send)) send(item)
+    if (this.ensureSavedNetwork(item, send, false, fileOnly)) send(item)
   }
 
   quickEndpointReady(fileOnly: boolean): boolean {
@@ -4368,12 +4390,20 @@ export struct ConnectionPage {
   }
 
   ensureSavedNetwork(item: SavedConnectionInfo, ready: (entry: SavedConnectionInfo) => void,
-    separate: boolean = false): boolean {
+    separate: boolean = false, dialFileOnly?: boolean): boolean {
     if (!this.savedConnectionsCurrent()) return false
     const scope = this.currentConnectionScope()
     if (SavedConnectionEditing.sameNetwork(item.serverScope, scope)) return true
+    // Only an explicit dial of an unqualified ID may cross networks.
+    const canDial = !separate && item.linkedDeviceId === undefined &&
+      SavedConnectionEditing.validDeviceId(item.remoteId) &&
+      SavedConnectionEditing.validScope(item.serverScope) !== 'network-invalid'
     if (!SavedConnectionEditing.legacyScope(item.serverScope) ||
       (RemoteSecurityStore.serverBinding(item.id) && !RemoteSecurityStore.isCurrentServer(item.id))) {
+      if (canDial && dialFileOnly !== undefined) {
+        this.offerCurrentServerConnection(item, dialFileOnly)
+        return false
+      }
       RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=blocked phase=select')
       promptAction.showToast({ message: translate('此连接属于其他网络，请切换服务器后重试', this.uiLanguage) })
       return false
@@ -4381,53 +4411,131 @@ export struct ConnectionPage {
     const baseline = RustDeskNapi.getOption('saved-connections')
     const version = this.savedConnectionsVersion
     const configVersion = this.serverConfigVersion
-    const server = RustDeskNapi.getOption('custom-rendezvous-server').trim() || translate('公共网络', this.uiLanguage)
     RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_confirmation')
+    const confirmBinding = (): void => {
+      try {
+        if (!this.savePageActive || !this.homeTabActive || this.savingConnection || this.preparingAccount ||
+          !this.savedConnectionsCurrent() ||
+          (RemoteSecurityStore.serverBinding(item.id) && !RemoteSecurityStore.isCurrentServer(item.id)) ||
+          configVersion !== this.serverConfigVersion || version !== this.savedConnectionsVersion ||
+          scope !== this.currentConnectionScope() || baseline !== RustDeskNapi.getOption('saved-connections')) {
+          throw new Error('stale')
+        }
+        const rows = JSON.parse(baseline) as SavedConnectionRow[]
+        const matches = rows.filter((row: SavedConnectionRow) => row.id === item.id)
+        if (matches.length !== 1 || matches[0].serverScope !== item.serverScope ||
+          matches[0].remoteId !== item.remoteId || matches[0].linkedDeviceId !== item.linkedDeviceId) throw new Error('changed')
+        if (!separate && this.findDuplicateConnection(item.remoteId, scope, item.id)) {
+          this.ensureSavedNetwork(item, ready, true)
+          return
+        }
+        const list = this.cloneSavedConnections(this.savedConnections)
+        const bound = list.find((entry: SavedConnectionInfo) => entry.id === item.id)
+        if (!bound || bound.serverScope !== item.serverScope) throw new Error('removed')
+        bound.serverScope = scope
+        this.persistSavedConnections(list, false)
+        this.savedConnections = list
+        this.savedConnectionsVersion++
+        this.nextPeerOnlineRefreshAt = 0
+        CloudSyncService.markLocalChanged()
+        RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_bound')
+        ready(bound)
+      } catch (_error) {
+        RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_aborted')
+        promptAction.showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
+      }
+    }
+    if (canDial && dialFileOnly !== undefined) {
+      this.offerCurrentServerConnection(item, dialFileOnly, confirmBinding)
+      return false
+    }
     this.getUIContext().showAlertDialog({
       title: translate(separate ? '保留两条独立连接' : '确认旧连接的服务器', this.uiLanguage),
-      message: item.remoteId + ' → ' + server + '\n' +
+      message: item.remoteId + ' → ' + this.connectionServerLabel() + '\n' +
         translate(separate ? '当前网络已有同地址的连接。确认后两条记录分别保留，每次快捷连接时需要选择。' :
           '旧版未记录完整的服务器身份。仅在确认 ID 服务器和公钥未更换时，才绑定此连接并使用已保存的密码。取消将保留原记录。', this.uiLanguage),
       primaryButton: { value: translate('取消', this.uiLanguage), action: () => {} },
-      secondaryButton: { value: translate('确认绑定', this.uiLanguage), action: () => {
-        try {
-          if (!this.savePageActive || this.savingConnection || this.preparingAccount ||
-            configVersion !== this.serverConfigVersion || version !== this.savedConnectionsVersion ||
-            scope !== this.currentConnectionScope() || baseline !== RustDeskNapi.getOption('saved-connections')) {
-            throw new Error('stale')
-          }
-          const rows = JSON.parse(baseline) as SavedConnectionRow[]
-          const matches = rows.filter((row: SavedConnectionRow) => row.id === item.id)
-          if (matches.length !== 1 || matches[0].serverScope !== item.serverScope ||
-            matches[0].remoteId !== item.remoteId || matches[0].linkedDeviceId !== item.linkedDeviceId) throw new Error('changed')
-          if (!separate && this.findDuplicateConnection(item.remoteId, scope, item.id)) {
-            this.ensureSavedNetwork(item, ready, true)
-            return
-          }
-          const list = this.cloneSavedConnections(this.savedConnections)
-          const bound = list.find((entry: SavedConnectionInfo) => entry.id === item.id)
-          if (!bound || bound.serverScope !== item.serverScope) throw new Error('removed')
-          bound.serverScope = scope
-          this.persistSavedConnections(list, false)
-          this.savedConnections = list
-          this.savedConnectionsVersion++
-          this.nextPeerOnlineRefreshAt = 0
-          CloudSyncService.markLocalChanged()
-          RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_bound')
-          ready(bound)
-        } catch (_error) {
-          RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=legacy_aborted')
-          promptAction.showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
-        }
-      } }
+      secondaryButton: { value: translate('确认绑定', this.uiLanguage), action: confirmBinding }
     })
     return false
   }
 
+  private freshSourceCurrent(request: SavedConnectionRequest): boolean {
+    const source = request.freshSource
+    if (!source || request.savedId !== '' || request.draft.linkedDeviceId !== undefined ||
+      source.configVersion !== this.serverConfigVersion || source.revision !== this.savedConnectionsVersion ||
+      !this.savedConnectionsCurrent() || request.serverScope !== this.currentConnectionScope() ||
+      !SavedConnectionEditing.validDeviceId(request.draft.remoteId)) return false
+    return this.savedConnections.some((entry: SavedConnectionInfo) => entry.id === source.id &&
+      entry.serverScope === source.scope && entry.linkedDeviceId === undefined && entry.remoteId === request.draft.remoteId)
+  }
+
+  private connectionServerLabel(): string {
+    return RustDeskNapi.getOption('custom-rendezvous-server').trim()
+      .replace(/^[a-z]+:\/\//i, '').split(/[/?#]/)[0].replace(/^.*@/, '') || translate('公共网络', this.uiLanguage)
+  }
+
+  private offerCurrentServerConnection(item: SavedConnectionInfo, fileOnly: boolean, bindLegacy?: () => void): void {
+    const scope = this.currentConnectionScope()
+    const draft = SavedConnectionEditing.empty()
+    draft.remoteId = item.remoteId
+    draft.name = item.name
+    draft.groupId = item.groupId
+    draft.performancePreset = item.performancePreset
+    const canSave = this.findDuplicateConnection(item.remoteId, scope, item.id) === undefined
+    const request: SavedConnectionRequest = {
+      draft: draft, savedId: '', serverScope: scope,
+      freshSource: { id: item.id, scope: item.serverScope, revision: this.savedConnectionsVersion,
+        configVersion: this.serverConfigVersion, canSave: canSave }
+    }
+    RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_prompt')
+    let handled = false
+    const cancel = (): void => { handled = true }
+    const dial = (): void => {
+      if (handled) return
+      handled = true
+      if (!this.savePageActive || !this.homeTabActive || this.isConnecting || this.preparingAccount ||
+        this.savingConnection || !this.freshSourceCurrent(request)) {
+        RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_aborted')
+        this.getUIContext().getPromptAction().showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
+        return
+      }
+      RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_connect')
+      this.onConnect(fileOnly, request)
+    }
+    const target = draft.remoteId + ' → ' + this.connectionServerLabel() + '\n'
+    const saveHint = translate(canSave ? '验证成功后，若勾选保存密码，将沿用备注和分组另存一条连接，原记录不变。' :
+      '已有同 ID 的连接，本次不会修改任何记录。', this.uiLanguage)
+    if (bindLegacy) {
+      this.getUIContext().showAlertDialog({
+        title: translate('确认旧连接的服务器', this.uiLanguage),
+        message: target + translate('仅在确认 ID 服务器和公钥未变时，才可绑定并使用旧密码。不确定时请选择「仅用 ID 连接」，重新验证。', this.uiLanguage) + '\n' + saveHint,
+        buttons: [
+          { value: translate('取消', this.uiLanguage), action: cancel },
+          { value: translate('仅用 ID 连接', this.uiLanguage), action: dial },
+          { value: translate('确认绑定', this.uiLanguage), action: () => {
+            if (handled) return
+            handled = true
+            bindLegacy()
+          } }
+        ]
+      })
+      return
+    }
+    this.getUIContext().showAlertDialog({
+      title: translate('使用当前服务器连接？', this.uiLanguage),
+      message: target + translate('不同服务器上的相同 ID 可能是不同设备。本次不使用已保存的密码或自动解锁。', this.uiLanguage) + '\n' + saveHint,
+      primaryButton: { value: translate('取消', this.uiLanguage), action: cancel },
+      secondaryButton: { value: translate('仅用 ID 连接', this.uiLanguage), action: dial }
+    })
+  }
+
   connectSavedConnection(item: SavedConnectionInfo, fileOnly: boolean = false, measureLatency: boolean = false): void {
-    const current = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === item.id && entry.remoteId === item.remoteId)
+    const current = this.savedConnections.find((entry: SavedConnectionInfo) => entry.id === item.id && entry.remoteId === item.remoteId &&
+      entry.serverScope === item.serverScope && entry.linkedDeviceId === item.linkedDeviceId)
     if (current !== undefined && this.ensureSavedNetwork(current,
-      (bound: SavedConnectionInfo) => { this.connectSavedConnection(bound, fileOnly, measureLatency) })) {
+      (bound: SavedConnectionInfo) => { this.connectSavedConnection(bound, fileOnly, measureLatency) },
+      false, measureLatency ? undefined : fileOnly)) {
       const request = this.requestForSavedConnection(current)
       request.measureLatency = measureLatency
       this.onConnect(fileOnly, request)
@@ -4628,7 +4736,7 @@ export struct ConnectionPage {
 
   async saveConnectionDraft(draft: SavedConnectionDraft, originalId: string = '', action: string = 'new',
     expected: SavedConnectionInfo | undefined = undefined, scope: string = this.currentConnectionScope(),
-    expectedEditorGeneration: number = -1): Promise<void> {
+    expectedEditorGeneration: number = -1, verifiedSourceId: string = ''): Promise<void> {
     if (!this.savedConnectionsCurrent()) throw new ConnectionSaveConflict('连接列表尚未就绪，请刷新后重试')
     const peerId = SavedConnectionEditing.endpoint(draft.remoteId)
     if (draft.linkedDeviceId !== undefined && (!SavedConnectionEditing.addressEntry(peerId) ||
@@ -4646,7 +4754,7 @@ export struct ConnectionPage {
     const identityChanged = original !== undefined && !SavedConnectionEditing.sameEndpoint(original.remoteId, peerId)
     if (action === 'update' && identityChanged) throw new ConnectionSaveConflict('远端 ID 已改变，请另存为新连接')
     const keepOriginal = original !== undefined && (action === 'update' || action === 'replace')
-    if ((!keepOriginal || identityChanged) && this.findDuplicateConnection(peerId, scope) !== undefined) {
+    if ((!keepOriginal || identityChanged) && this.findDuplicateConnection(peerId, scope, verifiedSourceId) !== undefined) {
       throw new ConnectionSaveConflict('此连接已保存，请从列表修改已有连接')
     }
     if (draft.passwordMode === 'replace' && draft.password.trim().length === 0) {

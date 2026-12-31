@@ -200,9 +200,10 @@ function importPage(e) {
     'commitImportedConnections', 'replaceConnectionsFromBackup', 'mergeConnectionsFromBackup', 'normalizeImportedData',
     'loadConnectionGroups','cloneConnectionGroups','cloneSavedConnections','normalizePerformancePreset','normalizeRemoteId',
     'savedConnectionForPassword','connectionPasswordForUse','currentConnectionScope','clearConnectionForm','makeConnectionId',
-    'prepareImportPreview','importPreparedBackup','closeBackupDialogs','validGroupId','ensureSavedNetwork','connectSavedConnection','requestForSavedConnection']
+    'prepareImportPreview','importPreparedBackup','closeBackupDialogs','validGroupId','ensureSavedNetwork','connectSavedConnection','requestForSavedConnection',
+    'offerCurrentServerConnection','freshSourceCurrent','connectionServerLabel','findDuplicateConnection']
   const body = methods.map(name => {
-    const start = code.search(new RegExp('\\n  (?:async )?'+name+'\\('))
+    const start = code.search(new RegExp('\\n  (?:private )?(?:async )?'+name+'\\('))
     assert(start >= 0, name)
     return code.slice(start, code.indexOf('\n  }',start)+4)
   }).join('\n')

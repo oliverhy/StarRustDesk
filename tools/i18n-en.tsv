@@ -2227,6 +2227,15 @@ VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输
 保存和切换中继地址或整套服务器配置	Save and switch relays or complete server configurations
 登录请求已取消或服务器配置已改变，请重试	Sign-in was cancelled or the server settings changed. Try again.
 无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥	Web sign-in stopped because the ID server could not be verified. Check the server public key.
+2.1.12（2001012）· 已保存连接	2.1.12 (2001012) · Saved connections
+修复部分已保存设备无法连接、手动输入 ID 却能连接的问题。	Fixed an issue where entering a device ID worked but opening its saved connection did not.
+切换服务器后可仅用 ID 重新验证，另存连接时保留备注和分组，不覆盖原密码。	Verify the ID again after switching servers. Saving a separate connection keeps the name and group without overwriting the original password.
+使用当前服务器连接？	Connect using the current server?
+不同服务器上的相同 ID 可能是不同设备。本次不使用已保存的密码或自动解锁。	The same ID may refer to a different device on another server. Saved passwords and automatic unlock will not be used.
+验证成功后，若勾选保存密码，将沿用备注和分组另存一条连接，原记录不变。	If you choose to save the password, successful verification creates a separate connection with the same name and group. The original is kept.
+已有同 ID 的连接，本次不会修改任何记录。	A connection with this ID already exists. No records will be changed.
+仅用 ID 连接	Use ID only
+仅在确认 ID 服务器和公钥未变时，才可绑定并使用旧密码。不确定时请选择「仅用 ID 连接」，重新验证。	Only link and use the saved password if the ID server and public key are unchanged. If unsure, select Use ID only to verify again.
 2.1.11（2001011）· 优化与修复	2.1.11 (2001011) · Improvements and fixes
 2.1.10（2001010）· 优化与修复	2.1.10 (2001010) · Improvements and fixes
 修复和优化一系列问题。	Various bug fixes and improvements.

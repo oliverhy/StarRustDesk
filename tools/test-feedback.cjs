@@ -44,6 +44,13 @@ test('log allowlist excludes non-diagnostic values and raw text', () => {
   assert.equal(result,'fps=60\nrtt=25 api_version=22 encrypted=true')
 })
 
+test('saved network decisions contain only fixed events, never the server, credentials or peer',()=>{
+  const states=['blocked','legacy_confirmation','legacy_bound','legacy_aborted','fresh_prompt','fresh_aborted','fresh_connect','fresh_saved']
+  const raw=states.map(state=>'[saved-connection] scope_check='+state+' peer=123456789 server=private.example password=secret')
+  raw.push('scope_check=fresh_saved_suffix','scope_check=untrusted','old_scope_check=blocked')
+  assert.equal(policy.safeFeedbackLog(raw.join('\n')),states.map(s=>'phase=saved_connection step='+s).join('\n'))
+})
+
 test('connection feedback preserves ordered reason codes but never values or mutable messages',()=>{
   const result=policy.safeFeedbackLog([
     'I rv_diag phase=peer_security step=wait_signed_id outcome=received elapsed_ms=18',

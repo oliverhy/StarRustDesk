@@ -17,6 +17,7 @@ const names=['openRemotePage','saveCurrentConnection','currentConnectionScope','
   'requestForCurrentForm','requestForSavedConnection','saveConnectionDraft','cloneSavedConnections','persistSavedConnections',
   'encodeSavedConnections','savedConnectionsCurrent','loadConnectionGroups','cloneConnectionGroups',
   'savedConnectionForPassword','hasSavedConnectionPassword','connectionPasswordForUse','connectSavedConnection','ensureSavedNetwork',
+  'offerCurrentServerConnection','freshSourceCurrent','connectionServerLabel',
   'clearConnectionForm','normalizeRemoteId','rememberVerifiedConnectionPassword','saveEditedConnection','readEditorGameMode','onRemoteIdChanged','closeConnectionEditor','openNewSavedConnection','connectionFormSignature','loadSavedConnections'];
 function compile(s,ctx){const out=ts.transpileModule(s,{compilerOptions:{target:ts.ScriptTarget.ES2021},reportDiagnostics:true});assert.equal(out.diagnostics.length,0);vm.runInContext(out.outputText,ctx);}
 const row=(id,remoteId,name='Office',password='old-secret')=>({id,remoteId,name,password,performancePreset:'smooth',groupId:'work',serverScope:publicScope});
@@ -47,6 +48,7 @@ function fixture(rows=[]){
   const p=Object.assign(new context.Page(),{savedConnections:rows.map(r=>({...r})),savedChoices:[],savedConnectionsVersion:0,selectedConnectionId:'',
     savedConnectionsLoadState:'ready',savedConnectionsBaseline:'',savedCredentialAliases:'',savedGroupsBaseline:'',
     remoteId:'',connectionName:'',password:'',passwordEditMode:'keep',selectedGroupId:'work',performancePreset:'smooth',
+    homeTabActive:true,serverConfigVersion:1,
     lockAfterDisconnect:false,privacyMode:false,autoUnlock:false,osPasswordDraft:'',clearOsPassword:false,hasStoredOsPassword:false,
     editingConnectionGeneration:1,editingConnectionId:'',creatingSavedConnection:false,connectionGroups:[],lastSavedHomepageId:'',savePageActive:true,savingConnection:false,uiLanguage:'zh-Hans',savedConnectionsLoadGeneration:0,savedConnectionsCloudRevision:0});
   p.makeConnectionId=remoteId=>`${remoteId}-${Date.now()}-${p.savedConnectionsVersion}`;
@@ -61,7 +63,7 @@ function fixture(rows=[]){
   context.CredentialStore.migrateInline=context.CredentialStore.save;
   p.validGroupId=id=>['work','home'].includes(id)?id:'';
   p.refreshSavedConnectionOnlineStates=()=>{};
-  p.getUIContext=()=>({showAlertDialog:d=>{dialog=d;}});
+  p.getUIContext=()=>({showAlertDialog:d=>{dialog=d;},getPromptAction:()=>context.promptAction});
   p.onConnect=(fileOnly,request)=>{p.connectionRequest=request;p.requestFileOnly=fileOnly;};
   p.editSavedConnection=r=>{p.openedEditor=r.id;}; p.showSavedTip=()=>{};
   p.connectionEditorController={close:()=>{},open:()=>{p.editorOpened=true;}};
@@ -127,7 +129,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    assert.equal(await p.saveCurrentConnection(),false);assert.equal(p.savedConnections.length,1);
    await assert.rejects(p.saveConnectionDraft(draft(f,r)),/已保存/);
    f.dialog.buttons[0].action();assert.equal(p.connectionRequest,undefined);
-   f.dialog.secondaryButton.action();assert.equal(p.savedConnections.length,1);
+   f.dialog.buttons.find(b=>b.value==='确认绑定').action();assert.equal(p.savedConnections.length,1);
    assert.equal(p.connectionRequest.savedId,r.id);assert.equal(p.connectionRequest.draft.password,r.password);
  });
  await test('relay edit, removal and default ports preserve passwords; ID port and case-sensitive keys isolate them',async()=>{
@@ -151,10 +153,118 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    for(const [server,key] of [['other','Key-A'],['hbbs.example','Key-B'],['hbbs.example','']]){
      opts.set('custom-rendezvous-server',server);opts.set('key',key);
      assert.equal(p.connectionPasswordForUse(),'');p.connectSavedConnection(device);
-     assert.equal(p.connectionRequest,undefined);assert.equal(f.dialog,undefined);
+     assert.equal(p.connectionRequest,undefined);assert.equal(f.dialog.secondaryButton.value,'仅用 ID 连接');
+     f.dialog.primaryButton.action();assert.equal(p.connectionRequest,undefined);
    }
    assert.equal(f.secrets.get('keep'),'old-secret');
    assert.doesNotMatch(JSON.stringify(f.logs),/secret|example|Key-|123456/);
+ });
+ await test('foreign ID opens a fresh verified control or file session and saves separately only on acceptance',async()=>{
+   for(const files of [false,true])for(const pc of [false,true]){
+     const old=row('old','Device_A-1'),f=fixture([old]),p=f.p,calls=[];
+     f.options.set('custom-rendezvous-server','wss://new.example/path?token=hidden');
+     f.security.set(old.id,{lockAfterDisconnect:true,privacyMode:true,autoUnlock:true});
+     f.osSecrets.set(old.id,'old-os-secret');
+     f.context.RustDeskNapi.validPcTarget=id=>id===old.remoteId;
+     Object.assign(p,{remoteId:old.remoteId,password:'typed-secret',osPasswordDraft:'typed-os-secret',autoUnlock:true,
+       pcPane:pc,pcRelay:pc,pcWatch:false,pcDialTicket:()=>7,beforeRemote:(peer,t)=>peer===old.remoteId&&t===7});
+     Object.assign(f.context,{AppStorage:{setOrCreate(){}},RemotePageRoute:{open(){}},
+       ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
+       RustDeskTheme:{ERROR:0,WARNING:1},ConnectionService:{connect:async(...args)=>{
+         assert.ok(args[13]());calls.push(args);return 1;
+       }}});
+     compile('class RealPage {'+method(source,'onConnect')+'} globalThis.dial=RealPage.prototype.onConnect;',f.context);
+     p.syncConnectionState=()=>0;p.onConnect=f.context.dial;
+     const baseline=f.options.get('saved-connections');
+     p.connectSavedConnection(old,files);assert.equal(calls.length,0);
+     assert.match(f.dialog.message,/new\.example/);assert.doesNotMatch(f.dialog.message,/token|hidden|secret/);
+     const confirm=f.dialog.secondaryButton.action;confirm();confirm();
+     assert.equal(calls.length,1);
+     const a=calls[0];assert.equal(a[0],old.remoteId);assert.equal(a[1],'');assert.equal(a[3],files);
+     assert.equal(a[4].autoUnlock,false);assert.equal(a[4].privacyMode,false);assert.equal(a[4].lockAfterDisconnect,false);
+     assert.equal(a[5],'');assert.equal(a[7],undefined);assert.equal(a[8],'fresh');assert.equal(a[10],false);
+     assert.equal(a[11],pc);
+     assert.equal(f.options.get('saved-connections'),baseline);assert.equal(f.dirty,0);
+     await a[9]('verified-secret');
+     assert.equal(p.savedConnections.length,2);
+     const fresh=p.savedConnections[0];assert.notEqual(fresh.id,old.id);
+     assert.equal(fresh.serverScope,p.currentConnectionScope());assert.equal(fresh.groupId,old.groupId);
+     assert.equal(fresh.name,old.name);assert.equal(f.secrets.get(fresh.id),'verified-secret');
+     assert.equal(f.osSecrets.has(fresh.id),false);assert.equal(f.security.get(fresh.id).autoUnlock,false);
+     assert.equal(f.secrets.get(old.id),old.password);assert.equal(f.osSecrets.get(old.id),'old-os-secret');
+     assert.equal(p.savedConnections[1].serverScope,publicScope);assert.equal(p.password,'typed-secret');
+     p.password='';await p.loadSavedConnections();assert.equal(p.connectionPasswordForUse(),'verified-secret');
+     f.options.delete('custom-rendezvous-server');assert.equal(p.connectionPasswordForUse(),old.password);
+     assert.doesNotMatch(JSON.stringify(f.logs)+f.options.get('saved-connections'),/secret|example|hidden/);
+   }
+ });
+ await test('fresh login rejects stale dialogs and stale or failed saves without touching either network',async()=>{
+   for(const fault of ['cancel','key','server','version','rows','aliases','hidden','busy','save-change','save-failure','duplicate']){
+     const old=row('old','123456'),f=fixture([old]),p=f.p;
+     f.options.set('key','Changed');p.connectSavedConnection(old);
+     const confirm=f.dialog.secondaryButton.action;
+     if(fault==='cancel')f.dialog.primaryButton.action();
+     if(fault==='key')f.options.set('key','Next');
+     if(fault==='server')p.serverConfigVersion++;
+     if(fault==='version')p.savedConnectionsVersion++;
+     if(fault==='rows')f.options.set('saved-connections','[]');
+     if(fault==='aliases')f.options.set('credential-aliases-v1','{}');
+     if(fault==='hidden')p.homeTabActive=false;
+     if(fault==='busy')p.preparingAccount=true;
+     const before=f.options.get('saved-connections');confirm();
+     if(['save-change','save-failure','duplicate'].includes(fault)){
+       assert.equal(p.connectionRequest.savedId,'');
+       if(fault==='save-change')p.savedConnectionsVersion++;
+       if(fault==='save-failure')f.failRows();
+       if(fault==='duplicate')p.savedConnections.push({...row('other',old.remoteId),serverScope:p.currentConnectionScope()});
+       await assert.rejects(p.rememberVerifiedConnectionPassword(p.connectionRequest,undefined,'new-secret'),/could not be saved/);
+     }else assert.equal(p.connectionRequest,undefined,fault);
+     assert.equal(f.options.get('saved-connections'),before);assert.equal(f.secrets.size,1);
+     assert.equal(f.secrets.get('old'),old.password);assert.equal(f.dirty,0);
+   }
+ });
+ await test('only explicit bare ID dials can cross a known server boundary',()=>{
+   for(const remoteId of ['192.0.2.9','[2001:db8::1]','host:21118','123@host','123/r','123?key=other','a.b']){
+     const old=row('old',remoteId),f=fixture([old]);
+     f.options.set('key','changed');f.p.connectSavedConnection(old);
+     assert.equal(f.dialog,undefined);assert.equal(f.p.connectionRequest,undefined);
+   }
+   const linked={...row('ip','192.0.2.58'),linkedDeviceId:'Linked'},old=row('old','Ab-C');
+   const f=fixture([old,linked]),p=f.p;
+   f.options.set('key','changed');p.connectSavedConnection(linked,true);p.connectSavedConnection(old,false,true);
+   p.ensureSavedNetwork(old,()=>assert.fail('non-dial access'));
+   assert.equal(f.dialog,undefined);assert.equal(p.connectionRequest,undefined);
+   const other={...row('new',old.remoteId,'Other','same-id-secret'),serverScope:p.currentConnectionScope()};
+   p.savedConnections.push(other);p.persistSavedConnections(p.savedConnections,false);
+   p.connectSavedConnection(old);f.dialog.secondaryButton.action();
+   assert.equal(p.connectionRequest.draft.password,'');assert.equal(p.connectionRequest.freshSource.canSave,false);
+   p.connectSavedConnection(other);assert.equal(p.connectionRequest.draft.password,'same-id-secret');
+ });
+ await test('unscoped and v1 IDs may reauthenticate without ever binding or revealing the legacy credential',async()=>{
+   for(const kind of ['v1','unscoped','conflict']){
+     const f=fixture(),p=f.p,E=f.context.Editing;
+     const old={...row('old','123456'),serverScope:kind==='v1'?E.legacyNetwork('a.example','relay.example'):undefined};
+     f.options.set('custom-rendezvous-server','b.example');f.secrets.set(old.id,old.password);
+     if(kind==='conflict')f.bindings.set(old.id,E.network('a.example','old-key'));
+     p.persistSavedConnections([old],false);await p.loadSavedConnections();p.remoteId=old.remoteId;
+     const baseline=f.options.get('saved-connections');
+     assert.equal(p.quickEndpointReady(true),false);
+     if(kind==='conflict'){
+       assert.equal(f.dialog.buttons,undefined);f.dialog.secondaryButton.action();
+     }else{
+       f.dialog.buttons.find(b=>b.value==='仅用 ID 连接').action();
+       f.dialog.buttons.find(b=>b.value==='确认绑定').action(); // stale second action cannot rebind
+     }
+     assert.equal(p.requestFileOnly,true);assert.equal(p.connectionRequest.draft.password,'');
+     assert.equal(p.connectionRequest.savedId,'');assert.equal(f.options.get('saved-connections'),baseline);
+     await p.rememberVerifiedConnectionPassword(p.connectionRequest,undefined,'new-secret');
+     await p.loadSavedConnections();
+     assert.equal(p.savedConnections.length,2);assert.equal(p.savedConnections[0].password,'new-secret');
+     assert.equal(p.savedConnections[0].serverScope,p.currentConnectionScope());
+     assert.equal(p.savedConnections[1].serverScope,old.serverScope);assert.equal(f.secrets.get(old.id),old.password);
+     assert.equal(p.connectionPasswordForUse(),''); // multiple candidates must not be guessed
+     assert.doesNotMatch(f.options.get('saved-connections')+JSON.stringify(f.logs),/secret|example|old-key/);
+   }
  });
  await test('legacy rows only bind with one explicit consent and keep the physical credential, link and group',async()=>{
    for(const version of ['v1','unscoped']){
@@ -177,15 +287,17 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    }
  });
  await test('cancel, write failure, racing changes and invalid scopes never send or lose a legacy password',()=>{
-   for(const mode of ['changed','write','rows','invalid','duplicate']){
+   for(const mode of ['changed','write','rows','invalid','duplicate','binding','hidden']){
      const r={...row('old','123456'),serverScope:mode==='invalid'?'network-v9-corrupt':undefined};
      const f=fixture(mode==='duplicate'?[r,row('other','123456')]:[r]),p=f.p;
      p.connectSavedConnection(r);
      if(mode==='changed')f.options.set('key','different');
+     if(mode==='binding')f.bindings.set(r.id,f.context.Editing.network('new.example','changed'));
+     if(mode==='hidden')p.homeTabActive=false;
      if(mode==='write')f.failRows();
      if(mode==='rows')f.options.set('saved-connections','[]');
      const before=f.options.get('saved-connections');
-     if(mode==='invalid')assert.equal(f.dialog,undefined);else f.dialog.secondaryButton.action();
+     if(mode==='invalid')assert.equal(f.dialog,undefined);else f.dialog.buttons.find(b=>b.value==='确认绑定').action();
      assert.equal(f.options.get('saved-connections'),before);assert.equal(p.connectionRequest,undefined);
      assert.equal(f.secrets.get('old'),'old-secret');
    }
@@ -209,7 +321,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    f.p.syncConnectionState=()=>0;
    for(const files of [false,true]){
      f.p.isConnecting=false;await f.context.dial.call(f.p,files,f.p.requestForSavedConnection(f.p.savedConnections[0]));
-     assert.equal(calls.at(-1)[0],'VerifiedID');assert.equal(calls.at(-1)[3],files);assert.equal(calls.at(-1)[8],true);
+     assert.equal(calls.at(-1)[0],'VerifiedID');assert.equal(calls.at(-1)[3],files);assert.equal(calls.at(-1)[8],'linked');
    }
    f.p.isConnecting=false;const r=f.p.requestForSavedConnection(f.p.savedConnections[0]);r.draft.linkedDeviceId='192.0.2.2';
    await f.context.dial.call(f.p,false,r);assert.equal(calls.length,2);
@@ -250,7 +362,7 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
      p.syncConnectionState=()=>0;p.onConnect=f.context.dial;p.onRemoteIdChanged(ip);
      await p.onConnect(files);assert.equal(calls.length,0);f.dialog.primaryButton.action();assert.equal(calls.length,0);
      await p.onConnect(files);f.dialog.secondaryButton.action();
-     assert.equal(calls.length,1);assert.equal(calls[0][0],'Linked');assert.equal(calls[0][3],files);assert.equal(calls[0][8],true);
+     assert.equal(calls.length,1);assert.equal(calls[0][0],'Linked');assert.equal(calls[0][3],files);assert.equal(calls[0][8],'linked');
      f.options.set('key','changed');p.isConnecting=false;await p.onConnect(files);assert.equal(calls.length,1);
    }
  });

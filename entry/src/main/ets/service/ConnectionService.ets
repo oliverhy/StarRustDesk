@@ -427,10 +427,17 @@ export class ConnectionService {
   static async connect(remoteId: string, password: string, performancePreset: string = 'smooth', fileOnly: boolean = false,
     security: RemoteSecurityOptions = { lockAfterDisconnect: false, privacyMode: false, autoUnlock: false },
     osPassword: string = '', discoveryRequiresConsent: boolean = false,
-    addressBook?: ApiBook, verifiedIdOnly: boolean = false,
+    addressBook?: ApiBook, deviceLogin: 'normal' | 'linked' | 'fresh' = 'normal',
     onRememberVerifiedPassword?: (password: string) => Promise<void>,
     usedSavedPassword: boolean = false, pcForceRelay: boolean = false, pcWatch: boolean = false,
     beforeDial?: () => boolean): Promise<ConnectionStatus> {
+    // An ID selected from another server is only a hint, not an identity.
+    // Keep the current server's account gate, but never borrow a peer secret.
+    const verifiedIdOnly = deviceLogin !== 'normal'
+    if (deviceLogin === 'fresh' && (password || osPassword || addressBook || usedSavedPassword ||
+      security.autoUnlock || security.lockAfterDisconnect || security.privacyMode)) {
+      throw new Error('Unexpected device credentials')
+    }
     if (verifiedIdOnly && !SavedConnectionEditing.validDeviceId(remoteId)) throw new Error('关联设备 ID 无效，请修改连接')
     ConnectionService.cancelRecovery()
     ConnectionService.recoveryAttempts = 0
@@ -470,7 +477,7 @@ export class ConnectionService {
     const bookRevision = account.sessionRevision()
     let credential: AddressBookCredential | undefined = undefined
     if (generation === ConnectionService.preparationGeneration && settings === ConnectionService.authNetworkSnapshot() &&
-      !direct && (addressBook || !password)) {
+      deviceLogin !== 'fresh' && !direct && (addressBook || !password)) {
       const lookedUp = addressBook ? await account.addressBookCredential(addressBook, peerId) : await account.personalCredential(peerId)
       if (!password) credential = lookedUp
     }

@@ -189,6 +189,7 @@ async function interrupted() {
 }
 async function initialPreference() {
   const methods = (slice(serviceSource, '  private static clearSubmittedPeerPassword():', '  private static finishPeerPassword():') +
+    slice(serviceSource, '  private static resetLatency():', '  static observeLatency(') +
     slice(serviceSource, '  static async connect(', '  private static authNetworkSnapshot('))
       .replaceAll('ConnectionService', 'Initial');
   let preference = '1', modes = [], captured = [], disposed = 0;
