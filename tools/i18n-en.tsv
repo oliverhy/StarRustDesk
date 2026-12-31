@@ -2227,6 +2227,7 @@ VirtualBox 等虚拟机无法输入或出现错键时，可模拟美式键盘输
 保存和切换中继地址或整套服务器配置	Save and switch relays or complete server configurations
 登录请求已取消或服务器配置已改变，请重试	Sign-in was cancelled or the server settings changed. Try again.
 无法验证 ID 服务器身份，已停止网页登录，请核对服务器公钥	Web sign-in stopped because the ID server could not be verified. Check the server public key.
+2.1.11（2001011）· 优化与修复	2.1.11 (2001011) · Improvements and fixes
 2.1.10（2001010）· 优化与修复	2.1.10 (2001010) · Improvements and fixes
 修复和优化一系列问题。	Various bug fixes and improvements.
 2.1.9（2001009）· 优化与修复	2.1.9 (2001009) · Improvements and fixes

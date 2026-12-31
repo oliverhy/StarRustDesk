@@ -38,6 +38,17 @@ export function attachmentLimit(files: FeedbackFile[]): boolean {
   return total <= 48 * FEEDBACK_MIB
 }
 
+// Preserve fixed protocol event names, not message strings, session IDs or device data.
+function connectionEvent(line: string): string {
+  const login = /(?:^|\s)peer-login: (transport_ready|first_packet|waiting|request_queued|request_write_start|request_written|request_write_failed|queue_failed|awaiting_remote_approval|password_retry_queued|password_wrong|password_required)(?:\s|$)/.exec(line)
+  if (login) return 'phase=peer_login step=' + login[1]
+  const rejected = /(?:^|\s)secure peer: rejected reason=(invalid_server_key|rendezvous_id_mismatch|invalid_rendezvous_signature|invalid_handshake_message|expected_signed_id|peer_id_mismatch|invalid_peer_signature)(?:\s|$)/.exec(line)
+  if (rejected) return 'phase=peer_security outcome=rejected reason=' + rejected[1]
+  const finished = /(?:^|\s)rust_connect_finished generation=\d+ result=(0|-[1-9]\d?)(?:\s|$)/.exec(line)
+  if (finished) return 'phase=connect_finished result=' + finished[1]
+  return ''
+}
+
 // Never copy a whole line from a log. Only reconstitute known counters, flags and enums.
 export function safeFeedbackLog(raw: string): string {
   const lines: string[] = raw.slice(-300000).split('\n')
@@ -45,8 +56,19 @@ export function safeFeedbackLog(raw: string): string {
   for (let i = lines.length - 1; i >= 0 && selected.length < 300; i--) {
     const fields: string[] = []
     const line: string = lines[i].slice(0, 1800)
-    if (/(?:token|password|clipboard(?:_text)?=|secret|credential|bearer|cookie|address=|url=|path=|[?&]code=)/i.test(line)) continue
+    const event: string = connectionEvent(line)
+    if (event.length > 0) fields.push(event)
+    if (/(?:token|password|clipboard(?:_text)?=|secret|credential|bearer|cookie|address=|url=|path=|[?&]code=)/i.test(line)) {
+      if (event.length > 0) selected.push(event)
+      continue
+    }
+    const handshake: boolean = /(?:^|\s)rv_diag phase=peer_security(?:_retry)?(?:\s|$)/.test(line)
     for (const piece of line.split(/\s+/)) {
+      if (handshake && /^(?:phase=peer_security(?:_retry)?|step=(?:wait_signed_id|send_client_key)|action=(?:handshake|request_relay|blocked|user_approved)|signature_present=(?:true|false)|(?:class|outcome)=(?:identity_or_protocol|receive_timeout|receive_closed|receive_error|send_timeout|send_error|received|stopped|secured|cancelled|unencrypted_blocked|signature_missing|relay_request_timeout|relay_request_failed|relay_requested)|io_kind=(?:connection_reset|connection_aborted|connection_refused|broken_pipe|timed_out|unexpected_eof|none|other))$/.test(piece)) {
+        fields.push(piece)
+        if (fields.length >= 12) break
+        continue
+      }
       if (/^(?:fps|frames|width|height|rtt|rtt_ms|delay_ms|duration_ms|elapsed_ms|dropped|bytes|size|count|attempt|retry|status|http|error_code|api_version)=[0-9]{1,5}$/.test(piece) ||
         /^(?:native_move|ark_move|touch_move|virtual_moves|physical_move_dispatch)=[1-9][0-9]{0,4}$/.test(piece) ||
         /^(?:wifi|cellular|ethernet)=true$/.test(piece) ||

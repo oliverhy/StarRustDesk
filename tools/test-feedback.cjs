@@ -44,6 +44,28 @@ test('log allowlist excludes non-diagnostic values and raw text', () => {
   assert.equal(result,'fps=60\nrtt=25 api_version=22 encrypted=true')
 })
 
+test('connection feedback preserves ordered reason codes but never values or mutable messages',()=>{
+  const result=policy.safeFeedbackLog([
+    'I rv_diag phase=peer_security step=wait_signed_id outcome=received elapsed_ms=18',
+    'E secure peer: rejected reason=peer_id_mismatch peer=1234567',
+    'E rv_diag phase=peer_security_retry outcome=stopped class=identity_or_protocol attempt=1',
+    'E rust_connect_finished generation=72 result=-16 message=private',
+    'I peer-login: password_wrong password=DoNotCopy',
+    'I peer-login: password_required',
+    'I peer-login: request_written session_id=56789123 elapsed_ms=213',
+    'I peer-login: password_wrong_extra',
+    'I secure peer: rejected reason=not_an_enum',
+    'I rv_diag phase=peer_security io_kind=unknownValue address=hostname'
+  ].join('\n'))
+  assert.equal(result,[
+    'phase=peer_security step=wait_signed_id outcome=received elapsed_ms=18',
+    'phase=peer_security outcome=rejected reason=peer_id_mismatch',
+    'phase=peer_security_retry outcome=stopped class=identity_or_protocol attempt=1',
+    'phase=connect_finished result=-16','phase=peer_login step=password_wrong',
+    'phase=peer_login step=password_required','phase=peer_login step=request_written elapsed_ms=213'
+  ].join('\n'))
+})
+
 const status = ark('FeedbackStatus')
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
