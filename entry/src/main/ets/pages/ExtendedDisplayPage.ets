@@ -216,12 +216,17 @@ struct ExtendedDisplayPage {
         event.sourceTool === SourceTool.MOUSE || event.sourceTool === SourceTool.TOUCHPAD,
         event.sourceTool === SourceTool.Finger || event.sourceTool === SourceTool.Pen)) return;
     if (event.action !== AxisAction.UPDATE && event.action !== AxisAction.BEGIN) {
-      if (event.action !== AxisAction.END || event.sourceTool !== SourceTool.TOUCHPAD) this.wheel.reset();
+      this.wheel.finishAxis(event.action === AxisAction.END, event.deviceId ?? -1);
+      return;
+    }
+    const scale = event.getPinchAxisScaleValue?.() ?? 0;
+    if (scale > 0 && scale !== 1) {
+      this.wheel.reset();
       return;
     }
     const source: string = event.sourceTool === SourceTool.TOUCHPAD ? 'touchpad' : 'mouse';
     const step: RemoteWheelStep = this.wheel.convert(event.getHorizontalAxisValue(), -event.getVerticalAxisValue(),
-      source, event.deviceId ?? -1, Date.now());
+      source, event.deviceId ?? -1, Date.now(), event.scrollStep ?? 0);
     if (step.x !== 0 || step.y !== 0) RustDeskNapi.sendSecondaryWheel(this.token, this.lastPoint.x, this.lastPoint.y,
       step.x, step.y, this.modifiers(event));
   }

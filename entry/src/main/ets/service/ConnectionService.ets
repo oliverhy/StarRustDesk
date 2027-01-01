@@ -1281,8 +1281,8 @@ export class ConnectionService {
     return RustDeskNapi.sendMouseEvent(x, y, 0, 0)
   }
 
-  static sendMouseWheel(deltaX: number, deltaY: number): void {
-    RustDeskNapi.sendMouseWheel(deltaX, deltaY, ConnectionService.heldModifierMask)
+  static sendMouseWheel(deltaX: number, deltaY: number): number {
+    return RustDeskNapi.sendMouseWheel(deltaX, deltaY, ConnectionService.heldModifierMask)
   }
 
   static releaseModifiers(): void {

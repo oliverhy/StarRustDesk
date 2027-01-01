@@ -4,8 +4,8 @@ import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { settingsPalette } from '../theme/SettingsSkin'
 import { SettingsAction } from './SettingsControls'
 
-export const RELEASE_NOTES_VERSION: string = '2.1.14'
-export const RELEASE_NOTES_BUILD: string = '2001014'
+export const RELEASE_NOTES_VERSION: string = '2.1.15'
+export const RELEASE_NOTES_BUILD: string = '2001015'
 export const RELEASE_NOTES_SHOWN_ID: string = `${RELEASE_NOTES_VERSION}-${RELEASE_NOTES_BUILD}`
 export const RELEASE_NOTES_SHOWN_OPTION: string = 'release-notes-shown-version'
 
@@ -51,6 +51,10 @@ export struct ReleaseNotesDialog {
 
       Scroll() {
         Column({ space: 16 }) {
+          this.buildSection('2.1.15（2001015）· 触控板滚动', [
+            '修复部分星闪键盘触控板双指滑动时，远端窗口不滚动的问题。',
+            '优化连续轻滑和双指手势识别，减少漏滚、重复滚动和捏合时误滚。'
+          ])
           this.buildSection('2.1.14（2001014）· 连接入口与密码复用', [
             '同一分组中，ID 和备注相同的连接可在一张卡片上查看和切换入口。',
             '切换同一自建服务器的访问地址后，验证通过即可复用已保存的设备密码。',

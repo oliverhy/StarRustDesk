@@ -21,7 +21,7 @@ const calls = [];
 const c = { exports: {}, Number, Math, Date: { now: () => 10000 }, setTimeout: () => 1, clearTimeout: () => {},
   SourceType: { TouchScreen: 1, Mouse: 2 }, SourceTool: { MOUSE: 1, TOUCHPAD: 2, Finger: 3, Pen: 4 },
   MouseAction: { Move: 0, Hover: 1, Press: 2, Release: 3 }, MouseButton: { Left: 1, Right: 2, Middle: 3 },
-  AxisAction: { BEGIN: 1, UPDATE: 2 },
+  AxisAction: { BEGIN: 1, UPDATE: 2, END: 3, CANCEL: 4 },
   TouchType: { Down: 1, Move: 2, Up: 3, Cancel: 4 },
   isTouchOnlyMouseEvent: (touch, mouse, physical, finger) => touch && !mouse && !physical && finger,
   RustDeskNapi: {
@@ -41,14 +41,21 @@ const p = Object.assign(new c.Page(), { frameReady: true, token: 7, touchId: -1,
   touchDraining: false, lastTouchAt: 0, lastMoveAt: 0, areaWidth: 1000, areaHeight: 1000,
   remoteWidth: 1920, remoteHeight: 1080, zoom: 1, panX: 0, panY: 0, longPressTimer: -1,
   touchGesture: new c.SecondaryTouchGesture(), focusInput() {}, showTouchCursor() {},
-  touchWheel: new c.exports.RemoteWheelNormalizer(), wheel: { reset() {}, convert: (x,y) => ({x,y}) } });
+  touchWheel: new c.exports.RemoteWheelNormalizer(), wheel: new c.exports.RemoteWheelNormalizer() });
 const event = (action, button, x, y, extra={}) => ({ action, button, x, y, source: 2, sourceTool: 1,
   stopPropagation() {}, ...extra });
 p.mouse(event(2, 1, 500, 500));
 assert.deepEqual(calls[0], ['pointer', 7, 960, 540, 1, 0]);
 p.mouse(event(3, 1, 500, 500)); assert.equal(calls[1][4], 2);
-p.axis({ action: 2, sourceTool: 2, deviceId: 1, getHorizontalAxisValue: () => 0, getVerticalAxisValue: () => 2 });
+const padAxis = (value, extra={}) => p.axis({action:2,sourceTool:2,deviceId:1,getHorizontalAxisValue:()=>0,
+  getVerticalAxisValue:()=>value,...extra});
+padAxis(25);
 assert.deepEqual(calls[2], ['wheel', 7, 960, 540, 0, -2, 0], 'wheel keeps the secondary pointer location');
+padAxis(7); padAxis(15,{action:3,sourceTool:0,deviceId:-1}); padAxis(6,{sourceTool:1});
+assert.deepEqual(calls.pop(), ['wheel', 7, 960, 540, 0, -1, 0], 'mixed tool reports keep secondary scrolling');
+p.wheel.reset();
+padAxis(12); padAxis(20,{getPinchAxisScaleValue:()=>0.82}); padAxis(1);
+assert.equal(calls.length,3,'pinch clears the secondary wheel remainder');
 p.mouse(event(2, 1, 500, 10)); assert.equal(calls.length, 3, 'black bars must not click');
 p.mouse(event(2, 1, 500, 500, { source: 1, sourceTool: 3 }));
 assert.equal(calls.length, 3, 'synthesized touch mouse must not duplicate');

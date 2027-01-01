@@ -125,6 +125,13 @@ interface RemotePoint {
   x: number;
   y: number;
 }
+interface PadContactPair {
+  firstId: number;
+  secondId: number;
+  first: RemotePoint;
+  second: RemotePoint;
+  time: number;
+}
 interface TouchTapStart extends RemotePoint {
   id: number;
   time: number;
@@ -828,11 +835,15 @@ struct RemotePage {
   private lastPinchUpdateAt: number = 0;
   private remoteWheel: RemoteWheelNormalizer = new RemoteWheelNormalizer();
   private padContactDevice?: number;
-  private padContactCenter?: RemotePoint;
-  private padContactSpan: number = 0;
-  private wheelDiagnosticAt: number = 0;
+  private padContactPair?: PadContactPair;
   private wheelDiagnosticEvents: number = 0;
+  private wheelDiagnosticPads: number = 0;
+  private wheelDiagnosticContacts: number = 0;
+  private wheelDiagnosticZero: number = 0;
+  private wheelDiagnosticDuplicate: number = 0;
   private wheelDiagnosticLimited: number = 0;
+  private wheelDiagnosticQueued: number = 0;
+  private wheelDiagnosticFailed: number = 0;
   private lastDisplayPollAt: number = 0;
   // The remote peer reports its current display in the login response, but it
   // does not continuously acknowledge display switches. Keep the user's local
@@ -1557,6 +1568,9 @@ struct RemotePage {
 
   onAppForegroundEpochChanged(): void {
     if (this.directTouchStart || this.viewportPanActive) this.cancelActiveTouchGesture();
+    this.remoteWheel.reset();
+    this.padContactPair = undefined;
+    this.padContactDevice = undefined;
     this.directTapAnchor = undefined;
     if (this.desktopPaste) this.cancelClipboardShortcut();
     this.remoteToolbarHoverCursorSuppressed = false;
@@ -1634,10 +1648,7 @@ struct RemotePage {
     this.lastAbsY = 0;
     this.remoteWheel.reset();
     this.padContactDevice = undefined;
-    this.padContactCenter = undefined;
-    this.wheelDiagnosticAt = 0;
-    this.wheelDiagnosticEvents = 0;
-    this.wheelDiagnosticLimited = 0;
+    this.padContactPair = undefined;
     const mode: string = this.peerPreferences?.get('desktop-view-mode') ?? '';
     this.desktopViewMode = mode === 'original' || mode === 'custom' ? mode : 'adaptive';
     const percent: number = Number(this.peerPreferences?.get('desktop-custom-percent') || '100');
@@ -2086,6 +2097,14 @@ struct RemotePage {
   }
 
   resetPointerDiagnostics(): void {
+    this.wheelDiagnosticEvents = 0;
+    this.wheelDiagnosticPads = 0;
+    this.wheelDiagnosticContacts = 0;
+    this.wheelDiagnosticZero = 0;
+    this.wheelDiagnosticDuplicate = 0;
+    this.wheelDiagnosticLimited = 0;
+    this.wheelDiagnosticQueued = 0;
+    this.wheelDiagnosticFailed = 0;
     this.pointerTraceAt = 0;
     this.pointerNativeMoves = 0;
     this.pointerArkMoves = 0;
@@ -2119,6 +2138,14 @@ struct RemotePage {
     // so a report can distinguish no movement delivery from invisible rendering.
     try {
       if (RustDeskNapi.diagnosticsActive()) {
+        if (this.wheelDiagnosticEvents > 0) {
+          // A zero BEGIN is common. Report the entire interval, not just its first sample.
+          RustDeskNapi.appendDiagnosticLog('input',
+            `wheel_axis events=${this.wheelDiagnosticEvents} pad=${this.wheelDiagnosticPads} ` +
+            `contacts=${this.wheelDiagnosticContacts} zero=${this.wheelDiagnosticZero} ` +
+            `duplicate=${this.wheelDiagnosticDuplicate} limited=${this.wheelDiagnosticLimited} ` +
+            `queued=${this.wheelDiagnosticQueued} failed=${this.wheelDiagnosticFailed}`);
+        }
         let virtualHotspotError: number = -1;
         if (this.showVirtualMouse && !this.relativeMouseEnabled && this.pointerInitialized &&
           this.componentWidth > 0 && this.componentHeight > 0 && this.remoteWidth > 0 && this.remoteHeight > 0) {
@@ -9818,7 +9845,7 @@ struct RemotePage {
     this.directTouchStart = undefined;
     this.remoteWheel.reset();
     this.padContactDevice = undefined;
-    this.padContactCenter = undefined;
+    this.padContactPair = undefined;
     this.touchpadFinalMovePending = false;
     this.discardViewportPanFrame();
     this.relativePointerSampleValid = false;
@@ -9858,14 +9885,22 @@ struct RemotePage {
       event.sourceTool === SourceTool.MOUSE || event.sourceTool === SourceTool.TOUCHPAD;
     if (pointerCompatibilityEvent) {
       this.directTapAnchor = undefined;
-      if (event.sourceTool === SourceTool.TOUCHPAD &&
-        (event.touches.length >= 2 || this.padContactDevice === (event.deviceId ?? -1))) {
+      // Pointer compatibility may label the two actual contacts as a mouse.
+      // A touchscreen finger/pen event and a single mouse pointer stay on their original paths.
+      const device = event.deviceId ?? -1;
+      const continuing = this.padContactDevice !== undefined &&
+        (this.padContactDevice === device || this.padContactDevice < 0 || device < 0);
+      const pad = event.sourceTool === SourceTool.TOUCHPAD;
+      const compatible = event.sourceTool === SourceTool.MOUSE ||
+        (event.source === SourceType.Mouse && event.sourceTool === SourceTool.Unknown);
+      if ((pad && (event.touches.length >= 2 || continuing)) ||
+        (compatible && (event.touches.length === 2 || continuing))) {
         if (event.type !== TouchType.Down || event.touches.length >= 2) {
           this.handlePadContacts(event);
           return;
         }
         this.padContactDevice = undefined;
-        this.padContactCenter = undefined;
+        this.padContactPair = undefined;
       }
       this.handlePointerCompatibilityTouch(event);
       return;
@@ -9982,16 +10017,19 @@ struct RemotePage {
     event.stopPropagation();
     if (this.connectionStatus !== ConnectionStatus.CONNECTED) return;
     const device: number = event.deviceId ?? -1;
-    if (this.padContactDevice !== device) {
+    if (this.padContactDevice === undefined ||
+      (device >= 0 && this.padContactDevice >= 0 && this.padContactDevice !== device)) {
       this.padContactDevice = device;
-      this.padContactCenter = undefined;
+      this.padContactPair = undefined;
       if (this.compatibilityLeftSequence) {
         this.compatibilityLeftSequence = false;
         if (this.leftButtonHeld) this.sendLeftUp(this.lastAbsX, this.lastAbsY, true);
       }
+    } else if (device >= 0) {
+      this.padContactDevice = device;
     }
     if (event.type === TouchType.Cancel || event.type === TouchType.Up || event.touches.length !== 2) {
-      this.padContactCenter = undefined;
+      this.padContactPair = undefined;
       if (event.type === TouchType.Cancel) {
         this.remoteWheel.reset();
         this.padContactDevice = undefined;
@@ -10004,18 +10042,30 @@ struct RemotePage {
       }
       return;
     }
-    const a = this.touchGesturePoint(event.touches[0]);
-    const b = this.touchGesturePoint(event.touches[1]);
-    const center: RemotePoint = { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
-    const span = Math.hypot(a.x - b.x, a.y - b.y);
-    const previous = this.padContactCenter;
-    const spanDelta = Math.abs(span - this.padContactSpan);
-    this.padContactCenter = center;
-    this.padContactSpan = span;
-    if (!previous || event.type !== TouchType.Move) return;
-    const dx = previous.x - center.x;
-    const dy = previous.y - center.y;
-    if (spanDelta > Math.hypot(dx, dy)) return;
+    // Some keyboards update one contact per frame. Compare both fingers
+    // against the last complete pair, not the span of two adjacent frames.
+    const i = event.touches[0].id < event.touches[1].id ? 0 : 1;
+    const first = event.touches[i];
+    const second = event.touches[1 - i];
+    const now = Date.now();
+    const pair: PadContactPair = { firstId: first.id, secondId: second.id,
+      first: this.touchGesturePoint(first), second: this.touchGesturePoint(second), time: now };
+    const previous = this.padContactPair;
+    if (!previous || event.type !== TouchType.Move || previous.firstId !== first.id ||
+      previous.secondId !== second.id || now < previous.time || now - previous.time > 250) {
+      this.padContactPair = pair;
+      return;
+    }
+    const ax = previous.first.x - pair.first.x;
+    const ay = previous.first.y - pair.first.y;
+    const bx = previous.second.x - pair.second.x;
+    const by = previous.second.y - pair.second.y;
+    if ((ax === 0 && ay === 0) || (bx === 0 && by === 0)) return;
+    this.padContactPair = pair;
+    const dx = (ax + bx) / 2;
+    const dy = (ay + by) / 2;
+    // Reject pinches, rotation and one moving finger with a jittering anchor.
+    if (Math.hypot(ax - bx, ay - by) > Math.hypot(dx, dy)) return;
     this.dispatchPhysicalWheel(event, 'touchpad-contact', dx, dy);
   }
 
@@ -10823,33 +10873,38 @@ struct RemotePage {
       return;
     }
     if (event.action !== AxisAction.UPDATE && event.action !== AxisAction.BEGIN) {
-      // Keep a short pad burst's fraction across END, never replay its
-      // final sample. The normalizer expires it on idle or source change.
-      if (event.action !== AxisAction.END || event.sourceTool !== SourceTool.TOUCHPAD) this.remoteWheel.reset();
+      this.remoteWheel.finishAxis(event.action === AxisAction.END, event.deviceId ?? -1);
+      if (event.action !== AxisAction.END) this.padContactPair = undefined;
+      return;
+    }
+    const scale = event.getPinchAxisScaleValue?.() ?? 0;
+    if (scale > 0 && scale !== 1) {
+      this.remoteWheel.reset();
+      this.padContactPair = undefined;
       return;
     }
     const rawX: number = event.getHorizontalAxisValue();
     const rawY: number = event.getVerticalAxisValue();
-    const source: string = event.sourceTool === SourceTool.TOUCHPAD ? 'touchpad' : 'mouse';
-    this.dispatchPhysicalWheel(event, source, rawX, -rawY);
+    // Dual contacts are stronger evidence than a compatibility mouse label.
+    // Keep their parallel axis stream under the same duplicate suppression.
+    const pair = this.padContactPair;
+    const age = pair === undefined ? -1 : Date.now() - pair.time;
+    const simultaneous = age >= 0 && age <= 250 && (event.deviceId ?? -1) >= 0 &&
+      event.deviceId === this.padContactDevice && !event.scrollStep;
+    const source: string = event.sourceTool === SourceTool.TOUCHPAD || simultaneous ? 'touchpad' : 'mouse';
+    this.dispatchPhysicalWheel(event, source, rawX, -rawY, event.scrollStep ?? 0);
   }
 
-  dispatchPhysicalWheel(event: BaseEvent, source: string, x: number, y: number): void {
+  dispatchPhysicalWheel(event: BaseEvent, source: string, x: number, y: number, scrollStep: number = 0): void {
     this.syncModifiersFromPointerEvent(event);
     const now: number = Date.now();
-    const step: RemoteWheelStep = this.remoteWheel.convert(x, y, source, event.deviceId ?? -1, now);
+    const step: RemoteWheelStep = this.remoteWheel.convert(x, y, source, event.deviceId ?? -1, now, scrollStep);
     this.wheelDiagnosticEvents++;
+    if (source === 'touchpad') this.wheelDiagnosticPads++;
+    if (source === 'touchpad-contact') this.wheelDiagnosticContacts++;
+    if (x === 0 && y === 0) this.wheelDiagnosticZero++;
+    if (step.duplicate) this.wheelDiagnosticDuplicate++;
     if (step.limited) this.wheelDiagnosticLimited++;
-    if (now - this.wheelDiagnosticAt >= 1000) {
-      const result = step.duplicate ? 'duplicate' : step.x !== 0 || step.y !== 0 ? 'dispatch' :
-        step.limited ? 'limited' : x === 0 && y === 0 ? 'zero' : 'accumulating';
-      RustDeskNapi.appendDiagnosticLog('input', `wheel_axis source=${source} tool=${event.sourceTool} ` +
-        `result=${result} ` +
-        `events=${this.wheelDiagnosticEvents} limited=${this.wheelDiagnosticLimited}`);
-      this.wheelDiagnosticAt = now;
-      this.wheelDiagnosticEvents = 0;
-      this.wheelDiagnosticLimited = 0;
-    }
     if (step.x === 0 && step.y === 0) {
       return;
     }
@@ -10859,7 +10914,9 @@ struct RemotePage {
     this.clearLongPressTimer();
     this.clearTapTimer();
     this.requestRemoteInputFocus();
-    ConnectionService.sendMouseWheel(step.x, step.y);
+    const result = ConnectionService.sendMouseWheel(step.x, step.y);
+    if (result === 0) this.wheelDiagnosticQueued++;
+    else this.wheelDiagnosticFailed++;
   }
 
   mapMouseAction(event: MouseEvent): number {
