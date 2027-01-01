@@ -121,14 +121,25 @@ fn trusted_scope_requires_encrypted_stream_and_verified_matching_peer() {
     let id = IdPk { id: "scope-peer".into(), pk: peer_pk.0.to_vec().into(), ..Default::default() };
     let signed = sign::sign(&id.write_to_bytes().unwrap(), &server_sk);
     let scope = verified_trust_scope(&config, &signed, true).unwrap();
+    let route = verified_peer(&config, &signed, true).route.unwrap();
+    assert!(verified_peer(&config, &signed, false).route.is_none());
+    let mut changed = config.clone();
+    changed.public_server = true;
+    assert!(verified_peer(&changed, &signed, true).route.is_none());
+    let replacement = signed_identity(&config.peer, sign::gen_keypair().0.0, &server_sk);
+    assert_ne!(verified_peer(&config, &replacement, true).route, Some(route));
     assert!(verified_trust_scope(&config, &signed, false).is_none());
     let mut other = config.clone(); other.peer = "other-peer".into();
     assert!(verified_trust_scope(&other, &signed, true).is_none());
     other = config.clone(); other.rendezvous_addr = "other-server".into();
     assert_ne!(scope, verified_trust_scope(&other, &signed, true).unwrap());
-    let (other_server_pk, _) = sign::gen_keypair();
+    assert_eq!(verified_peer(&other, &signed, true).route, Some(route));
+    let (other_server_pk, other_server_sk) = sign::gen_keypair();
     other.key = base64::encode(&other_server_pk.0, Variant::Original);
     assert!(verified_trust_scope(&other, &signed, true).is_none());
+    assert!(verified_peer(&other, &signed, true).route.is_none());
+    let resigned = sign::sign(&id.write_to_bytes().unwrap(), &other_server_sk);
+    assert_ne!(verified_peer(&other, &resigned, true).route, Some(route));
 }
 
 #[test]

@@ -64,6 +64,35 @@ extern "C" int srd_trusted_asset_load(const uint8_t* scope, size_t scope_len,
     return outcome;
 }
 
+static size_t ReadRouteSecret(const std::string& alias, uint8_t* output, size_t capacity) {
+    Asset_Attr query[] = {
+        bytes_attr(ASSET_TAG_ALIAS, reinterpret_cast<const uint8_t*>(alias.data()), alias.size()),
+        number_attr(ASSET_TAG_RETURN_TYPE, ASSET_RETURN_ALL)
+    };
+    Asset_ResultSet result{};
+    if (OH_Asset_Query(query, 2, &result) != ASSET_SUCCESS) return 0;
+    size_t count = 0;
+    if (result.count == 1 && result.results) {
+        const auto* attr = OH_Asset_ParseAttr(&result.results[0], ASSET_TAG_SECRET);
+        if (attr && attr->value.blob.data && attr->value.blob.size <= capacity) {
+            count = attr->value.blob.size;
+            std::memcpy(output, attr->value.blob.data, count);
+        }
+    }
+    OH_Asset_FreeResultSet(&result);
+    return count;
+}
+
+// Called on a worker only after authenticated transport setup. The Rust side
+// checks the binding against this stream and the exact secret before use.
+extern "C" int srd_read_route_assets(const uint8_t* alias, size_t len, uint8_t* pin, size_t pin_len,
+                                    uint8_t* secret, size_t capacity) {
+    if (!alias || !len || len > 230 || !pin || pin_len != 64 || !secret || capacity != 512) return 0;
+    const std::string id(reinterpret_cast<const char*>(alias), len);
+    if (ReadRouteSecret("starrustdesk.route.v1." + id, pin, pin_len) != pin_len) return 0;
+    return static_cast<int>(ReadRouteSecret("starrustdesk.connection." + id, secret, capacity));
+}
+
 // A conflict is updated by the system service, not by deleting the old item
 // first. Credentials never participate in application/cloud backup or sync.
 extern "C" int srd_trusted_asset_save(const uint8_t* scope, size_t scope_len,

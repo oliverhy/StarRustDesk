@@ -113,7 +113,8 @@ export const clearDiagnosticLog: () => number;
 export const connect: (peerId: string, password: string, rendezvousServer?: string, relayServer?: string,
   forceRelay?: boolean, allowInsecureFallback?: boolean, fileOnly?: boolean,
   lockAfterDisconnect?: boolean, privacyMode?: boolean, osPassword?: string, insecureReason?: number,
-  transportPolicy?: number, addressBookKind?: number, addressBookValue?: string, viewOnly?: boolean) => number;
+  transportPolicy?: number, addressBookKind?: number, addressBookValue?: string, viewOnly?: boolean,
+  routeAlias?: string) => number;
 export const disconnect: () => number;
 export const setGameMode: (enabled: boolean) => number;
 export const setHighPerformance: (enabled: boolean) => number;
@@ -141,6 +142,7 @@ export const sendImeEdit: (editId: number, backspaces: number, text: string, map
 export const send2FA: (code: string, trustThisDevice: boolean) => number;
 export const submitPeerPassword: (password: string) => number;
 export const peerPasswordAccepted: () => boolean;
+export const verifiedRouteProof: () => string;
 export const getEnableTrustedDevices: () => boolean;
 export const takeTrustedDeviceNotice: () => number;
 export const sendClipboardText: (text: string) => number;

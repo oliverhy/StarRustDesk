@@ -1,6 +1,8 @@
 /node_modules
 /oh_modules
 /local.properties
+/.env
+/.certs/
 /build-profile.json5
 /.idea
 /.agents

@@ -34,6 +34,11 @@ import { FullTextDialog } from '../widget/FullTextDialog'
 import { LatencySubject, SavedLatencyDialog } from '../widget/SavedLatencyDialog'
 import { QuickRow, QuickSnapshot, SavedQuickCheck } from '../widget/SavedQuickCheck'
 import { PeerLatency } from '../service/PeerLatency'
+import { SavedConnectionRoutes } from '../model/SavedConnectionRoutes'
+import { ServerConfigModel } from '../model/ServerConfigModel'
+import { SavedRouteDirectory } from '../service/SavedRouteDirectory'
+import { RelayProfileStore } from '../service/RelayProfileStore'
+import { ServerConfigDialog } from '../widget/ServerConfigDialog'
 import {
   ConnectionBackupGroup,
   ConnectionBackupItem,
@@ -71,6 +76,7 @@ interface SavedConnectionRequest {
   lanDiscovery?: boolean
   measureLatency?: boolean
   freshSource?: SavedConnectionSource
+  routeAlias?: string
 }
 
 // Reference only the old row, never retain its credentials in a new login.
@@ -164,7 +170,14 @@ export struct ConnectionPage {
   private saveTipRemoveTimer: number = -1
   private saveTipGeneration: number = 0
   private savePageActive: boolean = false
-  @State savedConnections: SavedConnectionInfo[] = []
+  private routeLookup: number = 0
+  @State @Watch('indexSavedRoutes') savedConnections: SavedConnectionInfo[] = []
+  @State private routes: SavedConnectionRoutes = new SavedConnectionRoutes([], '')
+  @State private expandedRouteId: string = ''
+  @State private routeRevision: number = 0
+  private routeDirectory: SavedRouteDirectory = new SavedRouteDirectory()
+  private routeTimingRevision: number = 0
+  private routeConfig?: CustomDialogController
   private savedConnectionsLoadGeneration: number = 0
   @State savedConnectionsLoadState: string = 'loading'
   private savedConnectionsBaseline: string = ''
@@ -209,6 +222,78 @@ export struct ConnectionPage {
 
   showSavedConnectionDetails(item: SavedConnectionInfo): void {
     this.showFullText(`${item.name.length > 0 ? item.name : item.remoteId}\n${item.remoteId}\n${this.peerOnlineQueryEnabled ? this.peerOnlineStateHint(item.remoteId, item.serverScope ?? '') : ''}`)
+  }
+
+  private indexSavedRoutes(): void {
+    this.expandedRouteId = ''
+    this.routes = new SavedConnectionRoutes(this.savedConnections, this.peerStateScope)
+  }
+
+  private refreshRouteDirectory(): void {
+    try {
+      const live = new ServerConfigModel(this.peerStateServer, RustDeskNapi.getOption('relay-server').trim(),
+        RustDeskNapi.getOption('api-server').trim(), '')
+      this.routeDirectory.refresh(new RelayProfileStore().load() ?? [], live, this.peerStateScope)
+    } catch (_e) {
+      this.routeDirectory = new SavedRouteDirectory()
+    }
+    this.routeRevision++
+  }
+
+  private routeMembers(item: SavedConnectionInfo): SavedConnectionInfo[] {
+    return this.routes.indexes(item.id).map((i: number) => this.savedConnections[i])
+  }
+
+  private routeLabel(item: SavedConnectionInfo, index: number): string {
+    const name = this.routeDirectory.name(item.serverScope ?? '')
+    const active = SavedConnectionEditing.sameNetwork(item.serverScope, this.peerStateScope)
+    const title = name || (active ? translate(this.peerStateServer ? '自建网络' : '公共网络', this.uiLanguage) :
+      translate('其他入口', this.uiLanguage) + ' ' + (index + 1))
+    return active ? translate('当前入口', this.uiLanguage) + ' · ' + title : title
+  }
+
+  private recentRouteText(item: SavedConnectionInfo): string {
+    const timing = this.routeDirectory.timing(item.linkedDeviceId ?? item.remoteId, item.serverScope ?? '')
+    if (!timing) return ''
+    const when = new Date(timing.at)
+    return timing.ms + ' ms · ' + translate(timing.route === 1 ? '直连' : '中继', this.uiLanguage) + ' · ' +
+      String(when.getHours()).padStart(2, '0') + ':' + String(when.getMinutes()).padStart(2, '0')
+  }
+
+  private otherRouteAction(item: SavedConnectionInfo): string {
+    if (item.serverScope === this.peerStateScope || item.linkedDeviceId !== undefined ||
+      !SavedConnectionEditing.boundNetwork(item.serverScope) || !SavedConnectionEditing.validDeviceId(item.remoteId)) return ''
+    const name = this.routeDirectory.name(item.serverScope ?? '')
+    return translate('切换入口', this.uiLanguage) + (name ? ' · ' + name : '')
+  }
+
+  private openRouteConfig(id: string, scope: string): void {
+    const revision = this.savedConnectionsVersion
+    const version = this.serverConfigVersion
+    const current = (): boolean => {
+      if (!this.homeTabActive || !this.savePageActive || this.isConnecting || this.hasOpenedRemotePage ||
+        this.preparingAccount || this.savingConnection || version !== this.serverConfigVersion ||
+        revision !== this.savedConnectionsVersion) return false
+      try {
+        const status = RustDeskNapi.getConnectionStatus()
+        return (status === ConnectionStatus.DISCONNECTED || status === ConnectionStatus.FAILED) &&
+          this.savedConnectionsCurrent() && SavedConnectionEditing.sameNetwork(this.peerStateScope, this.currentConnectionScope()) &&
+          this.savedConnections.some((row: SavedConnectionInfo) => row.id === id &&
+            SavedConnectionEditing.sameNetwork(row.serverScope, scope))
+      } catch (_e) { return false }
+    }
+    if (!current()) {
+      promptAction.showToast({ message: translate('连接或服务器已改变，请重试', this.uiLanguage) })
+      return
+    }
+    this.routeConfig = new CustomDialogController({
+      builder: ServerConfigDialog({ targetScope: scope, targetCurrent: current }),
+      autoCancel: false, customStyle: true,
+      onDidDisappear: () => {
+        if (this.savePageActive) this.refreshRouteDirectory()
+      }
+    })
+    this.routeConfig.open()
   }
 
   private latencyOpened: boolean = false
@@ -365,6 +450,8 @@ export struct ConnectionPage {
 
   aboutToDisappear(): void {
     this.savePageActive = false
+    this.routeLookup++
+    this.routeConfig?.close()
     this.stopLanDiscovery()
     this.clearSaveTip()
     this.fullTextController?.close()
@@ -396,6 +483,8 @@ export struct ConnectionPage {
       this.peerStateServer = ''
       this.peerStateScope = ''
     }
+    this.indexSavedRoutes()
+    this.refreshRouteDirectory()
   }
 
   onServerConfigVersionChanged(): void {
@@ -450,6 +539,13 @@ export struct ConnectionPage {
         this.checkLanNetwork()
       }
       this.pollPeerOnlineStates()
+      if (this.homeTabActive && !this.hasOpenedRemotePage && !RemoteSessionBackgroundTask.isAppBackground()) {
+        const revision = PeerLatency.listRevision()
+        if (revision !== this.routeTimingRevision) {
+          this.routeTimingRevision = revision
+          this.routeRevision++
+        }
+      }
       if (this.peerOnlineQueryEnabled && Date.now() >= this.nextPeerOnlineRefreshAt) {
         this.refreshSavedConnectionOnlineStates()
       }
@@ -561,10 +657,11 @@ export struct ConnectionPage {
           Text(item.remoteId.replace(/^(\d{3})(\d{3})(\d{3})$/, '$1 $2 $3')).fontSize(13)
             .fontColor(desk(this.isDarkMode).dim).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
         }
+        this.buildRecentRoute(item)
       }.alignItems(HorizontalAlign.Start).layoutWeight(1)
       DeskButton({ label: '连接', extent: 36, active: !this.isConnecting, action: () => { this.connectSavedConnection(item) } })
       this.buildSavedConnectionMoreButton(item, true)
-    }.width('100%').height(80)
+    }.width('100%').constraintSize({ minHeight: 80 })
       .border({ width: { top: index === 0 ? 0 : 1 }, color: desk(this.isDarkMode).rule })
   }
 
@@ -628,7 +725,7 @@ export struct ConnectionPage {
           Column() {
             Row({ space: 7 }) {
               Text('已保存连接').fontSize(19).fontWeight(700).fontColor(desk(this.isDarkMode).ink)
-              Text(this.filteredSavedConnectionCount().toString()).fontSize(13).fontWeight(600)
+              Text(this.pcSavedRows().length.toString()).fontSize(13).fontWeight(600)
                 .padding({ left: 9, right: 9, top: 3, bottom: 3 }).borderRadius(14)
                 .fontColor(desk(this.isDarkMode).blue).backgroundColor(desk(this.isDarkMode).soft)
               Blank()
@@ -643,9 +740,14 @@ export struct ConnectionPage {
                 .fontSize(14).fontColor(desk(this.isDarkMode).dim).margin({ top: 35, bottom: 25 })
               DeskButton({ label: '查找局域网设备', icon: 'wifi', action: () => { this.pcManage = true } })
             } else {
-              ForEach(this.savedConnections.filter((it: SavedConnectionInfo) => this.matchesSavedConnectionSearch(it)),
-                (item: SavedConnectionInfo, i: number) => { this.pcSaved(item, i) },
-                (item: SavedConnectionInfo, i: number) => item.id + ':' + i + ':' + this.savedConnectionsVersion)
+              ForEach(this.pcSavedRows(), (item: SavedConnectionInfo, i: number) => {
+                if (this.routes.multiple(item.id)) {
+                  this.buildRouteCard(item, true)
+                } else {
+                  this.pcSaved(item, i)
+                }
+              }, (item: SavedConnectionInfo, i: number) =>
+                `${item.id}:${i}:${this.savedConnectionsVersion}:${this.peerOnlineStatesVersion}:${this.routeRevision}`)
             }
           }.width('100%').constraintSize({ minHeight: 300 }).padding({ left: 22, right: 22, top: 16, bottom: 10 })
             .backgroundColor(desk(this.isDarkMode).paper).borderRadius(21)
@@ -1302,6 +1404,8 @@ export struct ConnectionPage {
   }
 
   onLanTabChanged(): void {
+    if (this.homeTabActive) this.refreshRouteDirectory()
+    else this.routeConfig?.close()
     if (!this.homeTabActive) this.latencyDialog?.close()
     if (!this.homeTabActive) this.quickDialog?.close()
     if (!this.homeTabActive) this.stopLanDiscovery()
@@ -1506,7 +1610,7 @@ export struct ConnectionPage {
             .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
             .wordBreak(WordBreak.BREAK_ALL)
             .flexShrink(1)
-          Text(translate(`${this.savedConnections.length}`, this.uiLanguage))
+          Text(translate(`${this.savedCardCount()}`, this.uiLanguage))
             .fontSize(12)
             .fontColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_TEXT_DARK : RustDeskTheme.CONTROL_SELECTED_TEXT)
             .padding({ left: 8, right: 8, top: 3, bottom: 3 })
@@ -1965,7 +2069,7 @@ export struct ConnectionPage {
           .gesture(LongPressGesture().onAction(() => {
             this.showFullText(groupId.length === 0 ? translate('未分组', this.uiLanguage) : groupName)
           }))
-        Text(translate(`${this.connectionsForGroup(groupId).length}`, this.uiLanguage))
+        Text(translate(`${this.groupSavedRows(groupId).length}`, this.uiLanguage))
           .fontSize(11)
           .fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
           .padding({ left: 7, right: 7, top: 2, bottom: 2 })
@@ -2012,8 +2116,10 @@ export struct ConnectionPage {
 
       if (groupId.length <= 0 ? this.ungroupedExpanded : expanded) {
         Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap, justifyContent: FlexAlign.SpaceBetween }) {
-          ForEach(this.connectionsForGroup(groupId), (item: SavedConnectionInfo) => {
-            if (this.savedConnectionViewMode === 'compact') {
+          ForEach(this.groupSavedRows(groupId), (item: SavedConnectionInfo) => {
+            if (this.routes.multiple(item.id)) {
+              this.buildRouteCard(item, false)
+            } else if (this.savedConnectionViewMode === 'compact') {
               this.buildCompactSavedConnectionItem(item)
             } else {
             Row({ space: 8 }) {
@@ -2061,6 +2167,7 @@ export struct ConnectionPage {
                 .maxLines(1)
                 .textOverflow({ overflow: TextOverflow.Ellipsis })
                 .gesture(LongPressGesture().onAction(() => { this.showSavedConnectionDetails(item) }))
+              this.buildRecentRoute(item)
             }
             .layoutWeight(1)
 
@@ -2073,7 +2180,7 @@ export struct ConnectionPage {
             .border({ width: { bottom: 1 }, color: this.isDarkMode ? '#303B4D' : RustDeskTheme.DIVIDER })
             }
           }, (item: SavedConnectionInfo) =>
-            `${item.id}-${this.savedConnectionsVersion}-${this.peerOnlineStatesVersion}-${this.savedConnectionViewMode}`)
+            `${item.id}-${this.savedConnectionsVersion}-${this.peerOnlineStatesVersion}-${this.savedConnectionViewMode}-${this.routeRevision}`)
         }
         .width('100%')
         .transition(TransitionEffect.OPACITY
@@ -2086,6 +2193,98 @@ export struct ConnectionPage {
     .backgroundColor(this.isDarkMode ? RustDeskTheme.HOME_SURFACE_DARK : RustDeskTheme.HOME_SURFACE)
     .border({ width: 1, color: this.isDarkMode ? RustDeskTheme.HOME_BORDER_DARK : RustDeskTheme.HOME_BORDER })
     .borderRadius(12)
+  }
+
+  @Builder
+  private buildRouteCard(item: SavedConnectionInfo, desktop: boolean) {
+    Column({ space: 5 }) {
+      Row({ space: 8 }) {
+        this.buildCompactSavedConnectionStatus(item)
+        Column({ space: 2 }) {
+          Text(this.savedCompactDisplayName(item))
+            .fontSize(desktop ? 15 : 14).fontWeight(RustDeskTheme.FONT_WEIGHT_SEMI_BOLD)
+            .fontColor(this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+          Text(item.remoteId).fontSize(12).maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+            .fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
+        }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+          .gesture(LongPressGesture().onAction(() => { this.showSavedConnectionDetails(item) }))
+        if (item.serverScope === this.peerStateScope) {
+          this.buildSavedConnectionConnectButton(item, !desktop && this.savedConnectionViewMode === 'compact')
+        }
+      }.width('100%').constraintSize({ minHeight: 44 })
+      Button() {
+        Row({ space: 6 }) {
+          Text(translate('连接入口', this.uiLanguage) + ' · ' + this.routes.indexes(item.id).length)
+            .fontSize(12).fontWeight(600).fontColor(this.selectedControlText())
+          Text(item.serverScope === this.peerStateScope ? this.routeLabel(item, 0) :
+            translate('当前网络未保存', this.uiLanguage))
+            .fontSize(12).fontColor(this.selectedControlText()).layoutWeight(1)
+            .maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis }).textAlign(TextAlign.End)
+          Image(this.expandedRouteId === item.id ? $r('app.media.group_chevron_up') : $r('app.media.group_chevron_down'))
+            .width(11).height(11).objectFit(ImageFit.Contain)
+        }.width('100%')
+      }
+      .type(ButtonType.Normal).borderRadius(10).width('100%').constraintSize({ minHeight: 38 })
+      .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_BG_DARK : RustDeskTheme.ACCENT_SOFT)
+      .padding({ left: 10, right: 10, top: 6, bottom: 6 })
+      .onClick(() => {
+        this.getUIContext().animateTo({ duration: 180, curve: Curve.EaseInOut }, () => {
+          this.expandedRouteId = this.expandedRouteId === item.id ? '' : item.id
+        })
+      })
+      if (this.expandedRouteId === item.id) {
+        ForEach(this.routeMembers(item), (entry: SavedConnectionInfo, index: number) => {
+          this.buildRouteLine(entry, index)
+        }, (entry: SavedConnectionInfo) => entry.id)
+        if (item.serverScope !== this.peerStateScope) {
+          Button(translate('仅用 ID 连接', this.uiLanguage)).width('100%').fontSize(13)
+            .fontColor(this.selectedControlText()).backgroundColor(Color.Transparent)
+            .onClick(() => { this.connectSavedConnection(item) })
+        }
+      } else if (item.serverScope === this.peerStateScope) {
+        this.buildRecentRoute(item)
+      }
+    }
+    .width(desktop || this.savedConnectionViewMode === 'compact' ? '100%' : this.savedDeviceCardWidth())
+    .padding({ left: 8, right: 8, top: 6, bottom: 8 })
+    .border({ width: { bottom: 1 }, color: this.isDarkMode ? '#303B4D' : RustDeskTheme.DIVIDER })
+  }
+
+  @Builder
+  private buildRouteLine(item: SavedConnectionInfo, index: number) {
+    Row({ space: 4 }) {
+      Column({ space: 3 }) {
+        Text(this.routeLabel(item, index)).fontSize(13).fontWeight(500)
+          .fontColor(item.serverScope === this.peerStateScope ? this.selectedControlText() :
+            (this.isDarkMode ? Color.White : RustDeskTheme.TEXT_PRIMARY)).wordBreak(WordBreak.BREAK_WORD)
+        Text(this.recentRouteText(item) || translate('暂无近期实测', this.uiLanguage))
+          .fontSize(12).fontColor(this.isDarkMode ? RustDeskTheme.TEXT_SECONDARY_DARK : RustDeskTheme.TEXT_SECONDARY)
+      }.alignItems(HorizontalAlign.Start).layoutWeight(1)
+      if (item.serverScope !== this.peerStateScope) {
+        Button(translate('切换入口', this.uiLanguage)).fontSize(12).fontColor(this.selectedControlText())
+          .constraintSize({ minHeight: 36 }).padding({ left: 8, right: 8 })
+          .backgroundColor(this.isDarkMode ? RustDeskTheme.CONTROL_SELECTED_BG_DARK : RustDeskTheme.ACCENT_SOFT)
+          .attributeModifier(new ReadableButtonModifier(this.roundedRectButtons, RustDeskTheme.HOME_CONTROL_RADIUS, ButtonType.Capsule))
+          .onClick(() => { this.openRouteConfig(item.id, item.serverScope ?? '') })
+      }
+      this.buildSavedConnectionMoreButton(item, true)
+    }.width('100%').constraintSize({ minHeight: this.savedCompactRowMinHeight() })
+      .padding({ top: 4, bottom: 4 })
+  }
+
+  @Builder
+  private buildRecentRoute(item: SavedConnectionInfo) {
+    if (this.otherRouteAction(item)) {
+      Button(this.otherRouteAction(item)).fontSize(12).fontColor(this.selectedControlText())
+        .backgroundColor(Color.Transparent).height(36).constraintSize({ maxWidth: '100%' })
+        .padding({ left: 0, right: 4 })
+        .onClick(() => { this.openRouteConfig(item.id, item.serverScope ?? '') })
+    }
+    if (this.recentRouteText(item).length > 0) {
+      Text(this.recentRouteText(item)).fontSize(12).fontColor(this.selectedControlText())
+        .width('100%').maxLines(1).textOverflow({ overflow: TextOverflow.Ellipsis })
+    }
   }
 
   @Builder
@@ -2113,6 +2312,7 @@ export struct ConnectionPage {
         .width('100%')
         .alignItems(VerticalAlign.Center)
       }
+      this.buildRecentRoute(item)
     }
     .width('100%')
     .constraintSize({ minHeight: this.savedCompactRowMinHeight() })
@@ -2818,6 +3018,7 @@ export struct ConnectionPage {
 
   async onConnect(fileOnly: boolean = false, requested: SavedConnectionRequest | undefined = undefined): Promise<void> {
     if (this.preparingAccount) return
+    this.routeLookup++
     if (!this.savedConnectionsCurrent()) {
       this.connectionStatusText = '连接列表尚未就绪，请刷新后重试'
       return
@@ -2827,7 +3028,7 @@ export struct ConnectionPage {
     const watch = pcPane && this.pcWatch
     const relay = pcPane && this.pcRelay
     const request: SavedConnectionRequest = requested ?? this.requestForCurrentForm()
-    const freshLogin = request.freshSource !== undefined
+    let freshLogin = request.freshSource !== undefined
     let password: string = requested === undefined ? this.connectionPasswordForUse() : request.draft.password
     if (request.lanDiscovery === true && !await this.lanDiscovery.isCurrentNetwork()) {
       this.lanPeers = []
@@ -2919,6 +3120,31 @@ export struct ConnectionPage {
         const originalSnapshot = original === undefined ? undefined : this.cloneSavedConnections([original])[0]
         const usedSavedPassword: boolean = request.draft.passwordMode === 'keep' && password.length > 0 &&
           originalSnapshot !== undefined && originalSnapshot.password === password
+        // A bare ID may resolve the same device on another address. Never
+        // override an explicit edit, a local match, or OS unlock settings.
+        if (!requested && !request.savedId && !password && request.draft.passwordMode === 'keep' &&
+          !request.draft.osPassword && !request.draft.autoUnlock && !request.draft.privacyMode &&
+          !request.draft.lockAfterDisconnect && !request.draft.clearOsPassword) {
+          const source = SavedConnectionEditing.routeCandidate(this.savedConnections, peerId, request.serverScope,
+            RustDeskNapi.getOption('custom-rendezvous-server'), RustDeskNapi.getOption('key'))
+          if (source && source.password) {
+            const revision = this.savedConnectionsVersion
+            const configVersion = this.serverConfigVersion
+            const alias = await CredentialStore.pinnedRouteAlias(source.id)
+            if (alias) {
+              request.freshSource = { id: source.id, scope: source.serverScope, revision: revision,
+                configVersion: configVersion, canSave: true }
+              request.routeAlias = alias
+              freshLogin = true
+            }
+            if (!this.savePageActive || !this.homeTabActive || !this.preparingAccount ||
+              this.normalizeRemoteId(this.remoteId) !== peerId || this.passwordEditMode !== 'keep' || this.password.trim() ||
+              revision !== this.savedConnectionsVersion || configVersion !== this.serverConfigVersion ||
+              !this.savedConnectionsCurrent() || this.currentConnectionScope() !== request.serverScope) {
+              throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
+            }
+          }
+        }
         const beforeDial = (): boolean => {
           if (!this.savePageActive || !this.homeTabActive || !this.preparingAccount || pcPane !== this.pcPane ||
             (freshLogin && (this.savingConnection || !this.freshSourceCurrent(request)))) return false
@@ -2935,12 +3161,25 @@ export struct ConnectionPage {
           this.preparingAccount = false
           return
         }
-        const remember = (verified: string): Promise<void> =>
-          this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified)
+        const remember = async (verified: string, proof: string = '', savedOnly: boolean = false): Promise<void> => {
+          if (savedOnly) {
+            if (proof && usedSavedPassword && originalSnapshot && originalSnapshot.password === verified &&
+              originalSnapshot.linkedDeviceId === undefined && SavedConnectionEditing.validDeviceId(peerId) &&
+              SavedConnectionEditing.sameNetwork(originalSnapshot.serverScope, this.currentConnectionScope()) &&
+              !this.savingConnection && this.savedConnectionsCurrent() && this.savedConnections.some((row: SavedConnectionInfo) =>
+                row.id === originalSnapshot.id && row.remoteId === originalSnapshot.remoteId &&
+                row.serverScope === originalSnapshot.serverScope && row.password === verified)) {
+              await CredentialStore.pinRoute(originalSnapshot.id, verified, proof)
+            }
+            return
+          }
+          await this.rememberVerifiedConnectionPassword(request, originalSnapshot, verified, proof)
+        }
         status = await ConnectionService.connect(linked ?? peerId, password, request.draft.performancePreset, fileOnly,
-          security, osPassword, request.lanDiscovery === true, undefined, freshLogin ? 'fresh' : linked !== undefined ? 'linked' : 'normal',
+          security, osPassword, request.lanDiscovery === true, undefined,
+          freshLogin ? (requested ? 'fresh' : 'route') : linked !== undefined ? 'linked' : 'normal',
           request.freshSource?.canSave === false ? undefined : remember,
-          usedSavedPassword, relay, watch, pcPane || freshLogin ? beforeDial : undefined)
+          usedSavedPassword, relay, watch, pcPane || freshLogin ? beforeDial : undefined, request.routeAlias ?? '')
       } catch (_error) {
         this.preparingAccount = false
         this.connectionStatusText = _error instanceof ApiFailure ? _error.message :
@@ -3147,8 +3386,8 @@ export struct ConnectionPage {
     return left < right ? -1 : left > right ? 1 : 0
   }
 
-  savedConnectionOnlineRank(remoteId: string): number {
-    if (!this.peerOnlineQueryEnabled) return 2
+  savedConnectionOnlineRank(remoteId: string, scope?: string): number {
+    if (!this.peerOnlineQueryEnabled || scope !== this.peerStateScope) return 2
     const state: number = this.peerOnlineStates[remoteId] ?? PEER_STATE_CHECKING
     return state === PEER_STATE_ONLINE ? 0 : state === PEER_STATE_OFFLINE ? 1 : 2
   }
@@ -3156,8 +3395,8 @@ export struct ConnectionPage {
   compareSavedConnections(left: SavedConnectionInfo, right: SavedConnectionInfo): number {
     let order: number = 0
     if (this.savedConnectionSort === 'online') {
-      const rank: number = this.savedConnectionOnlineRank(left.remoteId) -
-        this.savedConnectionOnlineRank(right.remoteId)
+      const rank: number = this.savedConnectionOnlineRank(left.remoteId, left.serverScope) -
+        this.savedConnectionOnlineRank(right.remoteId, right.serverScope)
       if (rank !== 0) order = rank
     }
     if (order === 0 && (this.savedConnectionSort === 'name' || this.savedConnectionSort === 'online')) {
@@ -3183,6 +3422,19 @@ export struct ConnectionPage {
     // Sort only a display copy; keep groups, credentials and backup order intact.
     return result.sort((left: SavedConnectionInfo, right: SavedConnectionInfo) =>
       this.compareSavedConnections(left, right))
+  }
+
+  savedCardCount(): number {
+    return this.savedConnections.filter((item: SavedConnectionInfo) => this.routes.visible(item.id)).length
+  }
+
+  pcSavedRows(): SavedConnectionInfo[] {
+    return this.savedConnections.filter((it: SavedConnectionInfo) => this.routes.visible(it.id) &&
+      this.matchesSavedConnectionSearch(it))
+  }
+
+  groupSavedRows(groupId: string): SavedConnectionInfo[] {
+    return this.connectionsForGroup(groupId).filter((item: SavedConnectionInfo) => this.routes.visible(item.id))
   }
 
   matchesSavedConnectionSearch(item: SavedConnectionInfo): boolean {
@@ -3528,7 +3780,7 @@ export struct ConnectionPage {
   }
 
   private async rememberVerifiedConnectionPassword(request: SavedConnectionRequest, original: SavedConnectionInfo | undefined,
-    password: string): Promise<void> {
+    password: string, proof: string = ''): Promise<void> {
     try {
       if (request.serverScope !== this.currentConnectionScope() || this.savingConnection ||
         (request.savedId.length > 0 && original === undefined)) throw new ConnectionSaveConflict('连接或服务器已改变，请重试')
@@ -3549,8 +3801,12 @@ export struct ConnectionPage {
         const draft = original === undefined ? request.draft : this.requestForSavedConnection(original).draft
         draft.password = password
         draft.passwordMode = 'replace'
-        await this.saveConnectionDraft(draft, original?.id ?? '', original === undefined ? 'new' : 'update',
+        const savedId = await this.saveConnectionDraft(draft, original?.id ?? '', original === undefined ? 'new' : 'update',
           original, request.serverScope, -1, request.freshSource?.id)
+        if (proof && savedId && draft.linkedDeviceId === undefined && SavedConnectionEditing.validDeviceId(draft.remoteId) &&
+          SavedConnectionEditing.sameNetwork(request.serverScope, this.currentConnectionScope())) {
+          await CredentialStore.pinRoute(savedId, password, proof)
+        }
         if (request.freshSource) RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_saved')
       } finally { this.savingConnection = false }
     } catch (_error) {
@@ -4475,7 +4731,9 @@ export struct ConnectionPage {
       .replace(/^[a-z]+:\/\//i, '').split(/[/?#]/)[0].replace(/^.*@/, '') || translate('公共网络', this.uiLanguage)
   }
 
-  private offerCurrentServerConnection(item: SavedConnectionInfo, fileOnly: boolean, bindLegacy?: () => void): void {
+  private offerCurrentServerConnection(item: SavedConnectionInfo, fileOnly: boolean, bindLegacy?: () => void,
+    tryVerified: boolean = true): void {
+    const lookup = ++this.routeLookup
     const scope = this.currentConnectionScope()
     const draft = SavedConnectionEditing.empty()
     draft.remoteId = item.remoteId
@@ -4488,7 +4746,6 @@ export struct ConnectionPage {
       freshSource: { id: item.id, scope: item.serverScope, revision: this.savedConnectionsVersion,
         configVersion: this.serverConfigVersion, canSave: canSave }
     }
-    RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_prompt')
     let handled = false
     const cancel = (): void => { handled = true }
     const dial = (): void => {
@@ -4503,6 +4760,22 @@ export struct ConnectionPage {
       RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_connect')
       this.onConnect(fileOnly, request)
     }
+    if (tryVerified && !bindLegacy && canSave && item.password && CredentialStore.pinnedRouteAlias &&
+      SavedConnectionEditing.routeCandidate(this.savedConnections, item.remoteId, scope,
+        RustDeskNapi.getOption('custom-rendezvous-server'), RustDeskNapi.getOption('key'))?.id === item.id) {
+      CredentialStore.pinnedRouteAlias(item.id).then((alias: string) => {
+        if (lookup !== this.routeLookup || !this.savePageActive || !this.homeTabActive || this.isConnecting ||
+          this.preparingAccount || this.savingConnection || !this.freshSourceCurrent(request)) return
+        if (!alias) {
+          this.offerCurrentServerConnection(item, fileOnly, undefined, false)
+          return
+        }
+        request.routeAlias = alias
+        dial()
+      })
+      return
+    }
+    RustDeskNapi.appendDiagnosticLog('saved-connection', 'scope_check=fresh_prompt')
     const target = draft.remoteId + ' → ' + this.connectionServerLabel() + '\n'
     const saveHint = translate(canSave ? '验证成功后，若勾选保存密码，将沿用备注和分组另存一条连接，原记录不变。' :
       '已有同 ID 的连接，本次不会修改任何记录。', this.uiLanguage)
@@ -4736,7 +5009,7 @@ export struct ConnectionPage {
 
   async saveConnectionDraft(draft: SavedConnectionDraft, originalId: string = '', action: string = 'new',
     expected: SavedConnectionInfo | undefined = undefined, scope: string = this.currentConnectionScope(),
-    expectedEditorGeneration: number = -1, verifiedSourceId: string = ''): Promise<void> {
+    expectedEditorGeneration: number = -1, verifiedSourceId: string = ''): Promise<string> {
     if (!this.savedConnectionsCurrent()) throw new ConnectionSaveConflict('连接列表尚未就绪，请刷新后重试')
     const peerId = SavedConnectionEditing.endpoint(draft.remoteId)
     if (draft.linkedDeviceId !== undefined && (!SavedConnectionEditing.addressEntry(peerId) ||
@@ -4845,6 +5118,7 @@ export struct ConnectionPage {
     this.nextPeerOnlineRefreshAt = 0
     try { this.refreshSavedConnectionOnlineStates(true) } catch (_refreshError) {}
     try { RustDeskNapi.appendDiagnosticLog('saved-connection', `save_verified new=${!keepOriginal} identity_changed=${identityChanged}`) } catch (_logError) {}
+    return targetId
   }
 
   async deleteSavedConnection(id: string): Promise<void> {

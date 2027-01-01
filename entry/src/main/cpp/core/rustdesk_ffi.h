@@ -81,6 +81,10 @@ int rust_send_mapped_ime_edit(uint32_t edit_id, uint32_t backspaces, const char*
 int rust_send_2fa(const char* code, const char* client_hwid, int trust_requested);
 int rust_submit_peer_password(const char* password);
 int rust_peer_password_accepted();
+int rust_verified_route_proof(uint8_t* output, size_t length);
+int rust_connect_saved_route(const char* peer, const char* rendezvous, const char* relay,
+    const char* server_key, const char* hwid, const char* client_id, int force_relay,
+    int file_only, int transport, int observer, const char* alias);
 int rust_get_2fa_trust_mode();
 int rust_take_trusted_device_notice();
 // Positive receipt for nonempty text; age is -1 while queued, -2 when invalid.

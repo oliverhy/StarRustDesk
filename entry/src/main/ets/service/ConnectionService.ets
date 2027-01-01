@@ -104,6 +104,8 @@ export class ConnectionService {
   private static relayFailureRetryCount: number = 0
   private static loginTimeoutRetryUsed: boolean = false
   private static verifiedIdOnly: boolean = false
+  private static routeAlias: string = ''
+  private static learnSavedRoute: boolean = false
   private static insecureRetryUsed: boolean = false
   private static addressBookCredential?: AddressBookCredential
   private static retryAddressBook?: ApiBook
@@ -128,7 +130,7 @@ export class ConnectionService {
   private static latencyKey: string = ''
   private static sessionSettings: string = ''
   private static sessionAccountRevision: number = 0
-  private static verifiedPasswordHandler?: (password: string) => Promise<void>
+  private static verifiedPasswordHandler?: (password: string, proof?: string, savedOnly?: boolean) => Promise<void>
   private static submittedPeerPassword: string = ''
   private static saveSubmittedPeerPassword: boolean = false
   private static rememberPasswordChoice: boolean = false
@@ -173,6 +175,13 @@ export class ConnectionService {
     ConnectionService.saveSubmittedPeerPassword = false
   }
 
+  private static routeProof(): string {
+    try {
+      const proof = RustDeskNapi.verifiedRouteProof()
+      return /^[0-9a-f]{64}$/.test(proof) ? proof : ''
+    } catch (_e) { return '' }
+  }
+
   private static finishPeerPassword(): void {
     const password = ConnectionService.submittedPeerPassword
     const handler = ConnectionService.saveSubmittedPeerPassword ? ConnectionService.verifiedPasswordHandler : undefined
@@ -184,11 +193,12 @@ export class ConnectionService {
       ConnectionService.sessionSettings !== ConnectionService.authNetworkSnapshot() ||
       ConnectionService.sessionAccountRevision !== AccountSession.getApi().sessionRevision()) return
     ConnectionService.retryPassword = password
+    ConnectionService.routeAlias = ''
     ConnectionService.addressBookCredential = undefined
     ConnectionService.retryAddressBook = undefined
     ConnectionService.retryPersonal = false
     if (handler) {
-      handler(password).then(() => RustDeskNapi.appendDiagnosticLog('connection-auth', 'verified_password_saved=true'))
+      handler(password, ConnectionService.routeProof()).then(() => RustDeskNapi.appendDiagnosticLog('connection-auth', 'verified_password_saved=true'))
         .catch(() => RustDeskNapi.appendDiagnosticLog('connection-auth', 'verified_password_saved=false'))
     }
   }
@@ -200,6 +210,13 @@ export class ConnectionService {
     }
     if (status === ConnectionStatus.CONNECTED) {
       if (ConnectionService.usedInteractivePassword) ConnectionService.finishPeerPassword()
+      else if (ConnectionService.learnSavedRoute && ConnectionService.verifiedPasswordHandler &&
+        ConnectionService.retryPassword && ConnectionService.sessionSettings === ConnectionService.authNetworkSnapshot() &&
+        ConnectionService.sessionAccountRevision === AccountSession.getApi().sessionRevision()) {
+        const proof = ConnectionService.routeProof()
+        if (proof) ConnectionService.verifiedPasswordHandler(ConnectionService.retryPassword, proof, true).catch(() => {})
+      }
+      ConnectionService.learnSavedRoute = false
       // A later reconnect performs a scoped lookup, not a replay of this password.
       ConnectionService.addressBookCredential = undefined
       ConnectionService.sessionAuthenticated = true
@@ -217,6 +234,8 @@ export class ConnectionService {
     } else if (status === ConnectionStatus.WAITING_2FA) {
       ConnectionService.cancelRecovery('authentication_required')
     } else if (status === ConnectionStatus.WAITING_PASSWORD || status === ConnectionStatus.WAITING_PEER_APPROVAL) {
+      ConnectionService.routeAlias = ''
+      ConnectionService.learnSavedRoute = false
       ConnectionService.retryPassword = ''
       if (ConnectionService.addressBookCredential) {
         AccountSession.getApi().invalidateBookCredentials()
@@ -427,14 +446,17 @@ export class ConnectionService {
   static async connect(remoteId: string, password: string, performancePreset: string = 'smooth', fileOnly: boolean = false,
     security: RemoteSecurityOptions = { lockAfterDisconnect: false, privacyMode: false, autoUnlock: false },
     osPassword: string = '', discoveryRequiresConsent: boolean = false,
-    addressBook?: ApiBook, deviceLogin: 'normal' | 'linked' | 'fresh' = 'normal',
-    onRememberVerifiedPassword?: (password: string) => Promise<void>,
+    addressBook?: ApiBook, deviceLogin: 'normal' | 'linked' | 'fresh' | 'route' = 'normal',
+    onRememberVerifiedPassword?: (password: string, proof?: string, savedOnly?: boolean) => Promise<void>,
     usedSavedPassword: boolean = false, pcForceRelay: boolean = false, pcWatch: boolean = false,
-    beforeDial?: () => boolean): Promise<ConnectionStatus> {
+    beforeDial?: () => boolean, routeAlias: string = ''): Promise<ConnectionStatus> {
     // An ID selected from another server is only a hint, not an identity.
-    // Keep the current server's account gate, but never borrow a peer secret.
+    // Keep the current server's account gate. Only a local Asset reference
+    // may accompany a fresh dial; native code authenticates each new stream.
     const verifiedIdOnly = deviceLogin !== 'normal'
-    if (deviceLogin === 'fresh' && (password || osPassword || addressBook || usedSavedPassword ||
+    if (routeAlias && ((deviceLogin !== 'fresh' && deviceLogin !== 'route') || !RustDeskNapi.getOption('custom-rendezvous-server').trim() ||
+      !RustDeskNapi.getOption('key').trim() || discoveryRequiresConsent)) throw new Error('Unexpected route reference')
+    if ((deviceLogin === 'fresh' || deviceLogin === 'route') && (password || osPassword || addressBook || usedSavedPassword ||
       security.autoUnlock || security.lockAfterDisconnect || security.privacyMode)) {
       throw new Error('Unexpected device credentials')
     }
@@ -481,6 +503,8 @@ export class ConnectionService {
       const lookedUp = addressBook ? await account.addressBookCredential(addressBook, peerId) : await account.personalCredential(peerId)
       if (!password) credential = lookedUp
     }
+    // A typed ID preserves the current account's personal-book priority.
+    if (credential) routeAlias = ''
     if (generation !== ConnectionService.preparationGeneration || settings !== ConnectionService.authNetworkSnapshot()) {
       RustDeskNapi.appendDiagnosticLog('connection-auth', `gate_cancelled generation=${generation} cancelled=${generation !== ConnectionService.preparationGeneration} network_changed=${settings !== ConnectionService.authNetworkSnapshot()} elapsed_ms=${Date.now() - started}`)
       throw new Error('连接已取消或服务器配置已改变，请重试')
@@ -499,6 +523,9 @@ export class ConnectionService {
     let rendezvousServer: string = RustDeskNapi.getOption('custom-rendezvous-server').trim()
     let relayServer: string = RustDeskNapi.getOption('relay-server').trim()
     ConnectionService.verifiedIdOnly = verifiedIdOnly || !!addressBook || !!credential
+    ConnectionService.routeAlias = routeAlias
+    ConnectionService.learnSavedRoute = usedSavedPassword && !!password && !!rendezvousServer && !direct &&
+      !ConnectionService.verifiedIdOnly && !!RustDeskNapi.getOption('key').trim()
     ConnectionService.retryPeer = peerId
     ConnectionService.retryPassword = password
     ConnectionService.addressBookCredential = credential
@@ -543,7 +570,7 @@ export class ConnectionService {
     RustDeskNapi.pcObserver = pcWatch
     if (rendezvousServer.length > 0 || pcForceRelay) {
       result = RustDeskNapi.connectWithServer(peerId, password, rendezvousServer, relayServer, pcForceRelay, false, fileOnly,
-        security, ConnectionService.retryOsPassword, 0, ConnectionService.gameTransportAttemptPolicy, credential)
+        security, ConnectionService.retryOsPassword, 0, ConnectionService.gameTransportAttemptPolicy, credential, routeAlias)
     } else {
       result = RustDeskNapi.connect(peerId, password, false, fileOnly, security, ConnectionService.retryOsPassword,
         0, ConnectionService.gameTransportAttemptPolicy, credential)
@@ -593,6 +620,8 @@ export class ConnectionService {
     ConnectionService.retryPeer = ''
     ConnectionService.retryPassword = ''
     ConnectionService.verifiedPasswordHandler = undefined
+    ConnectionService.routeAlias = ''
+    ConnectionService.learnSavedRoute = false
     ConnectionService.rememberPasswordChoice = false
     ConnectionService.clearSubmittedPeerPassword()
     ConnectionService.usedInteractivePassword = false
@@ -723,7 +752,7 @@ export class ConnectionService {
     const result: number = RustDeskNapi.connectWithServer(ConnectionService.retryPeer,
       ConnectionService.retryPassword, ConnectionService.retryRendezvous, ConnectionService.retryRelay, forceRelay,
       false, ConnectionService.fileOnly, ConnectionService.retrySecurity, ConnectionService.retryOsPassword,
-      0, ConnectionService.gameTransportAttemptPolicy, credential)
+      0, ConnectionService.gameTransportAttemptPolicy, credential, ConnectionService.routeAlias)
     ConnectionService.resetTransientInputState()
     const status: ConnectionStatus = result === 0 ? ConnectionStatus.CONNECTING : ConnectionStatus.FAILED
     RemoteSessionBackgroundTask.syncForConnectionStatus(status)
@@ -1309,7 +1338,7 @@ export class ConnectionService {
       if (route !== 1 && route !== 2) return
       ConnectionService.latencySequence = sequence
       ConnectionService.latencyGeneration = generation
-      PeerLatency.record(ConnectionService.latencyKey, route, ms)
+      PeerLatency.record(ConnectionService.latencyKey, route, ms, ConnectionService.retryPeer)
     } catch (_e) {
       // A missing optional measurement must never interrupt frame polling.
     }

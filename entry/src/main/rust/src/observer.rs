@@ -75,5 +75,5 @@ pub extern "C" fn rust_connect_observer(
         Some(book)
     };
     connect_impl(peer_id, password, rendezvous, relay, key, hwid, client, force_relay,
-        insecure, 0, 0, 0, std::ptr::null(), transport, credential, true)
+        insecure, 0, 0, 0, std::ptr::null(), transport, credential, true, None)
 }

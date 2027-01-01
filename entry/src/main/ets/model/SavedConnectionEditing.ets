@@ -101,8 +101,25 @@ export class SavedConnectionEditing {
       value : 'network-invalid'
   }
 
+  static boundNetwork(scope: string | undefined): boolean {
+    return typeof scope === 'string' && /^network-v2-[0-9a-f]{64}$/.test(scope)
+  }
+
   static sameNetwork(scope: string | undefined, current: string): boolean {
-    return scope === current && /^network-v2-[0-9a-f]{64}$/.test(current)
+    return scope === current && SavedConnectionEditing.boundNetwork(current)
+  }
+
+  // An unambiguous, bound ID is only a lookup hint. Never try multiple
+  // passwords, address aliases or records that predate network isolation.
+  static routeCandidate<T extends SavedPeerIdentity>(rows: T[], peer: string, current: string,
+    server: string, key: string): T | undefined {
+    if (!server.trim() || !key.trim() || !SavedConnectionEditing.validDeviceId(peer) ||
+      !SavedConnectionEditing.boundNetwork(current)) return undefined
+    const matches = rows.filter((row: T) => SavedConnectionEditing.sameEndpoint(row.remoteId, peer))
+    if (matches.length !== 1) return undefined
+    const source = matches[0]
+    return source.remoteId === peer && source.linkedDeviceId === undefined &&
+      SavedConnectionEditing.boundNetwork(source.serverScope) && source.serverScope !== current ? source : undefined
   }
 
   // Legacy rows participate in disambiguation, never in automatic authentication.

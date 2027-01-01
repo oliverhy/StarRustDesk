@@ -37,6 +37,9 @@ pub(super) struct PeerPasswordGate {
     pending_password: Option<String>,
     phase: Phase,
     accepted_submission: bool,
+    route_source: Option<String>,
+    route_identity: Option<super::route_password::Identity>,
+    initial_password: bool,
 }
 
 impl PeerPasswordGate {
@@ -47,7 +50,39 @@ impl PeerPasswordGate {
             pending_password: None,
             phase: Phase::Initial,
             accepted_submission: false,
+            route_source: None,
+            route_identity: None,
+            initial_password: false,
         }
+    }
+
+    pub(super) fn set_route_source(&mut self, scope: u64, alias: String) -> bool {
+        if scope != self.scope || self.phase != Phase::Initial || self.hash.is_some() { return false; }
+        self.route_source = Some(alias);
+        true
+    }
+
+    pub(super) fn route_source(&self, scope: u64) -> Option<&str> {
+        if self.scope != scope { return None; }
+        self.route_source.as_deref()
+    }
+
+    pub(super) fn set_identity(&mut self, scope: u64, identity: Option<super::route_password::Identity>) {
+        if self.scope == scope && self.phase == Phase::Initial && self.hash.is_none() {
+            self.route_identity = identity;
+        }
+    }
+
+    pub(super) fn accepted_identity(&self, scope: u64) -> Option<super::route_password::Identity> {
+        if self.scope == scope && self.phase == Phase::Done && self.route_source.is_none() &&
+            (self.initial_password || self.accepted_submission) {
+            self.route_identity
+        } else { None }
+    }
+
+    pub(super) fn route_identity(&self, scope: u64) -> Option<super::route_password::Identity> {
+        self.route_source(scope)?;
+        self.route_identity
     }
 
     pub(super) fn record(&mut self, scope: u64, hash: &Hash) -> bool {
@@ -69,6 +104,8 @@ impl PeerPasswordGate {
         if !self.can_write(scope) {
             return false;
         }
+        self.initial_password = self.phase == Phase::Initial && !empty;
+        if empty { self.route_source = None; }
         self.phase = match self.phase {
             Phase::Initial if empty => Phase::Editing,
             Phase::Initial => Phase::AwaitingResponse,
@@ -82,6 +119,8 @@ impl PeerPasswordGate {
             return false;
         }
         self.pending_password = None;
+        self.initial_password = false;
+        self.route_source = None;
         self.phase = if prompt == Prompt::AwaitApproval {
             Phase::ApprovalOnly
         } else {
@@ -140,6 +179,9 @@ impl PeerPasswordGate {
             self.hash = None;
             self.pending_password = None;
             self.accepted_submission = false;
+            self.initial_password = false;
+            self.route_identity = None;
+            self.route_source = None;
         }
     }
 }
@@ -147,6 +189,51 @@ impl PeerPasswordGate {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_route_binding_needs_a_written_password_and_final_acceptance_in_one_session() {
+        let mut gate = PeerPasswordGate::new(1);
+        gate.set_identity(1, Some([1; 32]));
+        assert!(gate.record(1, &Hash::new()));
+        assert!(!gate.written(1, false));
+        gate.close_prompt(1);
+        assert!(gate.accepted_identity(1).is_none());
+        gate.accept(1);
+        assert_eq!(gate.accepted_identity(1), Some([1; 32]));
+        assert!(gate.accepted_identity(2).is_none());
+        gate.finish(1);
+        assert!(gate.accepted_identity(1).is_none());
+        for rejected in [None, Some(Prompt::Wrong), Some(Prompt::AwaitApproval)] {
+            let mut gate = PeerPasswordGate::new(2);
+            gate.set_identity(2, Some([1; 32]));
+            gate.record(2, &Hash::new());
+            gate.written(2, rejected.is_none());
+            if let Some(prompt) = rejected { assert!(gate.prompt(2, prompt)); }
+            gate.accept(2);
+            assert!(gate.accepted_identity(2).is_none());
+        }
+    }
+
+    #[test]
+    fn a_verified_route_cannot_enroll_another_route_without_an_explicit_new_password() {
+        for matched in [true, false] {
+            let mut gate = PeerPasswordGate::new(9);
+            assert!(gate.set_route_source(9, "source".into()));
+            gate.set_identity(9, Some([1; 32]));
+            assert!(gate.route_identity(8).is_none());
+            assert!(gate.record(9, &Hash::new()));
+            assert_eq!(gate.written(9, !matched), !matched);
+            if !matched {
+                assert!(gate.route_source(9).is_none());
+                gate.take(9).unwrap();
+                assert!(gate.stage(9, "example".into()));
+                assert!(!gate.written(9, false));
+            }
+            gate.accept(9);
+            assert_eq!(gate.accepted_identity(9).is_some(), !matched);
+            assert_eq!(gate.route_source(9).is_some(), matched);
+        }
+    }
 
     #[test]
     fn only_empty_initial_write_prompts_and_remote_approval_saves_nothing() {

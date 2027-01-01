@@ -138,10 +138,54 @@ export class CredentialStore {
     return (await CredentialStore.readPhysicalRecord(id)).value
   }
 
+  private static routeBinding(target: string): Uint8Array {
+    return CredentialStore.encode('starrustdesk.route.v1.' + target)
+  }
+
+  // Keep the verification record local to this exact Asset (including staged
+  // restore aliases). It never enters the saved-device list, backup or logs.
+  static async pinRoute(id: string, password: string, proof: string): Promise<void> {
+    if (!CredentialStore.validConnectionId(id) || !password || !/^[a-f0-9]{64}$/.test(proof)) return
+    try {
+      const epoch = CredentialStore.stableMutationVersion()
+      const target = CredentialStore.currentPhysicalId(id)
+      if (epoch < 0 || target.includes('\u0000') || CredentialStore.encode(target).length > 230 ||
+        await CredentialStore.readPhysicalStrict(target) !== password ||
+        !CredentialStore.mutationVersionMatches(epoch) || target !== CredentialStore.currentPhysicalId(id)) return
+      const attrs = CredentialStore.attributes(target, proof)
+      attrs.set(asset.Tag.ALIAS, CredentialStore.routeBinding(target))
+      attrs.set(asset.Tag.CONFLICT_RESOLUTION, asset.ConflictResolution.OVERWRITE)
+      await asset.add(attrs)
+    } catch (_e) {
+      // Optional acceleration: a locked store must not fail a normal login.
+    }
+  }
+
+  // A local hit only permits trying the authenticated route. The native
+  // layer must still match the server, peer, ID and credential on each dial.
+  static async pinnedRouteAlias(id: string): Promise<string> {
+    if (!CredentialStore.validConnectionId(id)) return ''
+    try {
+      const epoch = CredentialStore.stableMutationVersion()
+      const target = CredentialStore.currentPhysicalId(id)
+      if (epoch < 0 || target.includes('\u0000') || CredentialStore.encode(target).length > 230) return ''
+      const query: asset.AssetMap = new Map()
+      query.set(asset.Tag.ALIAS, CredentialStore.routeBinding(target))
+      query.set(asset.Tag.RETURN_TYPE, asset.ReturnType.ATTRIBUTES)
+      const records = await asset.query(query)
+      if (records.length === 1 && CredentialStore.mutationVersionMatches(epoch) &&
+        target === CredentialStore.currentPhysicalId(id)) return target
+    } catch (_e) {}
+    return ''
+  }
+
   private static async removePhysical(id: string): Promise<void> {
     let query: asset.AssetMap = new Map()
     query.set(asset.Tag.ALIAS, CredentialStore.alias(id))
     await asset.remove(query)
+    const binding: asset.AssetMap = new Map()
+    binding.set(asset.Tag.ALIAS, CredentialStore.routeBinding(id))
+    try { await asset.remove(binding) } catch (_e) {}
   }
 
   static async stageRestorePassword(password: string, forbidden: string[] = []): Promise<string> {

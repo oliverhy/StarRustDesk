@@ -17,6 +17,7 @@ mod session_recovery;
 mod multi_display_routing;
 mod display_controls;
 mod peer_password;
+mod route_password;
 mod peer_kx;
 mod observer;
 mod trusted_device;
@@ -245,12 +246,58 @@ fn handle_peer_password_prompt(session_id: u64, error: &str) -> bool {
     true
 }
 
+#[derive(Default)]
+struct VerifiedPeer {
+    trust: Option<trusted_device::Scope>,
+    route: Option<route_password::Identity>,
+}
+
+// Called only after the selected transport verified the peer's SignedId and
+// enabled its cipher. The long-lived signing key is NOT the ephemeral KX key.
+fn verified_peer(config: &ConnectionConfig, signed: &[u8], encrypted: bool) -> VerifiedPeer {
+    if !encrypted { return VerifiedPeer::default(); }
+    let Some(key) = get_rs_pk(if config.key.is_empty() { RS_PUB_KEY } else { &config.key })
+        else { return VerifiedPeer::default(); };
+    let Ok((id, peer_key)) = decode_id_pk(signed, &key) else { return VerifiedPeer::default(); };
+    if id != config.peer { return VerifiedPeer::default(); }
+    VerifiedPeer {
+        trust: Some(trusted_device::scope(&config.peer, &config.rendezvous_addr, &config.key, &peer_key)),
+        route: (!config.public_server && !config.key.is_empty() && !config.rendezvous_addr.is_empty())
+            .then(|| route_password::identity(&id, &key.0, &peer_key)),
+    }
+}
+
+#[cfg(test)]
 fn verified_trust_scope(config: &ConnectionConfig, signed: &[u8], encrypted: bool) -> Option<trusted_device::Scope> {
-    if !encrypted { return None; }
-    let key = get_rs_pk(if config.key.is_empty() { RS_PUB_KEY } else { &config.key })?;
-    let (id, peer_key) = decode_id_pk(signed, &key).ok()?;
-    if id != config.peer { return None; }
-    Some(trusted_device::scope(&config.peer, &config.rendezvous_addr, &config.key, &peer_key))
+    verified_peer(config, signed, encrypted).trust
+}
+
+#[no_mangle]
+pub extern "C" fn rust_verified_route_proof(output: *mut u8, length: usize) -> i32 {
+    if output.is_null() || length != 64 { return 0; }
+    let Ok(_session) = TRUSTED_SESSION.lock() else { return 0; };
+    if !CONNECTION_ACTIVE.load(Ordering::SeqCst) || INSECURE_SESSION_REASON.load(Ordering::SeqCst) != INSECURE_NONE {
+        return 0;
+    }
+    let sid = SESSION_ID.load(Ordering::SeqCst);
+    let Some(identity) = PEER_PASSWORD_GATE.lock().ok().and_then(|gate| gate.accepted_identity(sid))
+        else { return 0; };
+    let Ok(guard) = CURRENT_CONNECTION_CONFIG.lock() else { return 0; };
+    let Some(config) = guard.as_ref().filter(|c| !c.password.is_empty()) else { return 0; };
+    let mut proof = route_password::proof(&identity, config.password.as_bytes());
+    unsafe { std::ptr::copy_nonoverlapping(proof.as_ptr(), output, proof.len()); }
+    proof.fill(0);
+    1
+}
+
+async fn verified_route_password(sid: u64, identity: Option<route_password::Identity>) -> Option<Vec<u8>> {
+    let identity = identity?;
+    if INSECURE_SESSION_REASON.load(Ordering::SeqCst) != INSECURE_NONE { return None; }
+    let alias = PEER_PASSWORD_GATE.lock().ok()?.route_source(sid)?.to_owned();
+    let password = route_password::load(alias.clone(), identity).await?;
+    if SESSION_ID.load(Ordering::SeqCst) != sid ||
+        PEER_PASSWORD_GATE.lock().ok()?.route_source(sid) != Some(&alias) { return None; }
+    Some(password)
 }
 
 async fn prepare_trusted_session(session_id: u64, scope: Option<trusted_device::Scope>) -> SharedTrustedSession {
@@ -738,7 +785,21 @@ pub extern "C" fn rust_connect(
 ) -> i32 {
     connect_impl(peer_id, password, rendezvous_server, relay_server, server_key, client_hwid,
         client_id, force_relay, allow_insecure_fallback, file_only, lock_after_disconnect,
-        privacy_mode, os_password, transport_policy, None, false)
+        privacy_mode, os_password, transport_policy, None, false, None)
+}
+
+// A route login accepts only a local asset alias, never the original password,
+// OS unlock options, address book credentials or an insecure downgrade.
+#[no_mangle]
+pub extern "C" fn rust_connect_saved_route(
+    peer_id: *const c_char, rendezvous: *const c_char, relay: *const c_char,
+    key: *const c_char, hwid: *const c_char, client: *const c_char, force_relay: i32,
+    file_only: i32, transport: i32, observer: i32, alias: *const c_char,
+) -> i32 {
+    let Some(alias) = cstr_to_string(alias).filter(|id| route_password::valid_alias(id)) else { return -37; };
+    if observer != 0 && (!cfg!(feature = "pc-home") || file_only != 0) { return -37; }
+    connect_impl(peer_id, std::ptr::null(), rendezvous, relay, key, hwid, client, force_relay,
+        INSECURE_NONE, file_only, 0, 0, std::ptr::null(), transport, None, observer != 0, Some(alias))
 }
 
 struct BookCredential {
@@ -781,7 +842,7 @@ pub extern "C" fn rust_connect_with_address_book(
         return -37;
     };
     connect_impl(peer_id, std::ptr::null(), rendezvous_server, relay_server, server_key, client_hwid,
-        client_id, force_relay, INSECURE_NONE, 0, 0, 0, std::ptr::null(), transport_policy, Some(credential), false)
+        client_id, force_relay, INSECURE_NONE, 0, 0, 0, std::ptr::null(), transport_policy, Some(credential), false, None)
 }
 
 fn connect_impl(
@@ -791,6 +852,7 @@ fn connect_impl(
     lock_after_disconnect: i32, privacy_mode: i32, os_password: *const c_char, transport_policy: i32,
     book_credential: Option<BookCredential>,
     view_only: bool,
+    route_alias: Option<String>,
 ) -> i32 {
     if peer_id.is_null() {
         return -1;
@@ -809,13 +871,18 @@ fn connect_impl(
             return -23;
         }
     };
-    if book_credential.is_some() && direct_addr.is_some() {
+    if (book_credential.is_some() || route_alias.is_some()) && direct_addr.is_some() {
         emit_event("address-book-auth phase=identity outcome=direct_endpoint_blocked");
         return -37;
     }
     emit_event("rust_connect entered");
     peer_preflight::rust_peer_preflight_cancel(0);
     let session_id = advance_session_with_mode(view_only);
+    if let Some(alias) = route_alias {
+        if !PEER_PASSWORD_GATE.lock().is_ok_and(|mut gate| gate.set_route_source(session_id, alias)) {
+            return -19;
+        }
+    }
     PROTOCOL_SESSION_ID.store(new_protocol_session_id(), Ordering::SeqCst);
     CONNECTION_ACTIVE.store(false, Ordering::SeqCst);
     CONNECTION_ROUTE.store(0, Ordering::SeqCst);
@@ -1504,13 +1571,14 @@ impl DesktopIdConnection {
         }
         PEER_E2EE.store(peer_encrypted, Ordering::SeqCst);
         emit_event(&format!("remote security: e2ee={peer_encrypted}"));
-        let trust_scope = CURRENT_CONNECTION_CONFIG.lock().ok().and_then(|guard|
-            guard.as_ref().and_then(|config| verified_trust_scope(config, &signed_id_pk, peer_encrypted)));
-        if self.book_credential.is_some() && trust_scope.is_none() {
+        let verified = CURRENT_CONNECTION_CONFIG.lock().ok().and_then(|guard|
+            guard.as_ref().map(|config| verified_peer(config, &signed_id_pk, peer_encrypted))).unwrap_or_default();
+        if self.book_credential.is_some() && verified.trust.is_none() {
             emit_event("address-book-auth phase=identity outcome=unverified");
             return -37;
         }
-        let trust = prepare_trusted_session(session_id, trust_scope).await;
+        if let Ok(mut gate) = PEER_PASSWORD_GATE.lock() { gate.set_identity(session_id, verified.route); }
+        let trust = prepare_trusted_session(session_id, verified.trust).await;
         if !install_trusted_session(session_id, &trust) { return -19; }
         record_peer_route_success(&peer, selected.route, selected.transport, now_ms());
         selected.stream.set_send_timeout(5000);
@@ -2960,7 +3028,7 @@ async fn run_file_session(
     if SESSION_ID.load(Ordering::SeqCst) != session_id {
         return;
     }
-    let (mut stream, trust_scope) = match result {
+    let (mut stream, verified) = match result {
         Ok(value) => value,
         Err(error) => {
             emit_event("file-session:connect-failed");
@@ -2987,7 +3055,10 @@ async fn run_file_session(
             return;
         }
     };
-    let trust = prepare_trusted_session(session_id, trust_scope).await;
+    let trust = prepare_trusted_session(session_id, verified.trust).await;
+    if FILE_ONLY_SESSION.load(Ordering::SeqCst) {
+        if let Ok(mut gate) = PEER_PASSWORD_GATE.lock() { gate.set_identity(session_id, verified.route); }
+    }
     if SESSION_ID.load(Ordering::SeqCst) != session_id { return; }
     if FILE_ONLY_SESSION.load(Ordering::SeqCst) && !install_trusted_session(session_id, &trust) { return; }
     stream.set_send_timeout(5000);
@@ -3042,7 +3113,14 @@ async fn run_file_session(
                     Some(message::Union::Hash(hash)) => {
                         if FILE_ONLY_SESSION.load(Ordering::SeqCst) &&
                             !record_peer_password_challenge(session_id, &hash) { continue; }
-                        if let Err(error) = send_file_login(session_id, &trust, hash, &config, &mut stream).await {
+                        let mut login_config = config.clone();
+                        if login_config.password.is_empty() {
+                            if let Some(value) = verified_route_password(session_id, verified.route).await {
+                                login_config.password = String::from_utf8(value).unwrap_or_default();
+                            }
+                        }
+                        if SESSION_ID.load(Ordering::SeqCst) != session_id { return; }
+                        if let Err(error) = send_file_login(session_id, &trust, hash, &login_config, &mut stream).await {
                             emit_event("file-session:login-send-failed");
                             set_remote_directory_result(RemoteDirectoryResult {
                                 path: String::new(),
@@ -5709,7 +5787,7 @@ async fn connect_file_stream(config: &ConnectionConfig) -> Result<Stream, String
     connect_file_stream_with_scope(config).await.map(|(stream, _)| stream)
 }
 
-async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(Stream, Option<trusted_device::Scope>), String> {
+async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(Stream, VerifiedPeer), String> {
     if let Some(address) = direct_peer_endpoint(&config.peer).map_err(str::to_string)? {
         if INSECURE_SESSION_REASON.load(Ordering::SeqCst) != INSECURE_DIRECT_ENDPOINT {
             emit_event("rv_diag phase=file_peer_security mode=direct_endpoint outcome=consent_required");
@@ -5717,7 +5795,7 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
         }
         return connect_direct_endpoint(address)
             .await
-            .map(|stream| (stream, None))
+            .map(|stream| (stream, VerifiedPeer::default()))
             .map_err(|_| "direct endpoint connection failed".to_string());
     }
     let mut rendezvous = connect_transport_endpoint(
@@ -5791,7 +5869,7 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
         )
         .await
         .map_err(|error| error.to_string())?;
-        return Ok((stream, verified_trust_scope(config, &signed_id_pk, encrypted)));
+        return Ok((stream, verified_peer(config, &signed_id_pk, encrypted)));
     } else {
         match response.union {
             Some(rendezvous_message::Union::PunchHoleResponse(response)) => {
@@ -5865,7 +5943,7 @@ async fn connect_file_stream_with_scope(config: &ConnectionConfig) -> Result<(St
     )
     .await
     .map_err(|error| error.to_string())?;
-    Ok((stream, verified_trust_scope(config, &signed_id_pk, encrypted)))
+    Ok((stream, verified_peer(config, &signed_id_pk, encrypted)))
 }
 
 // The host advertises the relay it is prepared to join. An outgoing client
@@ -8016,10 +8094,22 @@ fn login_challenge_response(password: &[u8], first_hash: bool, hash: &Hash) -> V
 
 async fn send_login(session_id: u64, trust: &SharedTrustedSession, hash: Hash, book_credential: Option<BookCredential>) {
     if SESSION_ID.load(Ordering::SeqCst) != session_id { return; }
+    let (routed, identity) = match PEER_PASSWORD_GATE.lock() {
+        Ok(gate) => (gate.route_source(session_id).is_some(), gate.route_identity(session_id)),
+        Err(_) => return,
+    };
     let response_password = if let Some(credential) = book_credential {
         emit_event(if credential.first_hash { "address-book-auth phase=challenge source=personal" }
             else { "address-book-auth phase=challenge source=shared" });
         login_challenge_response(&credential.bytes, credential.first_hash, &hash)
+    } else if routed {
+        if let Some(mut password) = verified_route_password(session_id, identity).await {
+            let value = login_challenge_response(&password, false, &hash);
+            password.fill(0);
+            value
+        } else {
+            Vec::new()
+        }
     } else {
         PASSWORD_HASH.lock().map(|password| login_challenge_response(&password, false, &hash)).unwrap_or_default()
     };

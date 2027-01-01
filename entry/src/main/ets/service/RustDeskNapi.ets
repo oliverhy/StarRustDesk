@@ -298,10 +298,10 @@ export class RustDeskNapi {
     forceRelay: boolean = false, allowInsecureFallback: boolean = false, fileOnly: boolean = false,
     security: RemoteSecurityOptions = { lockAfterDisconnect: false, privacyMode: false, autoUnlock: false },
     osPassword: string = '', insecureReason: number = 0, transportPolicy: number = 0,
-    addressBook?: AddressBookCredential): number {
+    addressBook?: AddressBookCredential, routeAlias: string = ''): number {
     return rustdeskNapi.connect(peerId, password, rendezvousServer, relayServer, forceRelay, allowInsecureFallback, fileOnly,
       security.lockAfterDisconnect, security.privacyMode, security.autoUnlock ? osPassword : '', insecureReason, transportPolicy,
-      addressBook?.kind ?? 0, addressBook?.value ?? '', RustDeskNapi.pcObserver)
+      addressBook?.kind ?? 0, addressBook?.value ?? '', RustDeskNapi.pcObserver, routeAlias)
   }
 
   static restartVideoDecoder(): number {
@@ -385,6 +385,10 @@ export class RustDeskNapi {
 
   static peerPasswordAccepted(): boolean {
     return rustdeskNapi.peerPasswordAccepted()
+  }
+
+  static verifiedRouteProof(): string {
+    return rustdeskNapi.verifiedRouteProof()
   }
 
   static getEnableTrustedDevices(): boolean {

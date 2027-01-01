@@ -115,7 +115,8 @@ function environment(config = {}) {
       appendDiagnosticLog: (_, value) => { if (config.logError) throw new Error('logger'); logs.push(value) } },
     asset: {
       Tag: { ALIAS: 'alias', SECRET: 'secret', ACCESSIBILITY: 'accessibility', SYNC_TYPE: 'sync', RETURN_TYPE: 'return' },
-      Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, SyncType: { NEVER: 1 }, ReturnType: { ALL: 1 },
+      Accessibility: { DEVICE_FIRST_UNLOCKED: 1 }, SyncType: { NEVER: 1 }, ReturnType: { ALL: 1, ATTRIBUTES: 2 },
+      ConflictResolution: { OVERWRITE: 0 },
       query: async query => {
         if (config.credentialError) throw { code: 201 }
         const alias = new TextDecoder().decode(query.get('alias')).replace(/^starrustdesk\.connection\./, '')
@@ -933,6 +934,24 @@ async function confirmLatest(e) {
     const {result}=await restoreFixture(e,data)
     assert.equal(result.success,false)
     assert.equal(await e.sandbox.CredentialStore.load('same'),'OLD_PASSWORD')
+  })
+  await test('saved route evidence is local to the exact asset and revoked on password removal or replacement',async()=>{
+    const e=localEnvironment({encrypted:true}), store=e.sandbox.CredentialStore
+    const proof='b'.repeat(64)
+    assert.equal(await store.pinnedRouteAlias('same'),'')
+    await store.pinRoute('same','wrong',proof)
+    assert.equal(await store.pinnedRouteAlias('same'),'')
+    await store.pinRoute('same','OLD_PASSWORD',proof)
+    assert.equal(await store.pinnedRouteAlias('same'),'same')
+    assert.equal(e.credentials.get('starrustdesk.route.v1.same'),proof)
+    assert.equal(await store.load('same'),'OLD_PASSWORD')
+    assert(!JSON.stringify([...e.options]).includes(proof))
+    await store.save('same','another')
+    assert.equal(await store.pinnedRouteAlias('same'),'')
+    await store.pinRoute('same','another',proof)
+    await store.remove('same')
+    assert.equal(await store.pinnedRouteAlias('same'),'')
+    assert.equal(await store.pinnedRouteAlias('__cloud_sync_master_password__'),'')
   })
   await test('plain restore copies a matched peer password to a new alias without sharing assets', async () => {
     const e = localEnvironment(), data = payload(e.clock.now - 1000, ['other-id'])

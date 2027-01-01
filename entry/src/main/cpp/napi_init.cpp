@@ -979,8 +979,8 @@ static std::string ConnectionResultToMessage(int result) {
 }
 
 static napi_value Connect(napi_env env, napi_callback_info info) {
-    size_t argc = 15;
-    napi_value args[15] = {nullptr};
+    size_t argc = 16;
+    napi_value args[16] = {nullptr};
     napi_get_cb_info(env, info, &argc, args, nullptr, nullptr);
     bool forceRelay = false;
     bool allowInsecureFallback = false;
@@ -1043,6 +1043,19 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
     }
     bool viewOnly = false;
     bool invalidMode = argc >= 15 && napi_get_value_bool(env, args[14], &viewOnly) != napi_ok;
+    std::string routeAlias;
+    if (argc >= 16) {
+        char value[232]{};
+        size_t len = 0;
+        if (napi_get_value_string_utf8(env, args[15], value, sizeof(value), &len) != napi_ok ||
+            len > 230 || std::strlen(value) != len) {
+            invalidMode = true;
+        } else if (len > 0) {
+            routeAlias.assign(value, len);
+            invalidMode = invalidMode || rendezvous.empty() || serverKey.empty() || addressBookKind != 0 ||
+                !pass.empty() || allowInsecureFallback || lockAfterDisconnect || privacyMode || !osPass.empty();
+        }
+    }
 #ifndef SESAME_PC_OBSERVER
     invalidMode = invalidMode || viewOnly;
 #endif
@@ -1088,7 +1101,8 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
     std::thread([peer, pass, rendezvous, relay, serverKey, clientHwid, clientId,
                  osPass = std::move(osPass), generation, forceRelay, insecureReason,
                  fileOnly, lockAfterDisconnect, privacyMode, transportPolicy,
-                 viewOnly, addressBookKind, bookCredential = std::move(bookCredential)]() mutable {
+                 viewOnly, addressBookKind, routeAlias = std::move(routeAlias),
+                 bookCredential = std::move(bookCredential)]() mutable {
         {
             std::unique_lock<std::mutex> lock(g_connectionLifecycleMutex);
             g_disconnectFinished.wait(lock, []() { return !g_disconnectInProgress.load(); });
@@ -1107,6 +1121,9 @@ static napi_value Connect(napi_env env, napi_callback_info info) {
         DiagnosticLog::instance().append("I", "connection",
             "rust_connect_started generation=" + std::to_string(generation));
         int result =
+            !routeAlias.empty() ? rust_connect_saved_route(peer.c_str(), rendezvous.c_str(), relay.c_str(),
+                serverKey.c_str(), clientHwid.c_str(), clientId.c_str(), forceRelay ? 1 : 0,
+                fileOnly ? 1 : 0, transportPolicy, viewOnly ? 1 : 0, routeAlias.c_str()) :
 #ifdef SESAME_PC_OBSERVER
             viewOnly ? rust_connect_observer(peer.c_str(), pass.c_str(), rendezvous.c_str(), relay.c_str(),
                   serverKey.c_str(), clientHwid.c_str(), clientId.c_str(), forceRelay ? 1 : 0,
@@ -1464,6 +1481,15 @@ static napi_value SendImeEdit(napi_env env, napi_callback_info info) {
 static napi_value PeerPasswordAccepted(napi_env env, napi_callback_info info) {
     napi_value ret;
     napi_get_boolean(env, g_connectionStatus.load() == 2 && rust_peer_password_accepted() != 0, &ret);
+    return ret;
+}
+
+static napi_value VerifiedRouteProof(napi_env env, napi_callback_info info) {
+    napi_value ret;
+    uint8_t proof[64]{};
+    bool ok = g_connectionStatus.load() == 2 && rust_verified_route_proof(proof, sizeof(proof)) == 1;
+    napi_create_string_utf8(env, reinterpret_cast<const char*>(proof), ok ? sizeof(proof) : 0, &ret);
+    std::fill(std::begin(proof), std::end(proof), 0);
     return ret;
 }
 
@@ -3289,6 +3315,7 @@ static napi_value Init(napi_env env, napi_value exports) {
         {"send2FA", nullptr, Send2FA, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"submitPeerPassword", nullptr, SubmitPeerPassword, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"peerPasswordAccepted", nullptr, PeerPasswordAccepted, nullptr, nullptr, nullptr, napi_default, nullptr},
+        {"verifiedRouteProof", nullptr, VerifiedRouteProof, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"getEnableTrustedDevices", nullptr, GetEnableTrustedDevices, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"takeTrustedDeviceNotice", nullptr, TakeTrustedDeviceNotice, nullptr, nullptr, nullptr, napi_default, nullptr},
         {"sendMouseEvent", nullptr, SendMouseEvent, nullptr, nullptr, nullptr, napi_default, nullptr},

@@ -177,7 +177,38 @@ S.isDirectAddress = peer => peer.includes(':') || /^(\d+\.){3}\d+$/.test(peer);
   assert.equal(S.shouldRememberPeerPassword(),false);
   await S.connect('456','');
   assert.equal(lookups,1,'ordinary login still uses scoped credentials');assert.equal(S.verifiedIdOnly,false);
+  const routeCalls=[], enrolled=[], proof='9'.repeat(64)
+  options.set('custom-rendezvous-server','new.test')
+  options.set('key','server-public-key')
+  native.verifiedRouteProof=()=>proof
+  native.connectWithServer=(...args)=>{routeCalls.push(args);return 0}
+  const login=(mode,pw='',alias='')=>S.connect('456',pw,'smooth',false,undefined,'',false,undefined,
+    mode,async(...data)=>{enrolled.push(data)},!!pw,false,false,undefined,alias)
+  await login('normal',password)
+  S.observeSession(statuses.WAITING_2FA);assert.equal(enrolled.length,0)
+  S.observeSession(statuses.CONNECTED);S.observeSession(statuses.CONNECTED)
+  assert.deepEqual(enrolled,[[password,proof,true]])
+  await login('normal',password)
+  S.observeSession(statuses.WAITING_PEER_APPROVAL);S.observeSession(statuses.CONNECTED)
+  assert.equal(enrolled.length,1)
+  await assert.rejects(login('normal','','asset-ref'),/Unexpected/)
+  await assert.rejects(login('route',password,'asset-ref'),/Unexpected/)
+  await login('fresh','','asset-ref')
+  assert.equal(lookups,1);assert.equal(S.canRetryWithoutEncryption(),false)
+  assert.equal(S.restartConnection(true,'test_retry',1,1),true)
+  for(const args of routeCalls.slice(-2)){
+    assert.equal(args[1],'');assert.equal(args[5],false);assert.equal(args[8],'');assert.equal(args[12],'asset-ref')
+  }
+  S.observeSession(statuses.WAITING_PASSWORD)
+  assert.equal(S.routeAlias,'');assert.equal(S.shouldRememberPeerPassword(),false)
+  api.personalCredential=async()=>({kind:1,value:'local-book'})
+  api.addressBookScopeCurrent=()=>true
+  await login('route','','asset-ref')
+  assert.equal(routeCalls.at(-1)[11].value,'local-book');assert.equal(routeCalls.at(-1)[12],'')
+  await login('normal',password)
+  assert.equal(routeCalls.at(-1)[12],'')
   const log = diagnostics.join('\n');
+  for (const secret of [proof,'asset-ref','local-book'])assert(!log.includes(secret))
   for (const secret of ['012340', '001234', '000712']) assert(!log.includes(secret));
   for (const event of ['gate_start', 'gate_ready', 'gate_cancelled', 'gate_failed', 'direct_ip=true', 'network_changed=true']) assert(log.includes(event));
   for (const secret of [password, rejected, 'new.test', '192.0.2.1', 'auth unavailable']) assert(!log.includes(secret));

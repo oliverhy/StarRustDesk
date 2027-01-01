@@ -4,6 +4,8 @@ import { SettingsAction, SettingsChoice } from './SettingsControls'
 import { RelayProfileManager } from './RelayProfileManager'
 import { matchingProfile, profileFields, RelayProfile } from '../model/RelayProfileModel'
 import { RelayProfileStore } from '../service/RelayProfileStore'
+import { fullRouteProfiles } from '../service/SavedRouteDirectory'
+import { SavedConnectionEditing } from '../model/SavedConnectionEditing'
 import { RustDeskTheme } from '../theme/RustDeskTheme'
 import { translate } from '../utils/I18n'
 import { ClipboardImportReadResult, RustDeskNapi } from '../service/RustDeskNapi'
@@ -35,6 +37,8 @@ export struct ServerConfigDialog {
   @State isTesting: boolean = false
   @State testResult: string = ''
   controller?: CustomDialogController
+  targetScope: string = ''
+  targetCurrent?: () => boolean
   @State scanning: boolean = false
   @State importing: boolean = false
   @State showQr: boolean = false
@@ -89,6 +93,22 @@ export struct ServerConfigDialog {
     this.chosen = ''
     this.managing = false
     this.profiles = new RelayProfileStore().load() ?? []
+    if (this.targetScope) {
+      // Never seed a different network's draft with the current API, key or relay.
+      this.idServer = ''
+      this.relayServer = ''
+      this.apiServer = ''
+      this.serverKey = ''
+      try {
+        const matches = fullRouteProfiles(this.profiles).get(this.targetScope)
+        if (matches?.length === 1) this.selectProfile(matches[0])
+        else if (this.targetScope !== SavedConnectionEditing.network('', '')) {
+          this.errorMsg = '请选择、导入或填写此入口的整套服务器配置'
+        }
+      } catch (_e) {
+        this.errorMsg = '连接或服务器已改变，请重试'
+      }
+    }
   }
 
   private formFields(): ServerConfigModel {
@@ -96,18 +116,23 @@ export struct ServerConfigDialog {
   }
 
   private profileChoices(): SettingsChoice[] {
-    return this.profiles.map((item: RelayProfile): SettingsChoice => {
+    return this.profiles.filter((item: RelayProfile) => !this.targetScope || item.full).map((item: RelayProfile): SettingsChoice => {
       return { key: item.name, label: item.name + ' · ' + translate(item.full ? '整套配置' : '仅中继', this.uiLanguage),
         literal: true }
     })
   }
 
   private selection(): string {
-    return this.chosen || matchingProfile(this.profiles, this.formFields())?.name || ''
+    const match = matchingProfile(this.profiles, this.formFields())
+    return this.chosen || (this.targetScope && !match?.full ? '' : match?.name ?? '')
   }
 
   private selectProfile(item: RelayProfile): void {
     if (!this.alive || this.importing || this.scanning || this.isTesting) return
+    if (this.targetScope && !item.full) {
+      this.errorMsg = '与此入口的 ID 服务器或公钥不匹配，请选择对应的整套配置'
+      return
+    }
     const latest = new RelayProfileStore().load()
     this.profiles = latest ?? []
     const saved = this.profiles.find((entry: RelayProfile) => entry.name === item.name)
@@ -165,6 +190,10 @@ export struct ServerConfigDialog {
       Divider().strokeWidth(1).color(settingsPalette(this.isDarkMode).hair)
       Scroll() {
         Column({ space: 10 }) {
+          if (this.targetScope) {
+            Text(translate('请核对目标入口。确定后将切换全局服务器，不会自动连接。', this.uiLanguage))
+              .fontSize(13).fontColor(settingsPalette(this.isDarkMode).blue).width('100%')
+          }
           this.profileBar()
           Flex({ direction: FlexDirection.Row, wrap: FlexWrap.Wrap }) {
             SettingsAction({ label: translate(this.scanning ? '扫描中' : '扫码导入服务器配置', this.uiLanguage),
@@ -281,7 +310,7 @@ export struct ServerConfigDialog {
   private profileBar() {
     Column({ space: 6 }) {
       Row({ space: 6 }) {
-        if (this.profiles.length > 0) {
+        if (this.profileChoices().length > 0) {
           SettingsAction({ label: this.selection() || translate('选择方案', this.uiLanguage), controlId: 'profile-picker',
             items: this.profileChoices(), selected: this.selection(), stretch: true, tone: 'primary',
             isEnabled: !this.scanning && !this.importing && !this.isTesting,
@@ -327,6 +356,26 @@ export struct ServerConfigDialog {
     const relayServer: string = this.relayServer.trim()
     const apiServer: string = this.apiServer.trim()
     const serverKey: string = this.serverKey.trim()
+    if (this.targetScope) {
+      try {
+        if (!this.alive || !this.targetCurrent?.()) {
+          this.errorMsg = '连接或服务器已改变，请重试'
+          return
+        }
+        if (!SavedConnectionEditing.sameNetwork(this.targetScope, SavedConnectionEditing.network(idServer, serverKey))) {
+          this.errorMsg = '与此入口的 ID 服务器或公钥不匹配，请选择对应的整套配置'
+          return
+        }
+        if (this.chosen && !new RelayProfileStore().load()?.some((p: RelayProfile) =>
+          p.full && p.name === this.chosen && matchingProfile([p], this.formFields()) !== undefined)) {
+          this.errorMsg = '服务器方案已变化，请返回后重新打开'
+          return
+        }
+      } catch (_e) {
+        this.errorMsg = '连接或服务器已改变，请重试'
+        return
+      }
+    }
     let unchanged = false
     try {
       unchanged = !this.original || this.original === JSON.stringify(['custom-rendezvous-server', 'relay-server', 'api-server', 'key']
@@ -413,6 +462,19 @@ export struct ServerConfigDialog {
       if (!config.isValidImport()) {
         trace.end('rejected', { kind: 2 })
         promptAction.showToast({ message: translate('服务器配置无效', this.uiLanguage) })
+        return
+      }
+      if (this.targetScope) {
+        // A saved route must use the same confirmation and identity check as a manual edit.
+        this.idServer = config.idServer
+        this.relayServer = config.relayServer
+        this.apiServer = config.apiServer
+        this.serverKey = config.serverKey
+        this.chosen = ''
+        this.showQr = false
+        this.errorMsg = ''
+        this.testResult = ''
+        trace.end('ready')
         return
       }
       // Preserve the existing one-tap import behaviour, but never apply an

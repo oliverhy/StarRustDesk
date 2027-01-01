@@ -53,8 +53,8 @@ assert.match(page, /placeholder: translate\('远端 ID \/ IP', this\.uiLanguage\
   'compact form must state that IDs and IP addresses are accepted');
 
 const saved = between('  buildSavedConnections() {', '  @Builder\n  buildConnectionStatusLegend()');
-assert.match(saved, /Text\(translate\(`\$\{this\.savedConnections\.length\}`, this\.uiLanguage\)\)/,
-  'saved connection count should sit beside the title');
+assert.match(saved, /Text\(translate\(`\$\{this\.savedCardCount\(\)\}`, this\.uiLanguage\)\)/,
+  'visible device count should sit beside the title, not count extra routes');
 assert.match(saved, /this\.buildConnectionStatusLegend\(\)/,
   'compact list needs a status legend');
 assert.match(saved, /if \(this\.peerOnlineQueryEnabled && this\.savedConnections\.length > 0 &&[\s\S]*?this\.buildConnectionStatusLegend\(\)/,

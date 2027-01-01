@@ -204,7 +204,8 @@ test('device count stays with the heading and leaves a separate gap before actio
   assert(labelStart >= 0 && selectorStart > labelStart);
   const label = header.slice(labelStart, selectorStart);
   assert(label.includes("Text(translate('已保存连接', this.uiLanguage))"));
-  assert(label.includes('Text(translate(`${this.savedConnections.length}`, this.uiLanguage))'));
+  assert(label.includes('Text(translate(`${this.savedCardCount()}`, this.uiLanguage))'),
+    'the headline counts displayed cards, not separate network credentials');
   assert(label.includes('.flexShrink(1)'), 'heading may shrink or wrap on narrow screens');
   assert(label.includes('.flexShrink(0)'), 'device count retains its measured width');
   assert(label.includes('.layoutWeight(1)'));

@@ -48,7 +48,7 @@ function fixture(rows=[]){
   const p=Object.assign(new context.Page(),{savedConnections:rows.map(r=>({...r})),savedChoices:[],savedConnectionsVersion:0,selectedConnectionId:'',
     savedConnectionsLoadState:'ready',savedConnectionsBaseline:'',savedCredentialAliases:'',savedGroupsBaseline:'',
     remoteId:'',connectionName:'',password:'',passwordEditMode:'keep',selectedGroupId:'work',performancePreset:'smooth',
-    homeTabActive:true,serverConfigVersion:1,
+    homeTabActive:true,serverConfigVersion:1,routeLookup:0,
     lockAfterDisconnect:false,privacyMode:false,autoUnlock:false,osPasswordDraft:'',clearOsPassword:false,hasStoredOsPassword:false,
     editingConnectionGeneration:1,editingConnectionId:'',creatingSavedConnection:false,connectionGroups:[],lastSavedHomepageId:'',savePageActive:true,savingConnection:false,uiLanguage:'zh-Hans',savedConnectionsLoadGeneration:0,savedConnectionsCloudRevision:0});
   p.makeConnectionId=remoteId=>`${remoteId}-${Date.now()}-${p.savedConnectionsVersion}`;
@@ -159,6 +159,48 @@ async function test(name,fn){await fn();count++;console.log('PASS '+name);}
    assert.equal(f.secrets.get('keep'),'old-secret');
    assert.doesNotMatch(JSON.stringify(f.logs),/secret|example|Key-|123456/);
  });
+ await test('only a single pinned and bound ID may use a local reference on a different route',async()=>{
+   const old=row('old','Device_A-1')
+   for(const typed of [false,true])for(const files of [false,true]){
+     const f=fixture([old]),p=f.p,calls=[]
+     f.options.set('custom-rendezvous-server','new.test');f.options.set('key','Key-A')
+     f.context.CredentialStore.pinnedRouteAlias=async id=>id==='old'?'physical-asset':''
+     Object.assign(p,{remoteId:old.remoteId,pcPane:false})
+     Object.assign(f.context,{AppStorage:{setOrCreate(){}},RemotePageRoute:{open(){}},
+       ConnectionStatus:{CONNECTED:2,WAITING_2FA:4,CONNECTING:1,WAITING_PASSWORD:5,WAITING_PEER_APPROVAL:6},
+       RustDeskTheme:{ERROR:0,WARNING:1},ConnectionService:{connect:async(...args)=>{
+         assert.ok(args[13]());calls.push(args);return 1
+       }}})
+     compile('class RealPage {'+method(source,'onConnect')+'} globalThis.dial=RealPage.prototype.onConnect;',f.context)
+     p.syncConnectionState=()=>0;p.onConnect=f.context.dial
+     if(typed)await p.onConnect(files)
+     else p.connectSavedConnection(old,files)
+     await new Promise(r=>setImmediate(r))
+     assert.equal(calls.length,1)
+     const a=calls[0];assert.equal(a[0],old.remoteId);assert.equal(a[1],'');assert.equal(a[3],files)
+     assert.equal(a[5],'');assert.equal(a[8],typed?'route':'fresh');assert.equal(a[14],'physical-asset')
+     assert.equal(p.savedConnections.length,1);assert.equal(f.dirty,0)
+     const bindings=[]
+     f.context.CredentialStore.pinRoute=async(...args)=>{bindings.push(args)}
+     await a[9]('new-example','a'.repeat(64))
+     assert.equal(p.savedConnections.length,2)
+     assert.notEqual(p.savedConnections[0].id,old.id)
+     assert.equal(f.secrets.get(old.id),old.password)
+     assert.deepEqual(bindings,[[p.savedConnections[0].id,'new-example','a'.repeat(64)]])
+     assert.doesNotMatch(JSON.stringify(f.logs),/physical-asset|old-secret|new\.test|Device_A/)
+   }
+   const f=fixture([old]),p=f.p,E=f.context.Editing
+   f.options.set('custom-rendezvous-server','new.test');f.options.set('key','K')
+   const pick=(rows,id=old.remoteId)=>E.routeCandidate(rows,id,p.currentConnectionScope(),'new.test','K')
+   assert.equal(pick([old]),old)
+   assert.equal(pick([old,{...old,id:'second'}]),undefined)
+   assert.equal(pick([{...old,serverScope:undefined}]),undefined)
+   assert.equal(pick([{...old,linkedDeviceId:'other'}]),undefined)
+   assert.equal(pick([{...old,remoteId:'192.0.2.1'}],'192.0.2.1'),undefined)
+   f.context.CredentialStore.pinnedRouteAlias=async()=>'asset'
+   p.connectSavedConnection(old);p.serverConfigVersion++
+   await new Promise(r=>setImmediate(r));assert.equal(p.connectionRequest,undefined)
+ })
  await test('foreign ID opens a fresh verified control or file session and saves separately only on acceptance',async()=>{
    for(const files of [false,true])for(const pc of [false,true]){
      const old=row('old','Device_A-1'),f=fixture([old]),p=f.p,calls=[];

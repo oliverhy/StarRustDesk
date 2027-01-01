@@ -468,7 +468,8 @@ test('only a validated, current outbound PC request may stop a waiting host',asy
         if(which==='incoming')view.trial.progress=20;
         if(which==='stale')view.ticket++;
         if(which==='options')p.pcWatch=false;
-        if(!args.at(-1)())throw Error('request changed');
+        assert.equal(args[14], '', 'a bare PC dial without a binding must not pass a credential reference');
+        if(!args[13]())throw Error('request changed');
         return 1;
       }}
     },src=>'export class Pane {\n'+src.slice(src.indexOf('  async openRemotePage('),src.indexOf('  syncConnectionState('))+
